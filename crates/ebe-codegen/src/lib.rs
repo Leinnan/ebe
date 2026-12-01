@@ -10,6 +10,7 @@ mod cabi;
 mod data;
 pub mod debug;
 mod layout;
+mod ld;
 #[cfg(feature = "llvm")]
 mod llvm;
 mod lower;
@@ -270,15 +271,13 @@ pub fn link_with(
     output: &Path,
 ) -> Result<(), String> {
     let cc = cc();
-    let mut cmd = Command::new(&cc);
-    if let Some(dir) = &inputs.dir {
-        cmd.current_dir(dir);
-    }
-    cmd.args(cc_target_args());
-    if ebe_sema::target::current().is_wasm() {
-        cmd.args(EMSCRIPTEN_LINK);
+    let wasm = ebe_sema::target::current().is_wasm();
+    // what the driver is told about the target and what to make, before `-o`
+    let mut driver: Vec<String> = cc_target_args().iter().map(|s| s.to_string()).collect();
+    if wasm {
+        driver.extend(EMSCRIPTEN_LINK.iter().map(|s| s.to_string()));
         if let Ok(extra) = std::env::var("EBE_EMCC_FLAGS") {
-            cmd.args(extra.split_whitespace());
+            driver.extend(extra.split_whitespace().map(str::to_string));
         }
     }
     let patch = matches!(inputs.kind, LinkKind::Patch { .. });
@@ -286,51 +285,86 @@ pub fn link_with(
         LinkKind::Executable => {}
         LinkKind::Patch { loader } => {
             if cfg!(target_os = "macos") {
-                cmd.arg("-bundle").arg("-bundle_loader").arg(loader);
+                driver.extend(["-bundle".to_string(), "-bundle_loader".to_string()]);
+                driver.push(loader.to_string_lossy().into_owned());
             } else {
                 // undefined names are left for the loader's (exported) ones; the library's own
                 // names bind to its own definitions
-                cmd.args(["-shared", "-Wl,-Bsymbolic"]);
+                driver.extend(["-shared".to_string(), "-Wl,-Bsymbolic".to_string()]);
             }
         }
-        LinkKind::Shared { file } => {
+        LinkKind::Shared { .. } => {
             if cfg!(target_os = "macos") {
-                cmd.arg("-dynamiclib").arg(format!("-Wl,-install_name,@rpath/{file}"));
-            } else if cfg!(windows) {
-                cmd.arg("-shared");
+                driver.push("-dynamiclib".to_string());
             } else {
-                cmd.arg("-shared").arg(format!("-Wl,-soname,{file}"));
+                driver.push("-shared".to_string());
             }
         }
     }
-    cmd.arg("-o").arg(output);
-    cmd.args(objects);
+    // what goes after `-o <output>`
+    let mut rest: Vec<String> = objects.iter().map(|o| o.to_string_lossy().into_owned()).collect();
     if !patch {
-        cmd.args(&inputs.archives);
+        rest.extend(inputs.archives.iter().map(|a| a.to_string_lossy().into_owned()));
     }
-    for lib in &inputs.libs {
-        cmd.arg(format!("-l{lib}"));
+    if let LinkKind::Shared { file } = &inputs.kind {
+        if cfg!(target_os = "macos") {
+            rest.push(format!("-Wl,-install_name,@rpath/{file}"));
+        } else if !cfg!(windows) {
+            rest.push(format!("-Wl,-soname,{file}"));
+        }
     }
-    cmd.args(&inputs.flags);
+    rest.extend(inputs.libs.iter().map(|lib| format!("-l{lib}")));
+    rest.extend(inputs.flags.iter().cloned());
     if cfg!(target_os = "macos") {
         for framework in &inputs.frameworks {
-            cmd.arg("-framework").arg(framework);
+            rest.extend(["-framework".to_string(), framework.clone()]);
         }
         // Cranelift objects carry no platform load command; silence the linker note about it.
         if backend == Backend::Cranelift {
-            cmd.arg("-Wl,-w");
+            rest.push("-Wl,-w".to_string());
         }
     }
     // the program's own functions in its dynamic symbol table, where `dladdr` finds the names
     // a panic's backtrace shows
-    if cfg!(target_os = "linux") && !ebe_sema::target::current().is_wasm() && inputs.kind == LinkKind::Executable {
-        cmd.arg("-rdynamic");
+    if cfg!(target_os = "linux") && !wasm && inputs.kind == LinkKind::Executable {
+        rest.push("-rdynamic".to_string());
     }
     if cfg!(windows) && inputs.kind == LinkKind::Executable {
         // The main thread gets 8 MiB, as on Linux, instead of Windows' usual 1 MiB.
         let gnu = Path::new(&cc).file_stem().is_some_and(|s| s.to_string_lossy().contains("gcc"));
-        cmd.arg(if gnu { "-Wl,--stack,8388608" } else { "-Wl,/STACK:8388608" });
+        rest.push(if gnu { "-Wl,--stack,8388608" } else { "-Wl,/STACK:8388608" }.to_string());
     }
+
+    // On macOS the linker itself, as the driver would run it; the driver after all when
+    // that is not possible or does not work (and then its message is the one shown).
+    if cfg!(target_os = "macos") && !wasm
+        && let Some(template) = ld::template(&cc, &driver)
+        && let Some(args) = ld::linker_args(&rest)
+    {
+        let mut cmd = template.command(output, &args);
+        if let Some(dir) = &inputs.dir {
+            cmd.current_dir(dir);
+        }
+        let out = cmd.output();
+        if out.as_ref().is_ok_and(|out| out.status.success()) {
+            return Ok(());
+        }
+        // `EBE_LINK_DRIVER=ld` shows what the linker said instead of asking the driver
+        if std::env::var("EBE_LINK_DRIVER").is_ok_and(|v| v == "ld") {
+            return Err(match out {
+                Ok(out) => format!("linking failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end()),
+                Err(e) => format!("could not run the linker: {e}"),
+            });
+        }
+    } else if std::env::var("EBE_LINK_DRIVER").is_ok_and(|v| v == "ld") && cfg!(target_os = "macos") && !wasm {
+        return Err(format!("this link needs the driver `{cc}`: {rest:?}"));
+    }
+
+    let mut cmd = Command::new(&cc);
+    if let Some(dir) = &inputs.dir {
+        cmd.current_dir(dir);
+    }
+    cmd.args(&driver).arg("-o").arg(output).args(&rest);
     let out = cmd.output().map_err(|e| {
         if ebe_sema::target::current().is_wasm() {
             format!(
