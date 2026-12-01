@@ -1,0 +1,178 @@
+use core::net::SocketAddr;
+use core::url::Url;
+use iroh::sys;
+
+/// The URL of a relay server: `https://euw1-1.relay.iroh.network./`. Endpoints that cannot
+/// reach each other directly talk through one.
+pub struct RelayUrl {
+    url: Url,
+}
+
+impl RelayUrl {
+    /// Read a relay URL: an absolute `http:` or `https:` URL.
+    pub fn parse(text: str) -> Result<RelayUrl, Error> {
+        let url = match Url::parse(text) {
+            Ok(url) => url,
+            Err(_) => return Err(Error::Addr(format("reading the relay URL `{}`", text))),
+        };
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return Err(Error::Addr(format("reading the relay URL `{}` (not http: or https:)", text)));
+        }
+        Ok(RelayUrl { url })
+    }
+
+    /// The URL.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+}
+
+impl Fmt for RelayUrl {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(&self.url, out);
+    }
+}
+
+/// Which relay servers an endpoint uses.
+#[copy]
+pub enum RelayMode {
+    /// None: only direct connections.
+    Disabled,
+    /// The public relays n0 runs, the default.
+    Default,
+}
+
+/// How an endpoint publishes its addresses and finds those of the endpoints it dials by id
+/// alone. The C library offers these four, and not the services of the Rust crate one by one.
+#[copy]
+pub enum Discovery {
+    /// Neither: dial with the addresses an [EndpointAddr] holds.
+    Off,
+    /// n0's DNS service, over the internet.
+    Dns,
+    /// Multicast DNS, on the local network.
+    Mdns,
+    /// Both.
+    All,
+}
+
+/// An endpoint's id with the places it may be reached: the relay it is connected to and IP
+/// addresses. Dialing needs the id and at least one of them, unless discovery finds them.
+pub struct EndpointAddr {
+    /// The endpoint's public key.
+    pub id: PublicKey,
+    relay_urls: Vec<RelayUrl>,
+    ip_addrs: Vec<SocketAddr>,
+}
+
+impl EndpointAddr {
+    /// The address of the endpoint with this id, with no places to reach it yet.
+    pub fn new(id: PublicKey) -> EndpointAddr {
+        EndpointAddr { id, relay_urls: Vec::new(), ip_addrs: Vec::new() }
+    }
+
+    /// The same, with a relay where the endpoint may be reached.
+    pub fn with_relay_url(mut self, url: RelayUrl) -> EndpointAddr {
+        self.relay_urls.push(url);
+        self
+    }
+
+    /// The same, with an IP address and port where the endpoint may be reached.
+    pub fn with_ip_addr(mut self, addr: SocketAddr) -> EndpointAddr {
+        self.ip_addrs.push(addr);
+        self
+    }
+
+    /// The relays where the endpoint may be reached.
+    pub fn relay_urls(&self) -> [RelayUrl] {
+        self.relay_urls.as_slice()
+    }
+
+    /// The IP addresses where the endpoint may be reached.
+    pub fn ip_addrs(&self) -> [SocketAddr] {
+        self.ip_addrs.as_slice()
+    }
+
+    /// Whether there is nowhere to reach the endpoint but what discovery may find.
+    pub fn is_empty(&self) -> bool {
+        self.relay_urls.is_empty() && self.ip_addrs.is_empty()
+    }
+
+    /// The address as the C library takes it, for [iroh::sys]: the caller frees it with
+    /// `endpoint_addr_free` or hands it to a call that takes it (`endpoint_connect`).
+    pub fn to_raw(&self) -> Result<sys::EndpointAddr_t, Error> {
+        let mut raw = unchecked { sys::endpoint_addr_new(self.id.to_raw()) };
+        for url in self.relay_urls.iter() {
+            let text = c_text(format("{}", url).as_str(), "the relay URL")?;
+            let handle = unchecked { sys::url_default() };
+            if unchecked { sys::url_from_string(text.as_str().ptr(), &handle as **sys::Url_t) } != sys::ADDR_RESULT_OK {
+                // the C library has no way to free a URL on its own
+                unchecked {
+                    sys::endpoint_addr_free(raw);
+                }
+                return Err(Error::Addr(format("reading the relay URL `{}`", url)));
+            }
+            unchecked {
+                sys::endpoint_addr_add_relay_url(&mut raw as *sys::EndpointAddr_t, handle);
+            }
+        }
+        for addr in self.ip_addrs.iter() {
+            let text = c_text(format("{}", addr).as_str(), "the socket address")?;
+            let handle = unchecked { sys::socket_addr_default() };
+            if unchecked { sys::socket_addr_from_string(text.as_str().ptr(), &handle as **sys::SocketAddr_t) } != sys::ADDR_RESULT_OK {
+                unchecked {
+                    sys::socket_addr_free(handle);
+                    sys::endpoint_addr_free(raw);
+                }
+                return Err(Error::Addr(format("reading the socket address `{}`", addr)));
+            }
+            unchecked {
+                sys::endpoint_addr_add_ip_addrs(&mut raw as *sys::EndpointAddr_t, handle);
+            }
+        }
+        Ok(raw)
+    }
+
+    /// The address the C library describes in `raw`, which stays the caller's.
+    pub fn from_raw(raw: &sys::EndpointAddr_t) -> EndpointAddr {
+        let mut addr = EndpointAddr::new(PublicKey::from_raw(raw.id));
+        let ptr = raw as *sys::EndpointAddr_t;
+        let mut i = 0;
+        while i < raw.relay_urls.len {
+            let url = unchecked { sys::endpoint_addr_relay_urls_nth(ptr, i) };
+            if !url.is_null() {
+                let text = take_c_string(unchecked { sys::url_as_str(*url) });
+                if let Ok(url) = RelayUrl::parse(text.as_str()) {
+                    addr.relay_urls.push(url);
+                }
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < raw.ip_addrs.len {
+            let socket = unchecked { sys::endpoint_addr_ip_addrs_nth(ptr, i) };
+            if !socket.is_null() {
+                let text = take_c_string(unchecked { sys::socket_addr_as_str(socket) });
+                if let Some(parsed) = SocketAddr::parse(text.as_str()) {
+                    addr.ip_addrs.push(parsed);
+                }
+            }
+            i += 1;
+        }
+        addr
+    }
+}
+
+impl Fmt for EndpointAddr {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(&self.id, out);
+        for url in self.relay_urls.iter() {
+            out.push_str(" ");
+            fmt_into(url, out);
+        }
+        for addr in self.ip_addrs.iter() {
+            out.push_str(" ");
+            fmt_into(addr, out);
+        }
+    }
+}

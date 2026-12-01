@@ -1,0 +1,136 @@
+use core::encoding;
+use iroh::sys;
+
+/// The public half of an endpoint's key: what identifies the endpoint and what others dial.
+/// iroh's Rust crate calls it `EndpointId` too. It prints, and is read with [PublicKey::parse],
+/// in the text form iroh uses.
+#[copy]
+pub struct PublicKey {
+    bytes: [u8; 32],
+}
+
+impl PublicKey {
+    /// The key made of these 32 bytes. Whether they are a valid key is found out when it is
+    /// used.
+    pub fn from_bytes(bytes: [u8; 32]) -> PublicKey {
+        PublicKey { bytes }
+    }
+
+    /// Read a key in the text form a `PublicKey` prints.
+    pub fn parse(text: str) -> Result<PublicKey, Error> {
+        let owned = c_text(text, "the public key")?;
+        let mut key = unchecked { sys::public_key_default() };
+        let code = unchecked { sys::public_key_from_base32(owned.as_str().ptr(), &mut key as *sys::PublicKey_t) };
+        if code != sys::KEY_RESULT_OK {
+            return Err(Error::Key(format("reading the public key `{}`", text)));
+        }
+        Ok(PublicKey { bytes: key.key })
+    }
+
+    /// The 32 bytes of the key.
+    pub fn as_bytes(&self) -> [u8; 32] {
+        self.bytes
+    }
+
+    /// The first ten hexadecimal digits of the key: enough to tell endpoints apart in a log.
+    pub fn fmt_short(&self) -> String {
+        encoding::hex_encode(self.bytes.as_slice().split_at(5).0)
+    }
+
+    /// The key as the C library takes it, for [iroh::sys].
+    pub fn to_raw(&self) -> sys::PublicKey_t {
+        sys::PublicKey_t { key: self.bytes }
+    }
+
+    /// The key the C library gave.
+    pub fn from_raw(raw: sys::PublicKey_t) -> PublicKey {
+        PublicKey { bytes: raw.key }
+    }
+}
+
+impl Fmt for PublicKey {
+    fn fmt(&self, out: &mut String) {
+        let raw = self.to_raw();
+        let text = take_c_string(unchecked { sys::public_key_as_base32(&raw as *sys::PublicKey_t) });
+        out.push_str(text.as_str());
+    }
+}
+
+/// The secret key of an endpoint: its identity, from which its [PublicKey] comes. Keep it to
+/// keep the endpoint's id across runs: [SecretKey::to_hex] writes it down and
+/// [SecretKey::parse] reads it back.
+pub struct SecretKey {
+    raw: *sys::SecretKey_t,
+}
+
+impl SecretKey {
+    /// A new key from the system's source of randomness.
+    pub fn generate() -> SecretKey {
+        SecretKey { raw: unchecked { sys::secret_key_generate() } }
+    }
+
+    /// Read a key [SecretKey::to_hex] wrote.
+    pub fn parse(text: str) -> Result<SecretKey, Error> {
+        let owned = c_text(text, "the secret key")?;
+        let key = SecretKey { raw: unchecked { sys::secret_key_default() } };
+        let code = unchecked { sys::secret_key_from_base32(owned.as_str().ptr(), &key.raw as **sys::SecretKey_t) };
+        if code != sys::KEY_RESULT_OK {
+            return Err(Error::Key(String::from("reading a secret key")));
+        }
+        Ok(key)
+    }
+
+    /// The public key of this one: the id of an endpoint that has this key.
+    pub fn public(&self) -> PublicKey {
+        PublicKey::from_raw(unchecked { sys::secret_key_public(self.raw) })
+    }
+
+    /// The key as 64 hexadecimal digits. Whoever has them can be the endpoint.
+    pub fn to_hex(&self) -> String {
+        take_c_string(unchecked { sys::secret_key_as_base32(self.raw) })
+    }
+
+    /// The C library's handle, for [iroh::sys]. It stays this key's.
+    pub fn raw(&self) -> *sys::SecretKey_t {
+        self.raw
+    }
+
+    /// The C library's handle, now the caller's to free or to hand to a call that takes it.
+    pub fn into_raw(mut self) -> *sys::SecretKey_t {
+        let raw = self.raw;
+        self.raw = null();
+        raw
+    }
+}
+
+impl Clone for SecretKey {
+    fn clone(&self) -> SecretKey {
+        match SecretKey::parse(self.to_hex().as_str()) {
+            Ok(key) => key,
+            Err(_) => panic("a secret key does not read back what it wrote"),
+        }
+    }
+}
+
+/// Prints the public key only.
+impl Fmt for SecretKey {
+    fn fmt(&self, out: &mut String) {
+        out.push_str("SecretKey(public ");
+        out.push_str(self.public().fmt_short().as_str());
+        out.push_str(")");
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unchecked {
+                sys::secret_key_free(self.raw);
+            }
+        }
+    }
+}
+
+unchecked impl Send for SecretKey {}
+
+unchecked impl Sync for SecretKey {}

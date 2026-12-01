@@ -1,0 +1,302 @@
+use core::io;
+use core::io::{Read, Write};
+use core::sync::Arc;
+use core::time::Duration;
+use iroh::sys;
+
+/// A QUIC connection to another endpoint, for one ALPN: it carries streams, opened by either
+/// side, and datagrams. Several threads may use it at once (share it with an `Arc`). It is
+/// closed with [Connection::close], or when it and its streams are dropped.
+pub struct Connection {
+    raw: *sys::Connection_t,
+    alpn: Vec<u8>,
+    endpoint: Arc<Inner>,
+}
+
+impl Connection {
+    fn new(raw: *sys::Connection_t, alpn: Vec<u8>, endpoint: Arc<Inner>) -> Connection {
+        Connection { raw, alpn, endpoint }
+    }
+
+    fn handle(&self) -> **sys::Connection_t {
+        &self.raw as **sys::Connection_t
+    }
+
+    /// The ALPN of the connection: the protocol its two sides speak.
+    pub fn alpn(&self) -> [u8] {
+        self.alpn.as_slice()
+    }
+
+    /// Open a pair of streams to the other side, one each way. The other side sees them in
+    /// [Connection::accept_bi] once something is written to the sending one.
+    pub fn open_bi(&self) -> Result<(SendStream, RecvStream), Error> {
+        let send = SendStream::empty(self.endpoint.share());
+        let recv = RecvStream::empty(self.endpoint.share());
+        let code = unchecked { sys::connection_open_bi(self.handle(), &send.raw as **sys::SendStream_t, &recv.raw as **sys::RecvStream_t) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "opening a pair of streams"));
+        }
+        Ok((send, recv))
+    }
+
+    /// Wait for the next pair of streams the other side opens.
+    pub fn accept_bi(&self) -> Result<(SendStream, RecvStream), Error> {
+        let send = SendStream::empty(self.endpoint.share());
+        let recv = RecvStream::empty(self.endpoint.share());
+        let code = unchecked { sys::connection_accept_bi(self.handle(), &send.raw as **sys::SendStream_t, &recv.raw as **sys::RecvStream_t) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "accepting a pair of streams"));
+        }
+        Ok((send, recv))
+    }
+
+    /// Open a stream to the other side, which sees it in [Connection::accept_uni] once
+    /// something is written to it.
+    pub fn open_uni(&self) -> Result<SendStream, Error> {
+        let send = SendStream::empty(self.endpoint.share());
+        let code = unchecked { sys::connection_open_uni(self.handle(), &send.raw as **sys::SendStream_t) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "opening a stream"));
+        }
+        Ok(send)
+    }
+
+    /// Wait for the next stream the other side opens with `open_uni`.
+    pub fn accept_uni(&self) -> Result<RecvStream, Error> {
+        let recv = RecvStream::empty(self.endpoint.share());
+        let code = unchecked { sys::connection_accept_uni(self.handle(), &recv.raw as **sys::RecvStream_t) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "accepting a stream"));
+        }
+        Ok(recv)
+    }
+
+    /// Send a datagram: a message that may be lost, and that arrives whole if it arrives. It
+    /// may be at most [Connection::max_datagram_size] bytes.
+    pub fn send_datagram(&self, data: [u8]) -> Result<(), Error> {
+        let code = unchecked { sys::connection_write_datagram(self.handle(), bytes_ref(data)) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "sending a datagram"));
+        }
+        Ok(())
+    }
+
+    /// Wait for the next datagram from the other side.
+    pub fn read_datagram(&self) -> Result<Vec<u8>, Error> {
+        let mut data = unchecked { sys::rust_buffer_alloc(0) };
+        let code = unchecked { sys::connection_read_datagram(self.handle(), &mut data as *sys::Vec_uint8_t) };
+        let bytes = take_buffer(data);
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "reading a datagram"));
+        }
+        Ok(bytes)
+    }
+
+    /// Wait at most `limit` for the next datagram from the other side.
+    pub fn read_datagram_timeout(&self, limit: Duration) -> Result<Vec<u8>, Error> {
+        let mut data = unchecked { sys::rust_buffer_alloc(0) };
+        let code = unchecked { sys::connection_read_datagram_timeout(self.handle(), &mut data as *sys::Vec_uint8_t, millis(limit)) };
+        let bytes = take_buffer(data);
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "reading a datagram"));
+        }
+        Ok(bytes)
+    }
+
+    /// The largest datagram the connection can carry now, or `None` when the other side
+    /// does not take datagrams.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        let size = unchecked { sys::connection_max_datagram_size(self.handle()) };
+        if size == 0 { None } else { Some(size) }
+    }
+
+    /// How long a message takes there and back on the path in use, as far as is known yet;
+    /// zero before a path is chosen.
+    pub fn rtt(&self) -> Duration {
+        Duration::from_millis(unchecked { sys::connection_rtt(self.handle()) })
+    }
+
+    /// The share of packets lost on the path in use, from 0.0 to 1.0.
+    pub fn packet_loss(&self) -> f64 {
+        unchecked { sys::connection_packet_loss(self.handle()) }
+    }
+
+    /// Close the connection at once, with code 0: streams that are still open fail on both
+    /// sides. To let the other side finish reading first, wait for it to close instead
+    /// ([Connection::closed]).
+    pub fn close(mut self) {
+        unchecked {
+            sys::connection_close(self.raw);
+        }
+        self.raw = null();
+    }
+
+    /// Wait until the connection is closed, by either side. An error when it ended any other
+    /// way: it timed out or broke.
+    pub fn closed(mut self) -> Result<(), Error> {
+        let code = unchecked { sys::connection_closed(self.raw) };
+        self.raw = null();
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "waiting for the connection to close"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unchecked {
+                sys::connection_free(self.raw);
+            }
+        }
+    }
+}
+
+// The C library guards the connection with a lock of its own.
+
+unchecked impl Send for Connection {}
+
+unchecked impl Sync for Connection {}
+
+/// The sending half of a stream. It writes with the trait [core::io::Write]; every write
+/// waits until the bytes are handed to QUIC. [SendStream::finish] tells the other side that
+/// nothing more comes.
+pub struct SendStream {
+    raw: *sys::SendStream_t,
+    timeout: Option<Duration>,
+    endpoint: Arc<Inner>,
+}
+
+impl SendStream {
+    fn empty(endpoint: Arc<Inner>) -> SendStream {
+        SendStream { raw: unchecked { sys::send_stream_default() }, timeout: None, endpoint }
+    }
+
+    /// Give up on a write that takes longer than `limit`, with `TimedOut`; `None` waits as
+    /// long as it takes.
+    pub fn set_timeout(&mut self, limit: Option<Duration>) {
+        self.timeout = limit;
+    }
+
+    /// The stream's number in its connection.
+    pub fn id(&self) -> u64 {
+        unchecked { sys::send_stream_id(&self.raw as **sys::SendStream_t) }
+    }
+
+    /// Say that nothing more comes: the other side reads to the end of what was written.
+    pub fn finish(mut self) -> Result<(), Error> {
+        let code = unchecked { sys::send_stream_finish(self.raw) };
+        self.raw = null();
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "finishing a stream"));
+        }
+        Ok(())
+    }
+}
+
+impl Write for SendStream {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, io::Error> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let stream = &self.raw as **sys::SendStream_t;
+        let code = match self.timeout {
+            Some(limit) => unchecked { sys::send_stream_write_timeout(stream, bytes_ref(bytes), millis(limit)) },
+            None => unchecked { sys::send_stream_write(stream, bytes_ref(bytes)) },
+        };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "writing to a stream").to_io());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<(), io::Error> {
+        Ok(())
+    }
+}
+
+impl Drop for SendStream {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unchecked {
+                sys::send_stream_free(self.raw);
+            }
+        }
+    }
+}
+
+unchecked impl Send for SendStream {}
+
+/// The receiving half of a stream. It reads with the trait [core::io::Read], which gives
+/// `read_exact` and `read_to_string`; a read of 0 bytes is the end of the stream.
+pub struct RecvStream {
+    raw: *sys::RecvStream_t,
+    timeout: Option<Duration>,
+    endpoint: Arc<Inner>,
+}
+
+impl RecvStream {
+    fn empty(endpoint: Arc<Inner>) -> RecvStream {
+        RecvStream { raw: unchecked { sys::recv_stream_default() }, timeout: None, endpoint }
+    }
+
+    /// Give up on a read that waits longer than `limit`, with `TimedOut`; `None` waits as
+    /// long as it takes.
+    pub fn set_timeout(&mut self, limit: Option<Duration>) {
+        self.timeout = limit;
+    }
+
+    /// The stream's number in its connection.
+    pub fn id(&self) -> u64 {
+        unchecked { sys::recv_stream_id(&self.raw as **sys::RecvStream_t) }
+    }
+
+    /// Read to the end of the stream, which may hold at most `limit` bytes: an error when it
+    /// holds more (the Rust crate's `read_to_end(limit)`). The stream's timeout bounds the
+    /// whole read.
+    pub fn read_to_end_limit(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
+        let ms = match self.timeout {
+            Some(limit) => millis(limit),
+            None => FOREVER_MS,
+        };
+        let mut data = unchecked { sys::rust_buffer_alloc(0) };
+        let code = unchecked { sys::recv_stream_read_to_end_timeout(&self.raw as **sys::RecvStream_t, &mut data as *sys::Vec_uint8_t, limit, ms) };
+        let bytes = take_buffer(data);
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, format("reading a stream to its end (at most {} bytes)", limit).as_str()));
+        }
+        Ok(bytes)
+    }
+}
+
+impl Read for RecvStream {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let stream = &self.raw as **sys::RecvStream_t;
+        let into = sys::slice_mut_uint8_t { ptr: buffer.ptr(), len: buffer.len() };
+        let read = match self.timeout {
+            Some(limit) => unchecked { sys::recv_stream_read_timeout(stream, into, millis(limit)) },
+            None => unchecked { sys::recv_stream_read(stream, into) },
+        };
+        if read == sys::READ_TIMEOUT {
+            return Err(Error::Timeout(String::from("reading from a stream")).to_io());
+        }
+        if read < 0 {
+            return Err(Error::Read(String::from("reading from a stream")).to_io());
+        }
+        Ok(read as usize)
+    }
+}
+
+impl Drop for RecvStream {
+    fn drop(&mut self) {
+        unchecked {
+            sys::recv_stream_free(self.raw);
+        }
+    }
+}
+
+unchecked impl Send for RecvStream {}

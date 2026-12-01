@@ -1,3 +1,212 @@
-//! iroh: peer-to-peer QUIC connections dialled by public key.
+//! iroh 1.0: QUIC connections between peers that dial each other by public key. iroh finds a
+//! way through: a direct path where hole punching works, a relay server where it does not.
+//! This is iroh's C library (`iroh-c-ffi` 0.101.0), built from its Rust source with the
+//! package, under an API shaped like the Rust crate's.
 //!
-//! The raw C API is in [iroh::sys].
+//!     const ALPN: str = "example/echo/0";
+//!
+//!     // the side that accepts
+//!     let endpoint = Endpoint::builder().alpn(ALPN).bind()?;
+//!     println("{}", EndpointTicket::new(endpoint.addr()));
+//!     while let Some(incoming) = endpoint.accept() {
+//!         let connection = incoming.accept()?;
+//!         let (mut send, mut recv) = connection.accept_bi()?;
+//!         let request = recv.read_to_end_limit(64 * 1024)?;
+//!         send.write_all(request.as_slice())?;
+//!         send.finish()?;
+//!         connection.closed()?;
+//!     }
+//!
+//!     // the side that dials, with the ticket the other printed
+//!     let endpoint = Endpoint::builder().bind()?;
+//!     let addr = EndpointTicket::parse(ticket)?.endpoint_addr();
+//!     let connection = endpoint.connect(addr, ALPN)?;
+//!     let (mut send, mut recv) = connection.open_bi()?;
+//!
+//! An [Endpoint] is one peer: its [SecretKey] is its identity, and the [PublicKey] of that key
+//! (its `id()`) is what others dial. An [EndpointAddr] is a public key with the relay URLs and
+//! IP addresses where the endpoint was seen; an [iroh::ticket::EndpointTicket] carries one as
+//! text. [Endpoint::connect] gives a [Connection] for one ALPN (the name of the protocol the
+//! two sides speak), and [Endpoint::accept] the connections others open. A connection carries
+//! streams, which read and write with the traits of `core::io`: [SendStream] and
+//! [RecvStream], opened two at a time with `open_bi` or one with `open_uni`, and unreliable
+//! datagrams.
+//!
+//! **Waiting.** Every call waits for what it does, as the calls of `core::net` do: a thread
+//! that accepts or reads is held until something comes, and serving many peers takes many
+//! threads (the router starts one for each connection). Timeouts are where the C library has
+//! them: [Endpoint::online_timeout], [Connection::read_datagram_timeout], and
+//! `set_timeout` on streams.
+//!
+//! **What the C library leaves out.** iroh's C API is smaller than the Rust crate's. Missing
+//! here for that reason: close codes and reasons (a connection closes with code 0), the id of
+//! the peer of an accepted connection, connection types and path watchers, stopping and
+//! resetting streams, stream priorities, custom relay maps, changing the ALPNs after binding,
+//! refusing an incoming connection before its handshake, and the messages of errors: an
+//! [Error] says what was being done and what kind of failure it was, and the details only
+//! reach iroh's log (call [enable_tracing] and set `IROH_C_LOG=warn`).
+//!
+//! **Building.** The package is built from Rust source the first time a project that uses it
+//! is built, which needs Rust (https://rustup.rs) and takes a minute or more. There is no
+//! browser build. The C API itself is in [iroh::sys].
+
+use core::io;
+use core::io::ErrorKind;
+use core::os;
+use core::sync::Atomic;
+use core::time::Duration;
+use iroh::sys;
+
+/// Why an iroh operation failed. Each variant carries what was being done
+/// (`"connecting to 3f5a…"`); iroh's C library gives no more than the kind of failure.
+pub enum Error {
+    /// The endpoint could not be bound.
+    Bind(String),
+    /// A connection could not be made.
+    Connect(String),
+    /// An incoming connection failed before it was established.
+    Accept(String),
+    /// A stream could not be opened or accepted: the connection is gone.
+    Stream(String),
+    /// Data could not be sent: the stream or the connection is gone.
+    Send(String),
+    /// Data could not be read: the stream or the connection is gone.
+    Read(String),
+    /// A time limit ran out.
+    Timeout(String),
+    /// The endpoint is closed, or a connection did not close cleanly.
+    Closed(String),
+    /// A relay URL, socket address, endpoint address or ticket that is not valid.
+    Addr(String),
+    /// A key that is not valid.
+    Key(String),
+    /// A failure of the I/O traits, from reading or writing a stream with them.
+    Io(io::Error),
+}
+
+impl Error {
+    /// The error as an `io::Error`, for the `core::io` traits of the streams.
+    pub fn to_io(self) -> io::Error {
+        let kind = match &self {
+            Error::Io(e) => return e.clone(),
+            Error::Timeout(_) => ErrorKind::TimedOut,
+            Error::Send(_) => ErrorKind::BrokenPipe,
+            Error::Read(_) => ErrorKind::ConnectionReset,
+            Error::Stream(_) | Error::Closed(_) => ErrorKind::NotConnected,
+            Error::Addr(_) | Error::Key(_) => ErrorKind::InvalidInput,
+            Error::Connect(_) => ErrorKind::ConnectionRefused,
+            Error::Bind(_) => ErrorKind::AddressNotAvailable,
+            Error::Accept(_) => ErrorKind::ConnectionAborted,
+        };
+        io::Error::new(kind, format("{}", self).as_str())
+    }
+
+    /// The error for a result code of the C library (`ENDPOINT_RESULT_*`).
+    fn from_code(code: u8, doing: str) -> Error {
+        let doing = String::from(doing);
+        match code {
+            sys::ENDPOINT_RESULT_BIND_ERROR => Error::Bind(doing),
+            sys::ENDPOINT_RESULT_ACCEPT_FAILED | sys::ENDPOINT_RESULT_INCOMING_ERROR => Error::Accept(doing),
+            sys::ENDPOINT_RESULT_ACCEPT_UNI_FAILED | sys::ENDPOINT_RESULT_ACCEPT_BI_FAILED => Error::Stream(doing),
+            sys::ENDPOINT_RESULT_CONNECT_UNI_ERROR | sys::ENDPOINT_RESULT_CONNECT_BI_ERROR => Error::Stream(doing),
+            sys::ENDPOINT_RESULT_CONNECT_ERROR => Error::Connect(doing),
+            sys::ENDPOINT_RESULT_ADDR_ERROR => Error::Addr(doing),
+            sys::ENDPOINT_RESULT_SEND_ERROR => Error::Send(doing),
+            sys::ENDPOINT_RESULT_READ_ERROR => Error::Read(doing),
+            sys::ENDPOINT_RESULT_TIMEOUT => Error::Timeout(doing),
+            _ => Error::Closed(doing),
+        }
+    }
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        let (doing, failure) = match self {
+            Error::Io(e) => {
+                fmt_into(e, out);
+                return;
+            }
+            Error::Bind(d) => (d, "the endpoint could not be bound"),
+            Error::Connect(d) => (d, "the connection could not be made"),
+            Error::Accept(d) => (d, "the incoming connection failed"),
+            Error::Stream(d) => (d, "the stream could not be opened"),
+            Error::Send(d) => (d, "sending failed"),
+            Error::Read(d) => (d, "reading failed"),
+            Error::Timeout(d) => (d, "timed out"),
+            Error::Closed(d) => (d, "closed"),
+            Error::Addr(d) => (d, "not a valid address"),
+            Error::Key(d) => (d, "not a valid key"),
+        };
+        out.push_str(doing.as_str());
+        out.push_str(": ");
+        out.push_str(failure);
+    }
+}
+
+static TRACING: Atomic<u32> = Atomic::new(0);
+
+/// Send iroh's log to standard error, at the level `IROH_C_LOG` names (`IROH_C_LOG=warn`,
+/// `IROH_C_LOG=iroh=debug`): where the reasons for failures are. Calls after the first do
+/// nothing.
+pub fn enable_tracing() {
+    if TRACING.fetch_add(1) == 0 {
+        unchecked {
+            sys::iroh_enable_tracing();
+        }
+    }
+}
+
+/// What the C library waits for when there is no time limit: 30 years.
+const FOREVER_MS: u64 = 1000 * 60 * 60 * 24 * 365 * 30;
+
+/// A time limit in the milliseconds the C library takes: at least one, at most `FOREVER_MS`.
+fn millis(limit: Duration) -> u64 {
+    let ms = limit.as_millis();
+    if ms == 0 {
+        1
+    } else if ms > FOREVER_MS {
+        FOREVER_MS
+    } else {
+        ms
+    }
+}
+
+/// A string the C library made, copied, and given back to it.
+fn take_c_string(text: *u8) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let copy = String::from_utf8_lossy(unchecked { os::c_bytes(text) });
+    unchecked {
+        sys::rust_free_string(text);
+    }
+    copy
+}
+
+/// `text` with a NUL at its end, for the C library; an error about `what` when it holds one.
+fn c_text(text: str, what: str) -> Result<String, Error> {
+    match os::cstring(text) {
+        Some(owned) => Ok(owned),
+        None => Err(Error::Addr(format("{} `{}` has a NUL byte in it", what, text))),
+    }
+}
+
+/// Bytes as the C library borrows them. Its pointer may not be null, even with no bytes.
+fn bytes_ref(bytes: [u8]) -> sys::slice_ref_uint8_t {
+    if bytes.is_empty() {
+        return sys::slice_ref_uint8_t { ptr: c"", len: 0 };
+    }
+    sys::slice_ref_uint8_t { ptr: bytes.ptr(), len: bytes.len() }
+}
+
+/// The bytes of a buffer the C library filled, copied, and the buffer given back to it.
+fn take_buffer(buffer: sys::Vec_uint8_t) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(buffer.len);
+    if buffer.len > 0 {
+        bytes.extend_from_slice(unchecked { slice_from_raw(buffer.ptr, buffer.len) });
+    }
+    unchecked {
+        sys::rust_buffer_free(buffer);
+    }
+    bytes
+}

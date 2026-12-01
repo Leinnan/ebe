@@ -1,0 +1,405 @@
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::sync::{Arc, Atomic};
+use core::thread;
+use core::time;
+use core::time::Duration;
+use iroh::sys;
+
+/// The ALPN of the connections [Endpoint::close] makes to wake the threads waiting in
+/// [Endpoint::accept]. No endpoint accepts it, so they fail at their handshake.
+const WAKE_ALPN: str = "ebe/iroh/wake/0";
+
+/// The endpoint's handle in the C library, freed with the last [Endpoint], [Connection] or
+/// stream that holds it.
+struct Inner {
+    raw: *sys::Endpoint_t,
+    id: PublicKey,
+    secret_key: SecretKey,
+    alpns: Vec<String>,
+    /// Set by `close`: `accept` gives no more connections and `connect` fails.
+    closing: Atomic<bool>,
+    /// How many threads wait in `accept`.
+    accepting: Atomic<u64>,
+}
+
+impl Inner {
+    fn handle(&self) -> **sys::Endpoint_t {
+        &self.raw as **sys::Endpoint_t
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // closes the connections gracefully, then frees the endpoint
+        unchecked {
+            sys::endpoint_close(self.raw);
+        }
+    }
+}
+
+// The C library guards the endpoint with a lock of its own.
+
+unchecked impl Send for Inner {}
+
+unchecked impl Sync for Inner {}
+
+/// Sets up an [Endpoint]: its key, the ALPNs it accepts, its relays and discovery. Made by
+/// [Endpoint::builder] or [Endpoint::empty_builder].
+pub struct Builder {
+    secret_key: Option<SecretKey>,
+    alpns: Vec<String>,
+    relay_mode: RelayMode,
+    discovery: Discovery,
+    bind_v4: Option<SocketAddr>,
+    bind_v6: Option<SocketAddr>,
+}
+
+impl Builder {
+    /// Use this key, and so this id, instead of a new one.
+    pub fn secret_key(mut self, key: SecretKey) -> Builder {
+        self.secret_key = Some(key);
+        self
+    }
+
+    /// Accept connections for this ALPN too. An endpoint that accepts none can still dial.
+    pub fn alpn(mut self, alpn: str) -> Builder {
+        self.alpns.push(String::from(alpn));
+        self
+    }
+
+    /// Accept connections for these ALPNs, in place of those set before:
+    /// `.alpns([ECHO, CHAT].as_slice())`.
+    pub fn alpns(mut self, alpns: [str]) -> Builder {
+        self.alpns.clear();
+        for alpn in alpns.iter() {
+            self.alpns.push(String::from(*alpn));
+        }
+        self
+    }
+
+    /// Use these relay servers.
+    pub fn relay_mode(mut self, mode: RelayMode) -> Builder {
+        self.relay_mode = mode;
+        self
+    }
+
+    /// Publish and look up addresses this way.
+    pub fn discovery(mut self, discovery: Discovery) -> Builder {
+        self.discovery = discovery;
+        self
+    }
+
+    /// Bind the UDP socket of this address's family (IPv4 or IPv6) to it. A port in use
+    /// gives way to a random one.
+    pub fn bind_addr(mut self, addr: SocketAddr) -> Builder {
+        if addr.is_ipv4() {
+            self.bind_v4 = Some(addr);
+        } else {
+            self.bind_v6 = Some(addr);
+        }
+        self
+    }
+
+    /// Make the endpoint: bind its sockets and start reaching its relay. Waits until the
+    /// sockets are bound, not until the endpoint is online ([Endpoint::online]).
+    pub fn bind(self) -> Result<Endpoint, Error> {
+        let Builder { secret_key, alpns, relay_mode, discovery, bind_v4, bind_v6 } = self;
+        let secret_key = match secret_key {
+            Some(key) => key,
+            None => SecretKey::generate(),
+        };
+        let v4 = match bind_v4 {
+            Some(addr) => {
+                let text = c_text(format("{}", addr).as_str(), "the address")?;
+                let handle = unchecked { sys::socket_addr_v4_default() };
+                if unchecked { sys::socket_addr_v4_from_string(text.as_str().ptr(), &handle as **sys::SocketAddrV4_t) } != sys::ADDR_RESULT_OK {
+                    unchecked {
+                        sys::socket_addr_v4_free(handle);
+                    }
+                    return Err(Error::Addr(format("reading the address `{}`", addr)));
+                }
+                handle
+            }
+            None => null(),
+        };
+        let v6 = match bind_v6 {
+            Some(addr) => {
+                let text = c_text(format("{}", addr).as_str(), "the address")?;
+                let handle = unchecked { sys::socket_addr_v6_default() };
+                if unchecked { sys::socket_addr_v6_from_string(text.as_str().ptr(), &handle as **sys::SocketAddrV6_t) } != sys::ADDR_RESULT_OK {
+                    unchecked {
+                        sys::socket_addr_v6_free(handle);
+                        if !v4.is_null() {
+                            sys::socket_addr_v4_free(v4);
+                        }
+                    }
+                    return Err(Error::Addr(format("reading the address `{}`", addr)));
+                }
+                handle
+            }
+            None => null(),
+        };
+        let mut config = unchecked { sys::endpoint_config_default() };
+        config.relay_mode = match relay_mode {
+            RelayMode::Disabled => sys::RELAY_MODE_DISABLED,
+            RelayMode::Default => sys::RELAY_MODE_DEFAULT,
+        };
+        config.discovery_cfg = match discovery {
+            Discovery::Off => sys::DISCOVERY_CONFIG_NONE,
+            Discovery::Dns => sys::DISCOVERY_CONFIG_D_N_S,
+            Discovery::Mdns => sys::DISCOVERY_CONFIG_MDNS,
+            Discovery::All => sys::DISCOVERY_CONFIG_ALL,
+        };
+        for alpn in alpns.iter() {
+            unchecked {
+                sys::endpoint_config_add_alpn(&mut config as *sys::EndpointConfig_t, bytes_ref(alpn.as_str().bytes()));
+            }
+        }
+        unchecked {
+            sys::endpoint_config_add_secret_key(&mut config as *sys::EndpointConfig_t, secret_key.clone().into_raw());
+        }
+        let raw = unchecked { sys::endpoint_default() };
+        // the addresses go to the call, which frees them
+        let code = unchecked { sys::endpoint_bind(&config as *sys::EndpointConfig_t, v4, v6, &raw as **sys::Endpoint_t) };
+        unchecked {
+            sys::endpoint_config_free(config);
+        }
+        if code != sys::ENDPOINT_RESULT_OK {
+            unchecked {
+                sys::endpoint_free(raw);
+            }
+            return Err(Error::from_code(code, "binding the endpoint"));
+        }
+        let id = secret_key.public();
+        let inner = Inner { raw, id, secret_key, alpns, closing: Atomic::new(false), accepting: Atomic::new(0) };
+        Ok(Endpoint { inner: Arc::new(inner) })
+    }
+}
+
+/// One peer: a QUIC endpoint on a UDP socket, which dials others by their id and accepts the
+/// connections they open. Clones are the same endpoint. It closes, letting its connections
+/// end gracefully, when the last clone and the last connection and stream it made are gone;
+/// [Endpoint::close] stops it accepting and dialing before that.
+pub struct Endpoint {
+    inner: Arc<Inner>,
+}
+
+impl Endpoint {
+    /// A builder for an endpoint with iroh's usual settings, those of the Rust crate's
+    /// `presets::N0`: a new key, n0's public relays, and n0's DNS discovery, which publishes
+    /// the endpoint's addresses and finds those of others from their id alone.
+    pub fn builder() -> Builder {
+        Builder {
+            secret_key: None,
+            alpns: Vec::new(),
+            relay_mode: RelayMode::Default,
+            discovery: Discovery::Dns,
+            bind_v4: None,
+            bind_v6: None,
+        }
+    }
+
+    /// A builder for an endpoint that uses these relays and no discovery: it dials with the
+    /// addresses it is given, and nobody finds it who is not told where it is.
+    pub fn empty_builder(relay_mode: RelayMode) -> Builder {
+        Builder { secret_key: None, alpns: Vec::new(), relay_mode, discovery: Discovery::Off, bind_v4: None, bind_v6: None }
+    }
+
+    /// An endpoint with iroh's usual settings that accepts no connections: one that dials.
+    pub fn bind() -> Result<Endpoint, Error> {
+        Endpoint::builder().bind()
+    }
+
+    /// The endpoint's id: the public key of its secret key.
+    pub fn id(&self) -> PublicKey {
+        self.inner.id
+    }
+
+    /// The endpoint's secret key.
+    pub fn secret_key(&self) -> &SecretKey {
+        &self.inner.secret_key
+    }
+
+    /// The ALPNs the endpoint accepts connections for.
+    pub fn alpns(&self) -> [String] {
+        self.inner.alpns.as_slice()
+    }
+
+    /// Where the endpoint can be reached now: its id, its relay (once connected to one) and
+    /// its IP addresses. Give it to whoever should dial this endpoint, as it is or as an
+    /// [iroh::ticket::EndpointTicket].
+    pub fn addr(&self) -> EndpointAddr {
+        let mut raw = unchecked { sys::endpoint_addr_default() };
+        let code = unchecked { sys::endpoint_addr(self.inner.handle(), &mut raw as *sys::EndpointAddr_t) };
+        let addr = if code == sys::ENDPOINT_RESULT_OK { EndpointAddr::from_raw(&raw) } else { EndpointAddr::new(self.inner.id) };
+        unchecked {
+            sys::endpoint_addr_free(raw);
+        }
+        addr
+    }
+
+    /// Wait until the endpoint is online: connected to its home relay and with a direct
+    /// address. Without relays that never happens; see [Endpoint::online_timeout].
+    pub fn online(&self) -> Result<(), Error> {
+        self.online_timeout(Duration::from_millis(FOREVER_MS))
+    }
+
+    /// Wait at most `limit` until the endpoint is online.
+    pub fn online_timeout(&self, limit: Duration) -> Result<(), Error> {
+        let code = unchecked { sys::endpoint_online(self.inner.handle(), millis(limit)) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            return Err(Error::from_code(code, "waiting to be online"));
+        }
+        Ok(())
+    }
+
+    /// Open a connection to the endpoint at `addr`, to speak the protocol `alpn`, which the
+    /// other side must accept. Waits for the handshake. Dialing by id alone (an
+    /// [EndpointAddr] with no places in it) needs discovery.
+    pub fn connect(&self, addr: EndpointAddr, alpn: str) -> Result<Connection, Error> {
+        let doing = format("connecting to {} for `{}`", addr.id.fmt_short(), alpn);
+        if self.is_closed() {
+            return Err(Error::Closed(doing));
+        }
+        let raw_addr = addr.to_raw()?;
+        let raw = unchecked { sys::connection_default() };
+        // the address goes to the call, which frees it
+        let code = unchecked { sys::endpoint_connect(self.inner.handle(), bytes_ref(alpn.bytes()), raw_addr, &raw as **sys::Connection_t) };
+        if code != sys::ENDPOINT_RESULT_OK {
+            unchecked {
+                sys::connection_free(raw);
+            }
+            return Err(Error::from_code(code, doing.as_str()));
+        }
+        Ok(Connection::new(raw, alpn.bytes().to_vec(), self.inner.share()))
+    }
+
+    /// Wait for the next connection another endpoint opens, for any of the ALPNs this one
+    /// accepts. `None` once the endpoint is closed. The handshake has happened by the time it
+    /// returns: [Incoming::accept] gives the connection, or the error it failed with.
+    pub fn accept(&self) -> Option<Incoming> {
+        // counted before `closing` is read: `close` sets `closing` and then reads the count,
+        // so it either sees this thread or this thread sees it closing
+        self.inner.accepting.fetch_add(1);
+        if self.is_closed() {
+            self.inner.accepting.fetch_sub(1);
+            return None;
+        }
+        let raw = unchecked { sys::connection_default() };
+        let mut alpn = unchecked { sys::rust_buffer_alloc(0) };
+        let code = unchecked { sys::endpoint_accept_any(self.inner.handle(), &mut alpn as *sys::Vec_uint8_t, &raw as **sys::Connection_t) };
+        self.inner.accepting.fetch_sub(1);
+        let alpn = take_buffer(alpn);
+        if code != sys::ENDPOINT_RESULT_OK || self.is_closed() {
+            unchecked {
+                sys::connection_free(raw);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            return Some(Incoming { connection: Err(Error::from_code(code, "accepting a connection")) });
+        }
+        Some(Incoming { connection: Ok(Connection::new(raw, alpn, self.inner.share())) })
+    }
+
+    /// Stop accepting and dialing, for every clone of the endpoint: [Endpoint::accept] gives
+    /// `None`, also to the threads waiting in it now, and [Endpoint::connect] fails. The
+    /// connections that are open stay open; the endpoint itself closes when the last of them
+    /// and of its clones is gone.
+    pub fn close(&self) {
+        if self.inner.closing.swap(true) {
+            return;
+        }
+        if self.inner.accepting.load() == 0 {
+            return;
+        }
+        // A thread in `accept` waits for a connection and nothing else: give it one. The C
+        // library refuses to dial its own endpoint, so another dials, with an ALPN nobody
+        // accepts; the accept fails at the handshake and sees the endpoint closing.
+        thread::spawn_with(self.inner.share(), |inner| wake_acceptors(inner)).detach();
+    }
+
+    /// Whether [Endpoint::close] was called on the endpoint or a clone of it.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closing.load()
+    }
+
+    /// Tell the endpoint that the network may have changed (an interface came up or went
+    /// down), so that it looks for its addresses again.
+    pub fn network_change(&self) {
+        unchecked {
+            sys::endpoint_network_change(self.inner.handle());
+        }
+    }
+
+    /// Whether two handles are the same endpoint.
+    pub fn ptr_eq(&self, other: &Endpoint) -> bool {
+        self.inner.ptr_eq(&other.inner)
+    }
+}
+
+impl Clone for Endpoint {
+    fn clone(&self) -> Endpoint {
+        Endpoint { inner: self.inner.share() }
+    }
+}
+
+impl Fmt for Endpoint {
+    fn fmt(&self, out: &mut String) {
+        out.push_str("Endpoint(");
+        out.push_str(self.inner.id.fmt_short().as_str());
+        out.push_str(")");
+    }
+}
+
+/// Dial the closing endpoint until no thread waits in its `accept`, from a short-lived
+/// endpoint of its own.
+fn wake_acceptors(inner: Arc<Inner>) {
+    let Ok(waker) = Endpoint::empty_builder(RelayMode::Disabled).bind() else { return };
+    let endpoint = Endpoint { inner };
+    let mut target = EndpointAddr::new(endpoint.id());
+    for addr in loopback_addrs(&endpoint.addr()).iter() {
+        target = target.with_ip_addr(*addr);
+    }
+    let mut tries = 0;
+    while endpoint.inner.accepting.load() > 0 && tries < 50 {
+        let _ = waker.connect(target.clone(), WAKE_ALPN);
+        time::sleep(Duration::from_millis(20));
+        tries += 1;
+    }
+}
+
+/// The addresses of `addr` with those of the loopback interface on the same ports first:
+/// they reach this machine whatever its network.
+fn loopback_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for found in addr.ip_addrs().iter() {
+        let local = if found.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::localhost()), found.port())
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::localhost()), found.port())
+        };
+        if !out.contains(&local) {
+            out.push(local);
+        }
+    }
+    for found in addr.ip_addrs().iter() {
+        if !out.contains(found) {
+            out.push(*found);
+        }
+    }
+    out
+}
+
+/// A connection another endpoint opened, as [Endpoint::accept] gives it.
+pub struct Incoming {
+    connection: Result<Connection, Error>,
+}
+
+impl Incoming {
+    /// The connection, or why it could not be established.
+    pub fn accept(self) -> Result<Connection, Error> {
+        let Incoming { connection } = self;
+        connection
+    }
+}

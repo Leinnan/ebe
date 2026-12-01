@@ -1,0 +1,63 @@
+//! Tickets: an [iroh::EndpointAddr] as one line of text, to hand to whoever should dial the
+//! endpoint (iroh's Rust crate `iroh-tickets`).
+
+use iroh;
+use iroh::sys;
+use iroh::{EndpointAddr, Error};
+use core::os;
+
+/// An endpoint's address as text: `endpoint` followed by the id, relays and IP addresses in
+/// a compact encoding. It is the same text iroh's other libraries read and write.
+pub struct EndpointTicket {
+    addr: EndpointAddr,
+}
+
+impl EndpointTicket {
+    /// The ticket of this address.
+    pub fn new(addr: EndpointAddr) -> EndpointTicket {
+        EndpointTicket { addr }
+    }
+
+    /// Read a ticket.
+    pub fn parse(text: str) -> Result<EndpointTicket, Error> {
+        let Some(owned) = os::cstring(text.trim()) else {
+            return Err(Error::Addr(String::from("reading a ticket with a NUL byte in it")));
+        };
+        let mut raw = unchecked { sys::endpoint_addr_default() };
+        let code = unchecked { sys::endpoint_addr_from_string(owned.as_str().ptr(), &mut raw as *sys::EndpointAddr_t) };
+        if code != sys::ADDR_RESULT_OK {
+            unchecked {
+                sys::endpoint_addr_free(raw);
+            }
+            return Err(Error::Addr(format("reading the ticket `{}`", text.trim())));
+        }
+        let addr = EndpointAddr::from_raw(&raw);
+        unchecked {
+            sys::endpoint_addr_free(raw);
+        }
+        Ok(EndpointTicket { addr })
+    }
+
+    /// The address in the ticket.
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.addr.clone()
+    }
+}
+
+impl Fmt for EndpointTicket {
+    fn fmt(&self, out: &mut String) {
+        let Ok(raw) = self.addr.to_raw() else {
+            return;
+        };
+        let text = unchecked { sys::endpoint_addr_as_str(&raw as *sys::EndpointAddr_t) };
+        if !text.is_null() {
+            out.push_str(String::from_utf8_lossy(unchecked { os::c_bytes(text) }).as_str());
+            unchecked {
+                sys::rust_free_string(text);
+            }
+        }
+        unchecked {
+            sys::endpoint_addr_free(raw);
+        }
+    }
+}

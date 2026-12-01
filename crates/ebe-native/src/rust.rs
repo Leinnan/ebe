@@ -102,46 +102,66 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
         _ => family.join("cargo-target"),
     };
     let built = target_dir.join(triple).join("release").join(archive_name(&cargo.lib));
-    // Without its output cargo runs `rustc` for the crate again, which reports the
-    // libraries; a crate cargo finds up to date reports nothing.
-    let _ = std::fs::remove_file(&built);
-    let mut command = Command::new(&program);
-    command
-        .arg("rustc")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .args(["--lib", "--release", "--locked", "--crate-type", "staticlib", "--target", triple])
-        .arg("--target-dir")
-        .arg(&target_dir);
-    if !cargo.features.is_empty() {
-        command.arg("--features").arg(cargo.features.join(","));
-    }
-    command.args(["--", "--print", "native-static-libs"]);
-    command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
-    // cargo finds `rustc` next to itself when it was found in ~/.cargo/bin
-    if let Some(bin) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let mut path = vec![bin.to_path_buf()];
-        if let Some(existing) = std::env::var_os("PATH") {
-            path.extend(std::env::split_paths(&existing));
+    let run = || -> Result<String, String> {
+        let mut command = Command::new(&program);
+        command
+            .arg("rustc")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .args(["--lib", "--release", "--locked", "--crate-type", "staticlib", "--target", triple])
+            .arg("--target-dir")
+            .arg(&target_dir);
+        if !cargo.features.is_empty() {
+            command.arg("--features").arg(cargo.features.join(","));
         }
-        if let Ok(joined) = std::env::join_paths(path) {
-            command.env("PATH", joined);
+        command.args(["--", "--print", "native-static-libs"]);
+        command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
+        // cargo finds `rustc` next to itself when it was found in ~/.cargo/bin
+        if let Some(bin) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut path = vec![bin.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                path.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(path) {
+                command.env("PATH", joined);
+            }
         }
+        let out = command.output().map_err(|e| {
+            format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display())
+        })?;
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            let lines: Vec<&str> = stderr.lines().collect();
+            let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+            return Err(format!("building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"));
+        }
+        Ok(stderr)
+    };
+    let reported = |stderr: &str| stderr.lines().find_map(|line| line.split_once("native-static-libs:").map(|(_, libs)| libs.trim().to_string()));
+    // `rustc` reports the libraries when it makes the archive, and cargo says nothing of a
+    // crate it finds up to date; so what it reported is kept next to the archive, for the
+    // archive it was reported for. (Another project may have built it in a shared target
+    // directory.)
+    let report = built.with_extension("ebe-libs");
+    let mut libs = reported(&run()?).or_else(|| {
+        let text = std::fs::read_to_string(&report).ok()?;
+        let (stamp, libs) = text.split_once('\n')?;
+        (Some(stamp) == built_stamp(&built).as_deref()).then(|| libs.to_string())
+    });
+    if libs.is_none() {
+        // without its output cargo runs `rustc` for the crate again
+        let _ = std::fs::remove_file(&built);
+        libs = reported(&run()?);
     }
-    let out = command
-        .output()
-        .map_err(|e| format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display()))?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        let lines: Vec<&str> = stderr.lines().collect();
-        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-        return Err(format!("building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"));
-    }
-    let Some(needs) = stderr.lines().find_map(|line| line.split_once("native-static-libs:").map(|(_, libs)| parse_link_needs(libs))) else {
+    let Some(libs) = libs else {
         return Err(format!(
             "cargo built the Rust library of package `{package}` but `rustc` did not report the system libraries it needs"
         ));
     };
+    if let Some(stamp) = built_stamp(&built) {
+        let _ = std::fs::write(&report, format!("{stamp}\n{libs}"));
+    }
+    let needs = parse_link_needs(&libs);
     if !built.is_file() {
         return Err(format!("cargo did not make {} for package `{package}`", built.display()));
     }
@@ -186,6 +206,13 @@ fn add(lib: &mut NativeLib, archive: PathBuf, needs: LinkNeeds) {
         }
     }
     lib.link_flags.extend(needs.flags);
+}
+
+/// The size and time of change of the archive cargo made, which tell one build from another.
+fn built_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{} {}", meta.len(), modified.as_nanos()))
 }
 
 /// The file cargo makes for a static library.

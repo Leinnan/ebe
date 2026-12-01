@@ -115,3 +115,186 @@ fn the_structs_are_laid_out_as_in_c() {
     assert_eq!(ebe.code, 0, "{}", ebe.stderr);
     assert_eq!(ebe.stdout, c);
 }
+
+/// Two endpoints on this machine, with relays and discovery off: keys, tickets, streams both
+/// ways and one way, `core::io` reads, limits and timeouts, datagrams, an endpoint that dials
+/// while a thread of its own waits in `accept`, and `close` waking that thread.
+const CORE: &str = r#"
+use iroh;
+use iroh::{Connection, Endpoint, PublicKey, RelayMode, SecretKey};
+use iroh::ticket::EndpointTicket;
+use core::io::{ErrorKind, Read, Write};
+use core::thread;
+use core::time::Duration;
+
+const ECHO: str = "test/echo/0";
+const OTHER: str = "test/other/0";
+
+/// Accept connections until the endpoint closes, each on a thread of its own.
+fn serve(endpoint: Endpoint) -> u32 {
+    let mut served = 0;
+    while let Some(incoming) = endpoint.accept() {
+        let Ok(connection) = incoming.accept() else { continue };
+        served += 1;
+        thread::spawn_with(connection, |connection| handle(connection)).detach();
+    }
+    served
+}
+
+fn handle(connection: Connection) {
+    if connection.alpn() == ECHO.bytes() {
+        // echo each pair of streams until the connection goes
+        while let Ok((mut send, mut recv)) = connection.accept_bi() {
+            let Ok(data) = recv.read_to_end_limit(1 << 20) else { break };
+            let _ = send.write_all(data.as_slice());
+            let _ = send.finish();
+        }
+        return;
+    }
+    // OTHER: a stream's length comes back as a datagram, a datagram comes back reversed
+    let mut recv = connection.accept_uni().unwrap();
+    let data = recv.read_to_end_limit(1000).unwrap();
+    connection.send_datagram(format("uni:{}", data.len()).as_str().bytes()).unwrap();
+    let mut ping = connection.read_datagram().unwrap();
+    ping.reverse();
+    connection.send_datagram(ping.as_slice()).unwrap();
+    let _ = connection.closed();
+}
+
+fn text(bytes: [u8]) -> String {
+    String::from_utf8_lossy(bytes)
+}
+
+fn local(alpns: [str]) -> Endpoint {
+    Endpoint::empty_builder(RelayMode::Disabled).alpns(alpns).bind().unwrap()
+}
+
+fn main() {
+    // keys
+    let key = SecretKey::generate();
+    println("secret key read back: {}", SecretKey::parse(key.to_hex().as_str()).unwrap().public() == key.public());
+    println("public key read back: {}", PublicKey::parse(format("{}", key.public()).as_str()).unwrap() == key.public());
+    match PublicKey::parse("not a key") {
+        Ok(_) => println("a bad key reads"),
+        Err(e) => println("bad key: {}", e),
+    }
+
+    let server = Endpoint::empty_builder(RelayMode::Disabled).secret_key(key.clone()).alpns([ECHO, OTHER].as_slice()).bind().unwrap();
+    println("id is the key's: {}", server.id() == key.public());
+    let ticket = format("{}", EndpointTicket::new(server.addr()));
+    let back = EndpointTicket::parse(ticket.as_str()).unwrap().endpoint_addr();
+    println("ticket: {} {} {}", ticket.starts_with("endpoint"), back.id == server.id(), back.ip_addrs().len() == server.addr().ip_addrs().len());
+    match EndpointTicket::parse("endpointnope") {
+        Ok(_) => println("a bad ticket reads"),
+        Err(e) => println("bad ticket: {}", e),
+    }
+
+
+    let worker = thread::spawn_with(server.clone(), |e| serve(e));
+    let client = Endpoint::empty_builder(RelayMode::Disabled).bind().unwrap();
+    let conn = client.connect(server.addr(), ECHO).unwrap();
+    println("alpn: {}", text(conn.alpn()));
+
+    let (mut send, mut recv) = conn.open_bi().unwrap();
+    send.write_all("hello".bytes()).unwrap();
+    send.finish().unwrap();
+    println("echo: {}", text(recv.read_to_end_limit(100).unwrap().as_slice()));
+
+    let (mut send, mut recv) = conn.open_bi().unwrap();
+    send.write_all("0123456789".bytes()).unwrap();
+    send.finish().unwrap();
+    let mut four: [u8; 4] = [0; 4];
+    recv.read_exact(four.as_mut_slice()).unwrap();
+    println("read_exact: {} then {}", text(four.as_slice()), recv.read_to_string().unwrap());
+
+    let (mut send, mut recv) = conn.open_bi().unwrap();
+    send.write_all("longer than four".bytes()).unwrap();
+    send.finish().unwrap();
+    match recv.read_to_end_limit(4) {
+        Ok(_) => println("the limit is not kept"),
+        Err(e) => println("over the limit: {}", e),
+    }
+
+    // nothing comes back while the stream is not finished
+    let (mut send, mut recv) = conn.open_bi().unwrap();
+    send.write_all("x".bytes()).unwrap();
+    recv.set_timeout(Some(Duration::from_millis(200)));
+    let mut one: [u8; 1] = [0];
+    match recv.read(one.as_mut_slice()) {
+        Ok(n) => println("read {} with nothing sent", n),
+        Err(e) => println("timed out: {}", e.is(ErrorKind::TimedOut)),
+    }
+    println("rtt under a second: {}", conn.rtt() < Duration::from_secs(1));
+
+    // a stream one way, datagrams both ways
+    let other = client.connect(server.addr(), OTHER).unwrap();
+    println("datagrams: {}", other.max_datagram_size().is_some());
+    let mut uni = other.open_uni().unwrap();
+    uni.write_all("eight by".bytes()).unwrap();
+    uni.finish().unwrap();
+    println("{}", text(other.read_datagram_timeout(Duration::from_secs(5)).unwrap().as_slice()));
+    other.send_datagram("ping".bytes()).unwrap();
+    println("{}", text(other.read_datagram_timeout(Duration::from_secs(5)).unwrap().as_slice()));
+    match other.read_datagram_timeout(Duration::from_millis(100)) {
+        Ok(_) => println("a datagram from nowhere"),
+        Err(e) => println("no datagram: {}", e),
+    }
+    other.close();
+
+    // the server dials out while a thread of its own waits in accept
+    let third = local([ECHO].as_slice());
+    
+    let third_worker = thread::spawn_with(third.clone(), |e| serve(e));
+    let out = server.connect(third.addr(), ECHO).unwrap();
+    let (mut send, mut recv) = out.open_bi().unwrap();
+    send.write_all("both ways".bytes()).unwrap();
+    send.finish().unwrap();
+    println("dialing while accepting: {}", text(recv.read_to_end_limit(100).unwrap().as_slice()));
+    out.close();
+
+    // closing wakes the threads waiting in accept
+    conn.close();
+    client.close();
+    match client.connect(server.addr(), ECHO) {
+        Ok(_) => println("a closed endpoint dials"),
+        Err(iroh::Error::Closed(_)) => println("a closed endpoint does not dial"),
+        Err(e) => println("{}", e),
+    }
+    server.close();
+    println("server served {}", worker.join());
+    third.close();
+    println("third served {}", third_worker.join());
+}
+"#;
+
+#[test]
+#[ignore = "builds iroh with cargo"]
+fn endpoints_talk_over_loopback() {
+    let ws = Workspace::with_manifest(&manifest("talk"), &[("src/main.ebe", CORE)]);
+    let out = run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "secret key read back: true\n\
+         public key read back: true\n\
+         bad key: reading the public key `not a key`: not a valid key\n\
+         id is the key's: true\n\
+         ticket: true true true\n\
+         bad ticket: reading the ticket `endpointnope`: not a valid address\n\
+         alpn: test/echo/0\n\
+         echo: hello\n\
+         read_exact: 0123 then 456789\n\
+         over the limit: reading a stream to its end (at most 4 bytes): reading failed\n\
+         timed out: true\n\
+         rtt under a second: true\n\
+         datagrams: true\n\
+         uni:8\n\
+         gnip\n\
+         no datagram: reading a datagram: timed out\n\
+         dialing while accepting: both ways\n\
+         a closed endpoint does not dial\n\
+         server served 2\n\
+         third served 1\n\
+         "
+    );
+}
