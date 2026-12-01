@@ -88,8 +88,10 @@ fn cache_survives_restart() {
         let engine = ws.engine();
         assert!(engine.build().output.is_some());
     }
-    // a fresh engine (as after a daemon restart) is served entirely from redb
+    // a fresh engine (as after a daemon restart) is served entirely from redb: its check
+    // decodes what was stored (a build alone would be answered by the build memo)
     let engine = ws.engine();
+    assert!(engine.diagnostics(ebe_engine::View::Disk).values().all(|d| d.is_empty()));
     let result = engine.build();
     assert!(result.output.is_some());
     let c = engine.counters();
@@ -99,6 +101,44 @@ fn cache_survives_restart() {
         "{c:?}"
     );
     assert!(c.disk_hits > 0);
+}
+
+#[test]
+fn an_unchanged_project_after_a_restart_is_answered_without_planning() {
+    let ws = Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"memo\"); }\n")]);
+    let first = {
+        let engine = ws.engine();
+        let result = engine.build();
+        assert!(result.output.is_some(), "{}", render(&ws.root, &result));
+        result
+    };
+    // nothing changed: the first build of a fresh engine decodes nothing and links nothing,
+    // and says what the last build said
+    let engine = ws.engine();
+    let result = engine.build();
+    assert_eq!(result.output, first.output);
+    assert_eq!(result.diagnostics, first.diagnostics);
+    assert!(render(&ws.root, &result).contains("unused variable"), "{}", render(&ws.root, &result));
+    let c = engine.counters();
+    assert_eq!((c.parse, c.checked, c.plans, c.links, c.disk_hits), (0, 0, 0, 0, 0), "{c:?}");
+    drop(engine);
+
+    // a changed source is built as usual
+    ws.write("src/main.ebe", "fn main() { println(\"memo changed\"); }\n");
+    let engine = ws.engine();
+    let result = engine.build();
+    let run = std::process::Command::new(result.output.unwrap()).output().unwrap();
+    assert_eq!(run.stdout, b"memo changed\n");
+    assert!(engine.counters().links == 1);
+    drop(engine);
+
+    // and so is a program that was replaced
+    let output = first.output.unwrap();
+    std::fs::write(&output, b"not the program").unwrap();
+    let engine = ws.engine();
+    let result = engine.build();
+    let run = std::process::Command::new(result.output.unwrap()).output().unwrap();
+    assert_eq!(run.stdout, b"memo changed\n");
 }
 
 /// A cache file that cannot be read is put aside, and the project builds from nothing.

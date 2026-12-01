@@ -501,6 +501,9 @@ pub(crate) struct State {
     mem_tick: u64,
     /// The object files this daemon wrote or checked for a link, as it left them.
     pub(crate) object_files: HashMap<PathBuf, FileStamp>,
+    /// The build memos this daemon wrote, by key: the disk revision and the programs' stamps
+    /// they were written for.
+    pub(crate) memos: HashMap<String, (u64, Vec<Option<FileStamp>>)>,
     /// What the last link plan's `mono::collect` worked out, for the next one.
     pub(crate) mono_cache: ebe_mir::mono::MonoCache,
     /// Links of programs whose own code calls frameworks that a C package's dev shared
@@ -771,6 +774,7 @@ impl Engine {
                 object_files: HashMap::new(),
                 framework_links: Default::default(),
                 mono_cache: Default::default(),
+                memos: HashMap::new(),
                 mem_tick: 0,
                 pending: Vec::new(),
                 links: HashMap::new(),

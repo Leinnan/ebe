@@ -495,6 +495,17 @@ impl Engine {
         // Builds share native archives and can target the same output. Editor sessions
         // still use the compiler state independently while code is generated.
         let _build = self.build_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // a daemon's first build of programs it finds as the last one left them
+        let memoized = target == Target::Program && !patch && !options.hot;
+        // what the native step answered while the memo was checked, for the first attempt
+        let mut carried: Option<Carried> = None;
+        if memoized {
+            match self.memoized_build(options, bins, &mut prepare_native) {
+                Ok(result) => return result,
+                Err(native) => carried = native,
+            }
+        }
+        let mut built_from_native: Vec<NativeLib> = Vec::new();
         const MAX_ATTEMPTS: usize = 3;
         let mut plan = None;
         for _ in 0..MAX_ATTEMPTS {
@@ -515,9 +526,14 @@ impl Engine {
                 let ws = s.ws.clone();
                 let revision = s.st.disk_revision;
                 drop(s);
-                let native_start = Instant::now();
-                let native = prepare_native(&self.root, &ws);
-                let native_time = native_start.elapsed();
+                let (native, native_time) = match carried.take() {
+                    Some((seen, native, time)) if seen == revision => (native, time),
+                    _ => {
+                        let native_start = Instant::now();
+                        let native = prepare_native(&self.root, &ws);
+                        (native, native_start.elapsed())
+                    }
+                };
                 s = self.refreshed_disk_session();
                 result.revision = s.st.disk_revision;
                 s.st.timings.native += micros(native_time);
@@ -539,6 +555,7 @@ impl Engine {
                 Vec::new()
             };
             result.notes.extend(native.iter().filter_map(NativeLib::note));
+            built_from_native.clone_from(&native);
             let programs: Vec<(Target, Option<Binary>)> = match target {
                 Target::Program => match s.binaries(bins) {
                     Ok(mut found) => {
@@ -622,7 +639,171 @@ impl Engine {
             s.record_link(plan);
             s.flush();
         }
+        if memoized && result.error.is_none() && !result.has_errors() {
+            let mut s = self.session(View::Disk);
+            s.remember_build(options, bins, &built_from_native, &result);
+            s.flush();
+        }
         result
+    }
+
+    /// The result of the last build of `bins`, when this daemon has not planned one yet and
+    /// nothing it was made from has changed since: the sources, the manifests, the native
+    /// libraries, the files the program includes, the environment, and the programs it made.
+    /// Checking that takes a scan, not the decoding of every file's syntax and checked code.
+    fn memoized_build(
+        &self,
+        options: BuildOptions,
+        bins: &Bins,
+        prepare_native: &mut impl FnMut(&Path, &Workspace) -> Result<Vec<NativeLib>, String>,
+    ) -> Result<BuildResult, Option<Carried>> {
+        // a daemon with the project in memory plans as fast as it would check this
+        if !self.session(View::Disk).st.mem.is_empty() || std::env::var("EBE_BUILD_MEMO").is_ok_and(|v| v == "0") {
+            return Err(None);
+        }
+        let s = self.refreshed_disk_session();
+        let Some((_, bytes)) = s.engine.cache.get(Stage::Links, &memo_key(options, bins)) else { return Err(None) };
+        let Ok(memo) = postcard::from_bytes::<BuildMemo>(&bytes) else { return Err(None) };
+        let revision = s.st.disk_revision;
+        let ws = s.ws.clone();
+        drop(s);
+        let native = if native_configured(&ws) {
+            let started = Instant::now();
+            let native = prepare_native(&self.root, &ws);
+            let elapsed = started.elapsed();
+            match native {
+                Ok(libs) if !libs.iter().any(|lib| lib.built.is_some() || lib.rust_built.is_some()) => libs,
+                // what was compiled, or the error, is the build's to report
+                other => return Err(Some((revision, other, elapsed))),
+            }
+        } else {
+            Vec::new()
+        };
+        let carried = || if native.is_empty() { None } else { Some((revision, Ok(native.clone()), Duration::ZERO)) };
+        let s = self.refreshed_disk_session();
+        if s.st.disk_revision != revision || s.memo_inputs(options, bins, &native) != memo.inputs {
+            return Err(carried());
+        }
+        let unchanged = |files: &[(PathBuf, Option<FileStamp>)]| {
+            files.iter().all(|(path, stamp)| ebe_cache::file_stamp(path).ok() == *stamp)
+        };
+        if !unchanged(&memo.extra) || !unchanged(&memo.libraries)
+            || !memo.outputs.iter().all(|(_, path, stamp)| output_stamp(path) == Some(*stamp))
+        {
+            return Err(carried());
+        }
+        Ok(BuildResult {
+            diagnostics: memo.diagnostics,
+            output: memo.outputs.first().map(|(_, path, _)| path.clone()),
+            outputs: memo.outputs.into_iter().map(|(name, path, _)| (name, path)).collect(),
+            libraries: memo.libraries.into_iter().map(|(path, _)| path).collect(),
+            revision,
+            ..BuildResult::default()
+        })
+    }
+}
+
+/// What the native step answered while a build memo was checked, at this disk revision,
+/// and how long it took: the build uses it while the revision is the same.
+type Carried = (u64, Result<Vec<NativeLib>, String>, Duration);
+
+/// What a build of programs made, and what it was made from, for `Engine::memoized_build`.
+#[derive(Serialize, Deserialize)]
+struct BuildMemo {
+    /// `Session::memo_inputs`.
+    inputs: Hash,
+    /// The files the programs include and their icons, as they were (`None`: not there).
+    extra: Vec<(PathBuf, Option<FileStamp>)>,
+    outputs: Vec<(String, PathBuf, FileStamp)>,
+    libraries: Vec<(PathBuf, Option<FileStamp>)>,
+    diagnostics: BTreeMap<PathBuf, Vec<FileDiagnostic>>,
+}
+
+/// Where the memo of a build of `bins` with `options` is kept, among the links.
+fn memo_key(options: BuildOptions, bins: &Bins) -> String {
+    format!("memo\0{options:?}\0{bins:?}")
+}
+
+impl Session<'_> {
+    /// What a build of `bins` with `options` is made from, short of what checking makes of
+    /// the sources: every source as it reads, the manifests, the options, the native
+    /// libraries, and the environment the compiler, `cc` and `pkg-config` see.
+    fn memo_inputs(&self, options: BuildOptions, bins: &Bins, native: &[NativeLib]) -> Hash {
+        let mut fp = Fingerprint::new("build memo");
+        fp.str(&format!("{options:?} {bins:?} {:?}", self.engine.scope)).str(ebe_sema::target::current().name());
+        fp.str(&format!("{:?}", (&self.ws.manifest, &self.ws.deps, &self.ws.errors)));
+        for (logical, file) in &self.st.files {
+            fp.str(logical).hash(&file.hash).str(file.error.as_deref().unwrap_or(""));
+        }
+        for lib in native {
+            fp.str(&format!(
+                "{} {:?} {:?} {:?} {:?} {:?}",
+                lib.package, lib.archive, lib.rust_archive, lib.libs, lib.frameworks, lib.link_flags
+            ));
+        }
+        let mut vars: Vec<(String, String)> = std::env::vars()
+            .filter(|(key, _)| {
+                (key.starts_with("EBE_") && key != "EBE_DAEMON_IDLE_SECS")
+                    || matches!(
+                        key.as_str(),
+                        "CC" | "PATH" | "SDKROOT" | "MACOSX_DEPLOYMENT_TARGET" | "EMSDK" | "EMCC" | "EMAR" | "PKG_CONFIG_PATH"
+                    )
+            })
+            .collect();
+        vars.sort();
+        for (key, value) in vars {
+            fp.str(&key).str(&value);
+        }
+        fp.finish()
+    }
+
+    /// Keep what a successful build of programs made, for a later daemon's first build.
+    fn remember_build(&mut self, options: BuildOptions, bins: &Bins, native: &[NativeLib], result: &BuildResult) {
+        // the memo this daemon wrote last is still the one, unless a file changed since or a
+        // program was linked again
+        let key = memo_key(options, bins);
+        let outputs: Vec<Option<FileStamp>> = result.outputs.iter().map(|(_, path)| output_stamp(path)).collect();
+        let written = (self.st.disk_revision, outputs);
+        if self.st.memos.get(&key) == Some(&written) {
+            return;
+        }
+        self.st.memos.insert(key, written);
+        let stamp = |path: &Path| ebe_cache::file_stamp(path).ok();
+        let mut extra: BTreeSet<PathBuf> = BTreeSet::new();
+        for entries in self.st.mem.iter().filter(|((stage, _), _)| *stage == Stage::Checked).map(|(_, v)| v) {
+            for (_, value) in entries {
+                if let Ok(record) = value.clone().downcast::<crate::CheckedRecord>() {
+                    extra.extend(record.value.includes.iter().map(|file| file.path.clone()));
+                }
+            }
+        }
+        let target = crate::metadata::MetadataTarget::for_target(ebe_sema::target::current().is_wasm());
+        for (name, _) in &result.outputs {
+            if let Some(icon) = crate::metadata::resolve(&self.ws.manifest, &self.engine.root, name, target).icon {
+                extra.insert(icon);
+            }
+        }
+        let Some(outputs) = result.outputs.iter()
+            .map(|(name, path)| Some((name.clone(), path.clone(), output_stamp(path)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let memo = BuildMemo {
+            inputs: self.memo_inputs(options, bins, native),
+            extra: extra.into_iter().map(|path| { let s = stamp(&path); (path, s) }).collect(),
+            outputs,
+            libraries: result.libraries.iter().map(|path| (path.clone(), stamp(path))).collect(),
+            diagnostics: result.diagnostics.clone(),
+        };
+        if let Ok(payload) = postcard::to_stdvec(&memo) {
+            self.st.pending.push(ebe_cache::Entry {
+                stage: Stage::Links,
+                key: memo_key(options, bins),
+                fingerprint: memo.inputs,
+                payload,
+            });
+        }
     }
 }
 

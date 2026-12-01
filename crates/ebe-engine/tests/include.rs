@@ -32,6 +32,18 @@ fn editing_only_the_included_file_rebuilds() {
 }
 
 #[test]
+fn an_included_file_edited_while_no_daemon_runs_is_seen() {
+    let ws = Workspace::new(&[("src/main.ebe", MAIN), ("data/text.txt", "one\n")]);
+    {
+        let engine = ws.engine();
+        assert_eq!(output(&engine, &ws), "one\n");
+    }
+    ws.write("data/text.txt", "two, longer\n");
+    let engine = ws.engine();
+    assert_eq!(output(&engine, &ws), "two, longer\n");
+}
+
+#[test]
 fn same_size_edits_with_preserved_mtime_rebuild_warm_and_after_restart() {
     use std::fs::{File, FileTimes};
 
