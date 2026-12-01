@@ -43,6 +43,13 @@ regenerated alongside elapsed time.
 
 The runner needs `cargo` and `rustc` on the `PATH` and nothing else.
 
+`just bench-quick` builds the compiler and runs Ebe's variants once on every project, to see
+quickly whether a change made compiling slower. Times are not checked anywhere automatically,
+since they vary from machine to machine; what each kind of edit costs in work (files parsed and
+checked, link plans, objects compiled, links) is, by
+[`crates/ebe-engine/tests/rebuild_work.rs`](../crates/ebe-engine/tests/rebuild_work.rs), with
+every `cargo test`.
+
 ## What is compared
 
 | Variant | Command | Set against |

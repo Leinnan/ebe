@@ -105,6 +105,15 @@ test-vendor *args:
 test-web *args: llvm emsdk
     cargo test -p ebe --features llvm --target-dir {{llvm_target}} --test web -- --ignored {{args}}
 
+# A smoke test, not a measurement: see benchmarks/README.md. Arguments go to ebe-bench:
+# `just bench-quick --filter interp`. What each edit costs in work (files checked, objects
+# compiled, links) is checked by `cargo test -p ebe-engine --test rebuild_work` instead.
+# Time Ebe alone on the benchmark projects, once each
+[group('test')]
+bench-quick *args:
+    cargo build --release -p ebe
+    cargo run --release -p ebe-bench -- --quick --variants ebe-check,ebe-cranelift {{args}}
+
 # Run what CI's main job runs: clippy, then the tests
 [group('test')]
 ci: lint test
