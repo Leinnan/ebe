@@ -188,6 +188,40 @@ fn relinking_repairs_same_size_object_damage_after_restart() {
 }
 
 #[test]
+fn a_running_engine_repairs_object_files_damaged_behind_its_back() {
+    // the engine trusts the object files it left only while they are as it left them
+    let ws = Workspace::single("fn main() { println(\"first {}\", 1); }");
+    let engine = ws.engine();
+    let output = engine.build().output.unwrap();
+
+    let mut objects = Vec::new();
+    for entry in std::fs::read_dir(ws.objects()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "o") {
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+            objects.push((path, bytes));
+        }
+    }
+    assert!(objects.len() > 1, "{objects:?}");
+
+    ws.write("src/main.ebe", "fn main() { println(\"second {}\", 2); }");
+    engine.reset_counters();
+    let build = engine.build();
+    assert_eq!(build.output.as_ref(), Some(&output), "{}", render(&ws.root, &build));
+    let counts = engine.counters();
+    assert_eq!((counts.objects, counts.links), (1, 1), "{counts:?}");
+    for (path, original) in objects {
+        if path.exists() {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+    }
+    let run = std::process::Command::new(output).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(run.stdout, b"second 2\n");
+}
+
+#[test]
 fn editor_overlays_do_not_affect_disk_builds() {
     let ws = workspace();
     let engine = ws.engine();

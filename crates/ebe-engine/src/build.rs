@@ -17,7 +17,7 @@ use ebe_native::{NativeEnv, NativeLib, NativePackage};
 use crate::runner::TestInfo;
 use crate::workspace::{Binary, TestScope};
 use serde::{Deserialize, Serialize};
-use crate::{Checked, Engine, FileDiagnostic, Session, Span, Tracked, View, Workspace, micros, par, workspace};
+use crate::{Checked, Engine, FileDiagnostic, Session, Span, View, Workspace, micros, par, workspace};
 
 /// Number of object files that generated instances are spread over. An edit that changes
 /// one instance only recompiles its shard, and the shards are compiled side by side.
@@ -970,6 +970,7 @@ impl Session<'_> {
                 tests: tests.into_iter().map(|t| t.0).collect(),
                 directory,
                 objects,
+                object_files: None,
                 paths,
                 included,
                 resources,
@@ -1208,6 +1209,23 @@ impl Session<'_> {
         for (unit, base) in units.iter_mut().zip(fingerprints) {
             unit.base = base;
             unit.object = self.cached_object(unit.stage, &unit.key, base, &env);
+        }
+        // An object file this daemon wrote or checked, and that nothing touched since, is
+        // what the link takes: it is neither read back nor its code taken from the cache.
+        // A patch writes its objects elsewhere and needs their code.
+        let patching = patch_plan.is_some();
+        let known = &self.st.object_files;
+        let on_disk = par::map(&units, |unit| {
+            let object = unit.object.as_ref().filter(|_| !patching)?;
+            let path = objects.join(object.file_name(&unit.base));
+            let stamp = ebe_cache::file_stamp(&path).ok()?;
+            (known.get(&path) == Some(&stamp)).then_some((path, stamp))
+        });
+        for (unit, file) in units.iter_mut().zip(on_disk) {
+            unit.file = file;
+            if unit.file.is_none() && unit.object.as_ref().is_some_and(|object| object.value.is_none()) {
+                unit.object = self.stored_object(unit.stage, &unit.key, unit.base, &env);
+            }
             if unit.object.is_some() {
                 unit.fns.clear();
                 unit.statics.clear();
@@ -1251,6 +1269,7 @@ impl Session<'_> {
             tests: tests.into_iter().map(|t| t.0).collect(),
             directory,
             objects,
+            object_files: None,
             paths,
             included,
             resources,
@@ -1270,19 +1289,24 @@ impl Session<'_> {
             }) {
                 return Some(object);
             }
-            let (stored, bytes) = s.engine.cache.get(stage, key)?;
-            if stored != base {
-                return None;
-            }
-            let (dependencies, object) = postcard::take_from_bytes::<Dependencies>(&bytes).ok()?;
-            if !dependencies.matches(env) || object.is_empty() {
-                return None;
-            }
-            let object = Arc::new(Object { dependencies, value: object.to_vec() });
-            s.st.counters.disk_hits += 1;
-            s.remember(stage, key, base, object.clone());
-            Some(object)
+            s.stored_object(stage, key, base, env)
         })
+    }
+
+    /// Object code from the persistent cache, if its fingerprint still matches.
+    fn stored_object(&mut self, stage: Stage, key: &str, base: Hash, env: &Env) -> Option<Arc<Object>> {
+        let (stored, bytes) = self.engine.cache.get(stage, key)?;
+        if stored != base {
+            return None;
+        }
+        let (dependencies, object) = postcard::take_from_bytes::<Dependencies>(&bytes).ok()?;
+        if !dependencies.matches(env) || object.is_empty() {
+            return None;
+        }
+        let object = Arc::new(Object::new(dependencies, object.to_vec()));
+        self.st.counters.disk_hits += 1;
+        self.remember(stage, key, base, object.clone());
+        Some(object)
     }
 
     /// Remember what a link compiled and that it happened.
@@ -1300,9 +1324,9 @@ impl Session<'_> {
             let Some(object) = &unit.object else { continue };
             self.count(unit.stage);
             let payload = self.timed(|t| &mut t.cache_write, |_| {
-                let mut payload = postcard::to_stdvec(&object.dependencies)
+                let mut payload = postcard::to_stdvec(&*object.dependencies)
                     .expect("object dependencies serialize");
-                payload.extend_from_slice(&object.value);
+                payload.extend_from_slice(object.code());
                 payload
             });
             self.st.pending.push(ebe_cache::Entry {
@@ -1312,6 +1336,10 @@ impl Session<'_> {
         }
         if plan.linked {
             self.st.counters.links += 1;
+        }
+        if let Some(files) = plan.object_files.take() {
+            self.st.object_files.retain(|path, _| !path.starts_with(&plan.objects));
+            self.st.object_files.extend(files);
         }
         // a patch is no link of the program: the next patch is measured against the same build
         if let Some(patch) = plan.patch.take() {
@@ -1368,6 +1396,9 @@ struct Unit {
     base: Hash,
     /// The object code: cached from an earlier build, or filled in by `LinkPlan::run`.
     object: Option<Arc<Object>>,
+    /// Its object file, as this daemon wrote or checked it and found it still: the link
+    /// takes it as it is, without the code in memory.
+    file: Option<(PathBuf, FileStamp)>,
     /// Symbol and code of every function to compile; empty when the object is cached.
     fns: Vec<(String, Code)>,
     /// The read-only data to write; empty when the object is cached.
@@ -1377,11 +1408,45 @@ struct Unit {
     patchable: bool,
 }
 
-type Object = Tracked<Vec<u8>>;
+/// Object code, with the reads it was compiled from. Not every object of a large program
+/// stays in memory with its code: past a bound only what says that it is still right stays
+/// (a stub), and the code is in its object file and in the persistent cache.
+pub(crate) struct Object {
+    dependencies: Arc<Dependencies>,
+    /// The code; `None` in a stub.
+    value: Option<Vec<u8>>,
+}
+
+impl Object {
+    fn new(dependencies: Dependencies, value: Vec<u8>) -> Self {
+        Self { dependencies: Arc::new(dependencies), value: Some(value) }
+    }
+
+    /// The same object without its code, unless it is one already.
+    pub(crate) fn stub(&self) -> Option<Object> {
+        self.value.as_ref()?;
+        Some(Object { dependencies: self.dependencies.clone(), value: None })
+    }
+
+    fn fingerprint(&self, base: &Hash) -> Hash {
+        let mut fp = Fingerprint::new("tracked");
+        fp.hash(base).hash(self.dependencies.digest());
+        fp.finish()
+    }
+
+    fn code(&self) -> &[u8] {
+        self.value.as_deref().expect("object code in memory")
+    }
+
+    /// The name of its file in the object directory, which says what it was made from.
+    fn file_name(&self, base: &Hash) -> String {
+        format!("{}.o", &ebe_cache::hex(&self.fingerprint(base))[..24])
+    }
+}
 
 impl Unit {
     fn new(stage: Stage, key: String, fns: Vec<(String, Code)>, statics: Vec<Static>) -> Self {
-        Self { stage, key, base: [0; 32], object: None, fns, statics, patchable: false }
+        Self { stage, key, base: [0; 32], object: None, file: None, fns, statics, patchable: false }
     }
 
     fn name(&self) -> &str {
@@ -1475,6 +1540,8 @@ struct LinkPlan {
     directory: PathBuf,
     /// Where its object files go.
     objects: PathBuf,
+    /// The object files `run` left for the linker, as it left them.
+    object_files: Option<Vec<(PathBuf, FileStamp)>>,
     /// Where the source files are, for the debug information; `None` writes none.
     paths: Option<ebe_codegen::debug::SourcePaths>,
     /// The files the program includes.
@@ -1540,7 +1607,7 @@ impl LinkPlan {
         for (index, unit) in self.units.iter().enumerate() {
             let Some(object) = &unit.object else { continue };
             let path = dir.join(format!("{}-{index}.o", patch.library.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
-            std::fs::write(&path, &object.value).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            std::fs::write(&path, object.code()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             object_paths.push(path);
         }
         if object_paths.is_empty() {
@@ -1592,7 +1659,7 @@ impl LinkPlan {
                 let (object, dependencies) = Dependencies::record(env, || {
                     ebe_codegen::compile_unit_with(options, unit.name(), &fns, &unit.statics, env, lang, paths, included)
                 });
-                object.map(|value| Object { value, dependencies })
+                object.map(|value| Object::new(dependencies, value))
             };
             crate::ice::catch(compile).unwrap_or_else(|ice| Err(ice.to_string()))
         });
@@ -1634,17 +1701,21 @@ impl LinkPlan {
         std::fs::create_dir_all(&build_dir).map_err(|e| e.to_string())?;
         let written = par::map(&self.units, |unit| {
             let Some(object) = &unit.object else { return Ok(None) };
-            let path = obj_dir.join(format!("{}.o", &ebe_cache::hex(&object.fingerprint(&unit.base))[..24]));
+            if let Some(file) = &unit.file {
+                return Ok(Some(file.clone()));
+            }
+            let path = obj_dir.join(object.file_name(&unit.base));
+            let code = object.code();
             let matches = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                meta.is_file() && meta.len() == object.value.len() as u64
-                    && std::fs::read(&path).is_ok_and(|bytes| bytes == object.value)
+                meta.is_file() && meta.len() == code.len() as u64
+                    && std::fs::read(&path).is_ok_and(|bytes| bytes == code)
             });
             if !matches {
                 let temporary = path.with_extension("o.tmp");
                 let _ = std::fs::remove_file(&temporary);
                 let replace = || -> std::io::Result<()> {
                     use std::io::Write as _;
-                    std::fs::File::create_new(&temporary)?.write_all(&object.value)?;
+                    std::fs::File::create_new(&temporary)?.write_all(code)?;
                     std::fs::rename(&temporary, &path)
                 };
                 if let Err(error) = replace() {
@@ -1652,15 +1723,20 @@ impl LinkPlan {
                     return Err(format!("cannot materialize {}: {error}", path.display()));
                 }
             }
-            Ok::<_, String>(Some(path))
+            let stamp = ebe_cache::file_stamp(&path)
+                .map_err(|error| format!("cannot materialize {}: {error}", path.display()))?;
+            Ok::<_, String>(Some((path, stamp)))
         });
         let mut object_paths = Vec::new();
         let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in written {
-            let Some(path) = path? else { continue };
+        let mut files = Vec::new();
+        for file in written {
+            let Some((path, stamp)) = file? else { continue };
             wanted.insert(path.clone());
-            object_paths.push(path);
+            object_paths.push(path.clone());
+            files.push((path, stamp));
         }
+        self.object_files = Some(files);
         // the linker takes the resources as they are
         if let Some(resources) = &self.resources {
             let path = obj_dir.join("app.res");

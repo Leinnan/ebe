@@ -490,6 +490,8 @@ pub(crate) struct State {
     /// to cap in-RAM object cache growth while `redb` remains the durable backing store.
     mem_lru: HashMap<(Stage, String), u64>,
     mem_tick: u64,
+    /// The object files this daemon wrote or checked for a link, as it left them.
+    pub(crate) object_files: HashMap<PathBuf, FileStamp>,
     pending: Vec<Entry>,
     /// The fingerprint of each executable's last link and of the plan it was linked from.
     /// Also in the persistent cache, where it arrives a little later than here.
@@ -509,6 +511,7 @@ impl State {
     fn reset_after_panic(&mut self) {
         self.mem.clear();
         self.mem_lru.clear();
+        self.object_files.clear();
         self.pending.clear();
         self.links.clear();
         self.hot_bases.clear();
@@ -749,6 +752,7 @@ impl Engine {
                 overlays: HashMap::new(),
                 mem: HashMap::new(),
                 mem_lru: HashMap::new(),
+                object_files: HashMap::new(),
                 mem_tick: 0,
                 pending: Vec::new(),
                 links: HashMap::new(),
@@ -1239,7 +1243,16 @@ impl Session<'_> {
                 oldest.sort_by_key(|(_, t)| *t);
                 for (evict, _) in oldest.into_iter().take(overflow) {
                     self.st.mem_lru.remove(&evict);
-                    self.st.mem.remove(&evict);
+                    // what says an object is still right stays, without its code
+                    let Some(entries) = self.st.mem.get_mut(&evict) else { continue };
+                    entries.retain_mut(|(_, value)| {
+                        match value.clone().downcast::<build::Object>().map(|object| object.stub()) {
+                            Ok(Some(stub)) => *value = Arc::new(stub),
+                            Ok(None) => {}
+                            Err(_) => return false,
+                        }
+                        true
+                    });
                 }
             }
         }
