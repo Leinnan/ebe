@@ -1,0 +1,195 @@
+//! Bodies: how they are made, and what of them is more than a number to get and set.
+
+use box3d::sys;
+
+/// How a body is made. [BodyDef::new] gives Box3D's defaults (a static body at the origin);
+/// change the fields, then hand it to [World::create_body].
+pub struct BodyDef {
+    /// [STATIC_BODY], [KINEMATIC_BODY] or [DYNAMIC_BODY].
+    pub body_type: i32,
+    /// Where the body's origin is in the world.
+    pub position: Vec3,
+    /// How the body is turned.
+    pub rotation: Quat,
+    /// The velocity of the body's origin, usually in meters per second.
+    pub linear_velocity: Vec3,
+    /// The angular velocity, in radians per second.
+    pub angular_velocity: Vec3,
+    /// How fast the body's linear velocity dies down by itself.
+    pub linear_damping: f32,
+    /// How fast the body's angular velocity dies down by itself.
+    pub angular_damping: f32,
+    /// How much gravity pulls the body: 1 normally, 0 for none.
+    pub gravity_scale: f32,
+    /// The speed below which the body may fall asleep, usually in meters per second.
+    pub sleep_threshold: f32,
+    /// A name to find the body by in debug output; empty for none.
+    pub name: str,
+    /// A number of your own for the body.
+    pub user_data: usize,
+    /// Whether the body cannot turn.
+    pub fixed_rotation: bool,
+    /// Whether the body may fall asleep.
+    pub enable_sleep: bool,
+    /// Whether the body starts awake.
+    pub is_awake: bool,
+    /// Whether the body is a fast mover kept from tunneling through dynamic bodies too, which
+    /// costs more.
+    pub is_bullet: bool,
+    /// Whether the body takes part in the simulation from the start.
+    pub is_enabled: bool,
+    /// Whether the body may turn faster than Box3D's limit, for wheels.
+    pub allow_fast_rotation: bool,
+}
+
+impl BodyDef {
+    /// Box3D's defaults: a static body at the origin.
+    pub fn new() -> BodyDef {
+        let c = unchecked { sys::b3DefaultBodyDef() };
+        BodyDef {
+            body_type: c.type_,
+            position: Vec3::from_c(c.position),
+            rotation: Quat::from_c(c.rotation),
+            linear_velocity: Vec3::from_c(c.linearVelocity),
+            angular_velocity: Vec3::from_c(c.angularVelocity),
+            linear_damping: c.linearDamping,
+            angular_damping: c.angularDamping,
+            gravity_scale: c.gravityScale,
+            sleep_threshold: c.sleepThreshold,
+            name: "",
+            user_data: 0,
+            fixed_rotation: c.fixedRotation,
+            enable_sleep: c.enableSleep,
+            is_awake: c.isAwake,
+            is_bullet: c.isBullet,
+            is_enabled: c.isEnabled,
+            allow_fast_rotation: c.allowFastRotation,
+        }
+    }
+
+    /// A dynamic body at `position`.
+    pub fn dynamic(position: Vec3) -> BodyDef {
+        let mut def = BodyDef::new();
+        def.body_type = DYNAMIC_BODY;
+        def.position = position;
+        def
+    }
+
+    /// A static body at `position`.
+    pub fn fixed(position: Vec3) -> BodyDef {
+        let mut def = BodyDef::new();
+        def.position = position;
+        def
+    }
+}
+
+impl World {
+    /// Make a body. Give it shapes with the `add_..` methods of [Body].
+    pub fn create_body(self, def: &BodyDef) -> Body {
+        let mut c = unchecked { sys::b3DefaultBodyDef() };
+        c.type_ = def.body_type;
+        c.position = def.position.to_c();
+        c.rotation = def.rotation.to_c();
+        c.linearVelocity = def.linear_velocity.to_c();
+        c.angularVelocity = def.angular_velocity.to_c();
+        c.linearDamping = def.linear_damping;
+        c.angularDamping = def.angular_damping;
+        c.gravityScale = def.gravity_scale;
+        c.sleepThreshold = def.sleep_threshold;
+        c.userData = def.user_data as *u8;
+        c.fixedRotation = def.fixed_rotation;
+        c.enableSleep = def.enable_sleep;
+        c.isAwake = def.is_awake;
+        c.isBullet = def.is_bullet;
+        c.isEnabled = def.is_enabled;
+        c.allowFastRotation = def.allow_fast_rotation;
+        if def.name.len() > 0 {
+            // copied by Box3D
+            c.name = cstr(def.name);
+        }
+        Body { id: unchecked { sys::b3CreateBody(self.id, &c as *sys::b3BodyDef) } }
+    }
+}
+
+impl Body {
+    /// Destroy the body, with its shapes and joints.
+    pub fn destroy(self) {
+        unchecked {
+            sys::b3DestroyBody(self.id);
+        }
+    }
+
+    /// The world the body is in.
+    pub fn world(self) -> World {
+        World { id: unchecked { sys::b3Body_GetWorld(self.id) } }
+    }
+
+    /// The body's name; empty when it has none.
+    pub fn name(self) -> String {
+        from_c_str(unchecked { sys::b3Body_GetName(self.id) })
+    }
+
+    /// Give the body a name.
+    pub fn set_name(self, name: str) {
+        unchecked {
+            sys::b3Body_SetName(self.id, cstr(name));
+        }
+    }
+
+    /// The body's number of your own.
+    pub fn user_data(self) -> usize {
+        unchecked { sys::b3Body_GetUserData(self.id) as usize }
+    }
+
+    /// Set the body's number of your own.
+    pub fn set_user_data(self, value: usize) {
+        unchecked {
+            sys::b3Body_SetUserData(self.id, value as *u8);
+        }
+    }
+
+    /// The body's shapes.
+    pub fn shapes(self) -> Vec<Shape> {
+        let count = unchecked { sys::b3Body_GetShapeCount(self.id) };
+        let mut ids: Vec<sys::b3ShapeId> = Vec::with_capacity(count as usize);
+        let mut out = Vec::new();
+        unchecked {
+            let found = sys::b3Body_GetShapes(self.id, ids.as_ptr(), count);
+            ids.set_len(found as usize);
+        }
+        for id in ids.iter() {
+            out.push(Shape { id: *id });
+        }
+        out
+    }
+
+    /// The joints attached to the body.
+    pub fn joints(self) -> Vec<Joint> {
+        let count = unchecked { sys::b3Body_GetJointCount(self.id) };
+        let mut ids: Vec<sys::b3JointId> = Vec::with_capacity(count as usize);
+        let mut out = Vec::new();
+        unchecked {
+            let found = sys::b3Body_GetJoints(self.id, ids.as_ptr(), count);
+            ids.set_len(found as usize);
+        }
+        for id in ids.iter() {
+            out.push(Joint { id: *id });
+        }
+        out
+    }
+
+    /// The contacts of the body's shapes that touch, with their points.
+    pub fn contacts(self) -> Vec<ContactData> {
+        let capacity = unchecked { sys::b3Body_GetContactCapacity(self.id) };
+        let mut raw: Vec<sys::b3ContactData> = Vec::with_capacity(capacity as usize);
+        unchecked {
+            let found = sys::b3Body_GetContactData(self.id, raw.as_ptr(), capacity);
+            raw.set_len(found as usize);
+        }
+        let mut out = Vec::new();
+        for c in raw.iter() {
+            out.push(ContactData::from_c(c));
+        }
+        out
+    }
+}

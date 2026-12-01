@@ -1,0 +1,147 @@
+//! How long the temporaries a value is made with live: to the end of the `let` when the value
+//! cannot point into them, to the end of the block when it may, and to the end of each round
+//! of a loop.
+
+use core::sync::Mutex;
+
+static LOG: Mutex<String> = Mutex::new(String::new());
+
+fn log(event: str) {
+    let mut events = LOG.lock();
+    if events.len() > 0 {
+        events.push_str(" ");
+    }
+    events.push_str(event);
+}
+
+fn logged() -> String {
+    let mut events = LOG.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+struct Noisy {
+    name: str,
+    n: i32,
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        log(self.name);
+    }
+}
+
+fn noisy(name: str, n: i32) -> Noisy {
+    Noisy { name, n }
+}
+
+fn below_three(value: &Noisy) -> Option<i32> {
+    if value.n < 3 { Some(value.n) } else { None }
+}
+
+fn text_of(value: &Noisy) -> str {
+    value.name
+}
+
+// the tests share one log, so they run as one
+#[test]
+fn temporaries_live_as_long_as_what_is_made_from_them_needs() {
+    logged();
+    a_number_lets_its_temporaries_go_at_the_end_of_the_let();
+    a_view_keeps_its_temporaries_to_the_end_of_the_block();
+    each_round_of_a_loop_lets_its_temporaries_go();
+    a_lock_read_in_a_let_is_let_go_at_once();
+    an_iterator_over_a_temporary_keeps_it_while_it_runs();
+}
+
+/// Text that says when it goes.
+struct Page {
+    text: String,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        log("page");
+    }
+}
+
+impl AsStr for Page {
+    fn as_str(&self) -> str {
+        self.text.as_str()
+    }
+}
+
+fn page(text: str) -> Page {
+    Page { text: String::from(text) }
+}
+
+fn an_iterator_over_a_temporary_keeps_it_while_it_runs() {
+    for line in page("one\ntwo").as_str().lines() {
+        log(line);
+    }
+    log("after the loop");
+    assert_eq(logged(), "one two page after the loop");
+    {
+        let words = page("a b").as_str().split(' ');
+        log("made");
+        for w in words {
+            log(w);
+        }
+    }
+    assert_eq(logged(), "made a b page");
+}
+
+fn a_number_lets_its_temporaries_go_at_the_end_of_the_let() {
+    {
+        let n = noisy("made", 1).n;
+        log("after the let");
+        assert_eq(n, 1);
+    }
+    assert_eq(logged(), "made after the let");
+    // and the parts of a value taken apart
+    {
+        let (a, b) = (noisy("first", 1).n, noisy("second", 2).n);
+        log("after the parts");
+        assert_eq(a + b, 3);
+    }
+    assert_eq(logged(), "second first after the parts");
+}
+
+fn a_view_keeps_its_temporaries_to_the_end_of_the_block() {
+    {
+        // `str` may point into the temporary, which stays
+        let name = text_of(&noisy("kept", 1));
+        log("after the let");
+        assert_eq(name, "kept");
+    }
+    assert_eq(logged(), "after the let kept");
+}
+
+fn each_round_of_a_loop_lets_its_temporaries_go() {
+    let mut i = 0;
+    while let Some(v) = below_three(&noisy(if i == 0 { "round0" } else if i == 1 { "round1" } else if i == 2 { "round2" } else { "last" }, i)) {
+        log("body");
+        assert_eq(v, i);
+        i += 1;
+    }
+    assert_eq(logged(), "body round0 body round1 body round2 last");
+    for k in 0..3 {
+        if k == 1 {
+            continue;
+        }
+        let _ = below_three(&noisy("for", k));
+        if k == 2 {
+            break;
+        }
+    }
+    assert_eq(logged(), "for for");
+}
+
+fn a_lock_read_in_a_let_is_let_go_at_once() {
+    let counter = Mutex::new(41);
+    let n = *counter.lock();
+    // the guard of the line above is gone: this does not wait for it
+    *counter.lock() += 1;
+    assert_eq((n, *counter.lock()), (41, 42));
+}

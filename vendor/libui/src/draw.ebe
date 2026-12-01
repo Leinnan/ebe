@@ -1,0 +1,430 @@
+//! Drawing in an area: paths, the brushes that fill and stroke them, and transforms.
+//! Colours are red, green, blue and opacity, each from 0.0 to 1.0. Angles are in radians.
+
+/// How a brush colours what it paints.
+pub const BRUSH_SOLID: u32 = 0;
+/// Colours that change along a line.
+pub const BRUSH_LINEAR_GRADIENT: u32 = 1;
+/// Colours that change from a point out to a circle.
+pub const BRUSH_RADIAL_GRADIENT: u32 = 2;
+
+/// How the ends of a stroked line look.
+pub const LINE_CAP_FLAT: u32 = 0;
+/// A half circle past the end.
+pub const LINE_CAP_ROUND: u32 = 1;
+/// Half a square past the end.
+pub const LINE_CAP_SQUARE: u32 = 2;
+
+/// How the corners of a stroked line look.
+pub const LINE_JOIN_MITER: u32 = 0;
+/// A rounded corner.
+pub const LINE_JOIN_ROUND: u32 = 1;
+/// A corner cut off straight.
+pub const LINE_JOIN_BEVEL: u32 = 2;
+
+/// How long a mitered corner may get, in line widths, before it is beveled.
+pub const DEFAULT_MITER_LIMIT: f64 = 10.0;
+
+/// Which parts of a path that crosses itself count as inside.
+pub const FILL_WINDING: u32 = 0;
+/// A part is inside when a line from it to the outside crosses the path an odd number
+/// of times (even-odd).
+pub const FILL_ALTERNATE: u32 = 1;
+
+/// A transform of the plane: `uiDrawMatrix`.
+#[copy]
+pub struct Matrix {
+    /// How much x grows with x. A point `x`, `y` goes to `m11 * x + m21 * y + m31`,
+    /// `m12 * x + m22 * y + m32`.
+    pub m11: f64,
+    /// How much y grows with x.
+    pub m12: f64,
+    /// How much x grows with y.
+    pub m21: f64,
+    /// How much y grows with y.
+    pub m22: f64,
+    /// The distance moved along x.
+    pub m31: f64,
+    /// The distance moved along y.
+    pub m32: f64,
+}
+
+impl Matrix {
+    /// The transform that changes nothing.
+    pub fn identity() -> Matrix {
+        Matrix { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: 0.0, m32: 0.0 }
+    }
+
+    /// Move by `x` and `y`.
+    pub fn translate(&mut self, x: f64, y: f64) {
+        unchecked {
+            uiDrawMatrixTranslate(self as *Matrix, x, y);
+        }
+    }
+
+    /// Scale by `x` and `y` around a centre.
+    pub fn scale(&mut self, x_center: f64, y_center: f64, x: f64, y: f64) {
+        unchecked {
+            uiDrawMatrixScale(self as *Matrix, x_center, y_center, x, y);
+        }
+    }
+
+    /// Rotate by `amount` around the point `x`, `y`.
+    pub fn rotate(&mut self, x: f64, y: f64, amount: f64) {
+        unchecked {
+            uiDrawMatrixRotate(self as *Matrix, x, y, amount);
+        }
+    }
+
+    /// Slant around the point `x`, `y`: by the angle `x_amount` along x and `y_amount`
+    /// along y.
+    pub fn skew(&mut self, x: f64, y: f64, x_amount: f64, y_amount: f64) {
+        unchecked {
+            uiDrawMatrixSkew(self as *Matrix, x, y, x_amount, y_amount);
+        }
+    }
+
+    /// Follow this transform with `other`.
+    pub fn multiply(&mut self, other: &Matrix) {
+        let mut source = *other;
+        unchecked {
+            uiDrawMatrixMultiply(self as *Matrix, &mut source as *Matrix);
+        }
+    }
+
+    /// Whether there is a transform that undoes this one.
+    pub fn invertible(&self) -> bool {
+        let mut copy = *self;
+        unchecked { uiDrawMatrixInvertible(&mut copy as *Matrix) != 0 }
+    }
+
+    /// Turn the transform into the one that undoes it. False, and no change, when there is
+    /// none.
+    pub fn invert(&mut self) -> bool {
+        unchecked { uiDrawMatrixInvert(self as *Matrix) != 0 }
+    }
+
+    /// Where the transform takes the point `x`, `y`.
+    pub fn transform_point(&self, x: f64, y: f64) -> (f64, f64) {
+        let mut copy = *self;
+        let mut px = x;
+        let mut py = y;
+        unchecked {
+            uiDrawMatrixTransformPoint(&mut copy as *Matrix, &mut px as *f64, &mut py as *f64);
+        }
+        (px, py)
+    }
+
+    /// What the transform makes of a size: the point transform without the move.
+    pub fn transform_size(&self, width: f64, height: f64) -> (f64, f64) {
+        let mut copy = *self;
+        let mut w = width;
+        let mut h = height;
+        unchecked {
+            uiDrawMatrixTransformSize(&mut copy as *Matrix, &mut w as *f64, &mut h as *f64);
+        }
+        (w, h)
+    }
+}
+
+/// A colour at a position along a gradient, from 0.0 (its start) to 1.0 (its end).
+#[copy]
+pub struct GradientStop {
+    /// Where the stop is, from 0.0 (the start of the gradient) to 1.0 (its end).
+    pub pos: f64,
+    /// Red, from 0.0 to 1.0.
+    pub r: f64,
+    /// Green, from 0.0 to 1.0.
+    pub g: f64,
+    /// Blue, from 0.0 to 1.0.
+    pub b: f64,
+    /// Opacity, from 0.0 (clear) to 1.0.
+    pub a: f64,
+}
+
+/// What a path is filled or stroked with: `uiDrawBrush`.
+#[copy]
+pub struct Brush {
+    /// One of the `BRUSH_` constants.
+    pub kind: u32,
+    /// The colour of a solid brush.
+    pub r: f64,
+    /// Green, for a solid brush.
+    pub g: f64,
+    /// Blue, for a solid brush.
+    pub b: f64,
+    /// Opacity, for a solid brush.
+    pub a: f64,
+    /// A linear gradient runs from `x0`, `y0` to `x1`, `y1`. A radial one starts at `x0`,
+    /// `y0` and ends on the circle around `x1`, `y1` with `outer_radius`.
+    pub x0: f64,
+    /// The y coordinate of where a gradient starts.
+    pub y0: f64,
+    /// The x coordinate of where a linear gradient ends, or of the centre of a radial one's
+    /// circle.
+    pub x1: f64,
+    /// The y coordinate of where a linear gradient ends, or of the centre of a radial one's
+    /// circle.
+    pub y1: f64,
+    /// The radius of a radial gradient's circle.
+    pub outer_radius: f64,
+    stops: *GradientStop,
+    num_stops: usize,
+}
+
+impl Brush {
+    /// A brush of one colour.
+    pub fn solid(r: f64, g: f64, b: f64, a: f64) -> Brush {
+        Brush {
+            kind: BRUSH_SOLID,
+            r: r,
+            g: g,
+            b: b,
+            a: a,
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.0,
+            y1: 0.0,
+            outer_radius: 0.0,
+            stops: null::<GradientStop>(),
+            num_stops: 0,
+        }
+    }
+
+    /// A gradient along the line from `x0`, `y0` to `x1`, `y1`. The brush points at `stops`,
+    /// which has to stay where it is while the brush is used.
+    pub fn linear_gradient(x0: f64, y0: f64, x1: f64, y1: f64, stops: [GradientStop]) -> Brush {
+        let mut brush = Brush::solid(0.0, 0.0, 0.0, 0.0);
+        brush.kind = BRUSH_LINEAR_GRADIENT;
+        brush.x0 = x0;
+        brush.y0 = y0;
+        brush.x1 = x1;
+        brush.y1 = y1;
+        brush.stops = stops.ptr();
+        brush.num_stops = stops.len();
+        brush
+    }
+
+    /// A gradient from the point `x0`, `y0` out to the circle around `x1`, `y1`. The brush
+    /// points at `stops`, which has to stay where it is while the brush is used.
+    pub fn radial_gradient(
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        outer_radius: f64,
+        stops: [GradientStop],
+    ) -> Brush {
+        let mut brush = Brush::linear_gradient(x0, y0, x1, y1, stops);
+        brush.kind = BRUSH_RADIAL_GRADIENT;
+        brush.outer_radius = outer_radius;
+        brush
+    }
+}
+
+/// How a path is stroked: `uiDrawStrokeParams`.
+#[copy]
+pub struct StrokeParams {
+    /// One of the `LINE_CAP_` constants.
+    pub cap: u32,
+    /// One of the `LINE_JOIN_` constants.
+    pub join: u32,
+    /// The width of the line.
+    pub thickness: f64,
+    /// How long a mitered corner may get, in line widths, before it is beveled.
+    /// [DEFAULT_MITER_LIMIT] to begin with.
+    pub miter_limit: f64,
+    dashes: *f64,
+    num_dashes: usize,
+    /// How far into the dash pattern the line starts.
+    pub dash_phase: f64,
+}
+
+impl StrokeParams {
+    /// A solid line with flat ends and mitered corners.
+    pub fn new(thickness: f64) -> StrokeParams {
+        StrokeParams {
+            cap: LINE_CAP_FLAT,
+            join: LINE_JOIN_MITER,
+            thickness: thickness,
+            miter_limit: DEFAULT_MITER_LIMIT,
+            dashes: null::<f64>(),
+            num_dashes: 0,
+            dash_phase: 0.0,
+        }
+    }
+
+    /// The same line drawn dashed: `dashes` holds the lengths of the dashes and of the gaps
+    /// between them, in turn, and `phase` is how far into the pattern the line starts. The
+    /// result points at `dashes`, which has to stay where it is while it is used.
+    pub fn with_dashes(self, dashes: [f64], phase: f64) -> StrokeParams {
+        let mut params = self;
+        params.dashes = dashes.ptr();
+        params.num_dashes = dashes.len();
+        params.dash_phase = phase;
+        params
+    }
+}
+
+/// A shape made of lines and curves. Build it, `end` it, draw with it, then `free` it.
+#[copy]
+pub struct Path {
+    raw: *u8,
+}
+
+impl Path {
+    /// An empty path; `fill_mode` is one of the `FILL_` constants.
+    pub fn new(fill_mode: u32) -> Path {
+        Path { raw: unchecked { uiDrawNewPath(fill_mode) } }
+    }
+
+    /// Release the path once it is no longer drawn with.
+    pub fn free(self) {
+        unchecked {
+            uiDrawFreePath(self.raw);
+        }
+    }
+
+    /// Start a figure at a point.
+    pub fn new_figure(self, x: f64, y: f64) {
+        unchecked {
+            uiDrawPathNewFigure(self.raw, x, y);
+        }
+    }
+
+    /// Start a figure with an arc of a circle: from `start_angle`, `sweep` radians round,
+    /// clockwise unless `negative`.
+    pub fn new_figure_with_arc(
+        self,
+        x_center: f64,
+        y_center: f64,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+        negative: bool,
+    ) {
+        unchecked {
+            uiDrawPathNewFigureWithArc(
+                self.raw,
+                x_center,
+                y_center,
+                radius,
+                start_angle,
+                sweep,
+                c_bool(negative),
+            );
+        }
+    }
+
+    /// A straight line from the current point to `x`, `y`.
+    pub fn line_to(self, x: f64, y: f64) {
+        unchecked {
+            uiDrawPathLineTo(self.raw, x, y);
+        }
+    }
+
+    /// A line to the start of an arc, then the arc.
+    pub fn arc_to(
+        self,
+        x_center: f64,
+        y_center: f64,
+        radius: f64,
+        start_angle: f64,
+        sweep: f64,
+        negative: bool,
+    ) {
+        unchecked {
+            uiDrawPathArcTo(self.raw, x_center, y_center, radius, start_angle, sweep, c_bool(negative));
+        }
+    }
+
+    /// A cubic Bézier curve from the current point to `end_x`, `end_y`, with the control points
+    /// `c1x`, `c1y` and `c2x`, `c2y`.
+    pub fn bezier_to(self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, end_x: f64, end_y: f64) {
+        unchecked {
+            uiDrawPathBezierTo(self.raw, c1x, c1y, c2x, c2y, end_x, end_y);
+        }
+    }
+
+    /// Join the end of the figure to its start.
+    pub fn close_figure(self) {
+        unchecked {
+            uiDrawPathCloseFigure(self.raw);
+        }
+    }
+
+    /// Add a rectangle as a figure of its own.
+    pub fn add_rectangle(self, x: f64, y: f64, width: f64, height: f64) {
+        unchecked {
+            uiDrawPathAddRectangle(self.raw, x, y, width, height);
+        }
+    }
+
+    /// Finish the path. Only a finished path can be drawn, and it cannot be changed.
+    pub fn end(self) {
+        unchecked {
+            uiDrawPathEnd(self.raw);
+        }
+    }
+}
+
+/// Where a draw handler draws. It is valid only during the call that received it.
+#[copy]
+pub struct DrawContext {
+    raw: *u8,
+}
+
+impl DrawContext {
+    /// Draw the outline of a path.
+    pub fn stroke(self, path: Path, brush: &Brush, params: &StrokeParams) {
+        let mut brush = *brush;
+        let mut params = *params;
+        unchecked {
+            uiDrawStroke(self.raw, path.raw, &mut brush as *Brush, &mut params as *StrokeParams);
+        }
+    }
+
+    /// Paint the inside of a path.
+    pub fn fill(self, path: Path, brush: &Brush) {
+        let mut brush = *brush;
+        unchecked {
+            uiDrawFill(self.raw, path.raw, &mut brush as *Brush);
+        }
+    }
+
+    /// Apply a transform to everything drawn from now on.
+    pub fn transform(self, matrix: &Matrix) {
+        let mut matrix = *matrix;
+        unchecked {
+            uiDrawTransform(self.raw, &mut matrix as *Matrix);
+        }
+    }
+
+    /// Draw only inside a path from now on.
+    pub fn clip(self, path: Path) {
+        unchecked {
+            uiDrawClip(self.raw, path.raw);
+        }
+    }
+
+    /// Remember the transform and the clip, for `restore` to bring back.
+    pub fn save(self) {
+        unchecked {
+            uiDrawSave(self.raw);
+        }
+    }
+
+    /// Bring back the transform and the clip of the last `save`.
+    pub fn restore(self) {
+        unchecked {
+            uiDrawRestore(self.raw);
+        }
+    }
+
+    /// Draw laid-out text with its top left corner at `x`, `y`.
+    pub fn text(self, layout: TextLayout, x: f64, y: f64) {
+        unchecked {
+            uiDrawText(self.raw, layout.raw, x, y);
+        }
+    }
+}

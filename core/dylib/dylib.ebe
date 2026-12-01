@@ -1,0 +1,135 @@
+//! Libraries loaded while the program runs: shared libraries (`.so`, `.dylib`, `.dll`) and
+//! the functions and data in them, found by name.
+//!
+//! [Library::open] loads a library and [Library::symbol] finds a name in it, as an address.
+//! Turning the address into something to call is the caller's promise that the name is what
+//! it says, so it happens in an `unchecked` block:
+//!
+//! ```
+//! use core::dylib::Library;
+//!
+//! let library = Library::open("libm.so.6").unwrap();
+//! let address = library.symbol("cos").unwrap();
+//! let cos = unchecked { address as fn(f64) -> f64 };
+//! println("{}", cos(0.0));
+//! ```
+//!
+//! [Library::this_program] looks in the program itself, which on Linux finds the program's
+//! own functions only when it is linked to export them (as Ebe programs are).
+//!
+//! A library stays loaded until the program ends: code and data from it may be in use
+//! anywhere, and nothing could tell when it no longer is. On Unix this is `dlopen` and
+//! `dlsym`; on Windows `LoadLibraryA` (the path in the system's code page) and
+//! `GetProcAddress`.
+
+use core::os;
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn dlopen(path: *u8, mode: i32) -> *u8;
+    fn dlsym(handle: *u8, name: *u8) -> *u8;
+    fn dlerror() -> *u8;
+}
+
+#[cfg(os = "linux")]
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(path: *u8, mode: i32) -> *u8;
+    fn dlsym(handle: *u8, name: *u8) -> *u8;
+    fn dlerror() -> *u8;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn LoadLibraryA(path: *u8) -> *u8;
+    fn GetModuleHandleA(name: *u8) -> *u8;
+    fn GetProcAddress(module: *u8, name: *u8) -> *u8;
+    fn GetLastError() -> u32;
+}
+
+/// Resolve every name when the library is loaded, so that a missing one is an error then.
+#[cfg(family = "unix")]
+const RTLD_NOW: i32 = 2;
+/// Keep the library's names to itself: they are found through its [Library] only.
+#[cfg(os = "macos")]
+const RTLD_LOCAL: i32 = 4;
+#[cfg(os = "linux")]
+const RTLD_LOCAL: i32 = 0;
+
+/// A loaded library, or the program itself.
+#[copy]
+pub struct Library {
+    handle: *u8,
+}
+
+/// Why the last `dl` call failed, in the system's words.
+#[cfg(family = "unix")]
+fn last_error(what: str) -> String {
+    let text = unchecked { dlerror() };
+    if text.is_null() {
+        return String::from(what);
+    }
+    String::from_utf8_lossy(unchecked { os::c_bytes(text) })
+}
+
+impl Library {
+    /// Load the library at `path` (or, for a bare name, where the system looks for
+    /// libraries), with everything it needs. The error says why it could not be loaded.
+    #[cfg(family = "unix")]
+    pub fn open(path: str) -> Result<Library, String> {
+        let name = match os::cstring(path) {
+            Some(name) => name,
+            None => return Err(String::from("a library path cannot contain a NUL")),
+        };
+        let handle = unchecked { dlopen(name.as_str().ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(last_error("the library could not be loaded"));
+        }
+        Ok(Library { handle })
+    }
+
+    /// Load the library at `path` (or, for a bare name, where the system looks for
+    /// libraries), with everything it needs. The error says why it could not be loaded.
+    #[cfg(os = "windows")]
+    pub fn open(path: str) -> Result<Library, String> {
+        let name = match os::cstring(path) {
+            Some(name) => name,
+            None => return Err(String::from("a library path cannot contain a NUL")),
+        };
+        let handle = unchecked { LoadLibraryA(name.as_str().ptr()) };
+        if handle.is_null() {
+            return Err(format("the library could not be loaded (error {})", unchecked { GetLastError() }));
+        }
+        Ok(Library { handle })
+    }
+
+    /// The program itself, with the libraries it was linked with.
+    #[cfg(family = "unix")]
+    pub fn this_program() -> Library {
+        Library { handle: unchecked { dlopen(null(), RTLD_NOW) } }
+    }
+
+    /// The program itself.
+    #[cfg(os = "windows")]
+    pub fn this_program() -> Library {
+        Library { handle: unchecked { GetModuleHandleA(null()) } }
+    }
+
+    /// The address of the function or data called `name` in the library, as C names it
+    /// (without the `_` that macOS puts before every name); `None` when it has none.
+    #[cfg(family = "unix")]
+    pub fn symbol(&self, name: str) -> Option<*u8> {
+        let name = os::cstring(name)?;
+        let address = unchecked { dlsym(self.handle, name.as_str().ptr()) };
+        if address.is_null() { None } else { Some(address) }
+    }
+
+    /// The address of the function or data called `name` in the library; `None` when it
+    /// has none.
+    #[cfg(os = "windows")]
+    pub fn symbol(&self, name: str) -> Option<*u8> {
+        let name = os::cstring(name)?;
+        let address = unchecked { GetProcAddress(self.handle, name.as_str().ptr()) };
+        if address.is_null() { None } else { Some(address) }
+    }
+}

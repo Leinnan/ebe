@@ -1,0 +1,97 @@
+//! `Send` and `Sync`: what may cross between threads.
+
+use core::{alloc, dealloc};
+use core::sync::Atomic;
+
+struct Point { x: f64, y: f64 }
+enum Shape { Dot(Point), Line(Point, Point), Named(String) }
+enum List { End, Node(i32, Box<List>) }
+struct Tree { children: Vec<Tree>, name: String }
+struct Counted { hits: Atomic<u64>, last: Atomic<*u8> }
+
+fn sendable<T: Send>(value: T) -> T { value }
+fn syncable<T: Sync>(_value: &T) {}
+fn negate(x: i32) -> i32 { -x }
+
+#[test]
+fn types_made_of_sendable_parts_are_send_and_sync() {
+    assert_eq(sendable(1), 1);
+    assert_eq(sendable(2.5), 2.5);
+    assert(sendable(true));
+    assert_eq(sendable('x'), 'x');
+    assert_eq(sendable("text"), "text");
+    assert_eq(sendable(String::from("owned")), "owned");
+    sendable([1, 2, 3]);
+    sendable((1, String::from("pair")));
+    sendable(Some(Box::new(4)));
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("a"));
+    let names = sendable(names);
+    assert_eq(sendable(names.as_slice()).len(), 1);
+    let mut ages: Map<String, Vec<u8>> = Map::new();
+    ages.insert(String::from("a"), Vec::new());
+    sendable(ages);
+    sendable(Shape::Line(Point { x: 0.0, y: 0.0 }, Point { x: 1.0, y: 1.0 }));
+    sendable(List::Node(1, Box::new(List::End)));
+    sendable(Tree { children: Vec::new(), name: String::from("root") });
+    let f: fn(i32) -> i32 = negate;
+    assert_eq(sendable(f)(3), -3);
+    let number = 7;
+    assert_eq(*sendable(&number), 7);
+    let counted = Counted { hits: Atomic::new(0), last: Atomic::new(null()) };
+    syncable(&counted);
+    syncable(&names);
+    syncable(&number);
+    sendable(counted);
+}
+
+/// Owns one value on the heap.
+struct Slot<T> { ptr: *T }
+
+impl<T> Slot<T> {
+    fn new(value: T) -> Slot<T> {
+        unchecked {
+            let ptr = alloc::<T>(1);
+            ptr.write(value);
+            Slot { ptr }
+        }
+    }
+}
+
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        unchecked {
+            drop_in_place(self.ptr);
+            dealloc(self.ptr);
+        }
+    }
+}
+
+unchecked impl<T: Send> Send for Slot<T> {}
+
+#[test]
+fn promises_and_refusals() {
+    sendable(Slot::new(1));
+    sendable(Slot::new(String::from("text")));
+    sendable(Slot::new(Slot::new(2)));
+}
+
+trait Job: Send {
+    fn run(&self) -> i32;
+}
+
+struct Sum { a: i32, b: i32 }
+
+impl Job for Sum {
+    fn run(&self) -> i32 { self.a + self.b }
+}
+
+#[test]
+fn a_trait_can_ask_for_send() {
+    let job: Box<dyn Job> = Box::new(Sum { a: 1, b: 2 });
+    let job = sendable(job);
+    let mut jobs: Vec<Box<dyn Job>> = Vec::new();
+    jobs.push(job);
+    let jobs = sendable(jobs);
+    assert_eq(jobs[0].run(), 3);
+}

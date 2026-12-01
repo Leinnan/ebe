@@ -1,0 +1,78 @@
+use raylib::{Color, Matrix, Quaternion, Transform, Vector2, Vector3};
+
+extern "C" {
+    fn MatrixMultiply(left: Matrix, right: Matrix) -> Matrix;
+    fn MatrixPerspective(fovy: f64, aspect: f64, near: f64, far: f64) -> Matrix;
+    fn MatrixLookAt(eye: Vector3, target: Vector3, up: Vector3) -> Matrix;
+    fn QuaternionMultiply(a: Quaternion, b: Quaternion) -> Quaternion;
+    fn QuaternionSlerp(a: Quaternion, b: Quaternion, t: f32) -> Quaternion;
+    fn QuaternionFromMatrix(m: Matrix) -> Quaternion;
+    fn QuaternionToMatrix(q: Quaternion) -> Matrix;
+    fn QuaternionFromAxisAngle(axis: Vector3, angle: f32) -> Quaternion;
+    fn QuaternionFromEuler(pitch: f32, yaw: f32, roll: f32) -> Quaternion;
+    fn Vector3RotateByQuaternion(v: Vector3, q: Quaternion) -> Vector3;
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+fn same_m(name: str, a: Matrix, b: Matrix) {
+    let x = a.to_array();
+    let y = b.to_array();
+    let mut ok = true;
+    for i in 0..16 {
+        if !close(x[i], y[i]) {
+            ok = false;
+        }
+    }
+    println("{} {}", name, if ok { "ok" } else { "DIFFERENT" });
+    if !ok {
+        println("  ebe {:?}\n  c   {:?}", x, y);
+    }
+}
+
+fn same_q(name: str, a: Quaternion, b: Quaternion) {
+    // q and -q are the same rotation
+    let ok = (close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z) && close(a.w, b.w))
+        || (close(a.x, -b.x) && close(a.y, -b.y) && close(a.z, -b.z) && close(a.w, -b.w));
+    println("{} {}", name, if ok { "ok" } else { "DIFFERENT" });
+    if !ok {
+        println("  ebe {} {} {} {}\n  c   {} {} {} {}", a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    }
+}
+
+fn main() {
+    let axis = Vector3::new(0.3, 1.0, -0.2);
+    let q1 = Quaternion::from_axis_angle(axis, 0.7);
+    let q2 = Quaternion::from_euler(0.4, -1.1, 0.25);
+    unchecked {
+        same_q("from_axis_angle", q1, QuaternionFromAxisAngle(axis, 0.7));
+        same_q("from_euler", q2, QuaternionFromEuler(0.4, -1.1, 0.25));
+        same_q("multiply", q1 * q2, QuaternionMultiply(q1, q2));
+        same_q("slerp", q1.slerp(q2, 0.3), QuaternionSlerp(q1, q2, 0.3));
+        same_m("to_matrix", q1.to_matrix(), QuaternionToMatrix(q1));
+        same_q("from_matrix", q2.to_matrix().rotation(), QuaternionFromMatrix(QuaternionToMatrix(q2)));
+        let v = Vector3::new(1.0, 2.0, 3.0);
+        let r = q2.rotate(v);
+        let c = Vector3RotateByQuaternion(v, q2);
+        println("rotate {}", if close(r.x, c.x) && close(r.y, c.y) && close(r.z, c.z) { "ok" } else { "DIFFERENT" });
+        let a = Matrix::translate(1.0, 2.0, 3.0) * q1.to_matrix();
+        let b = Matrix::scale(2.0, 0.5, 1.0);
+        same_m("multiply", a * b, MatrixMultiply(a, b));
+        let eye = Vector3::new(0.0, 15.9, -33.2);
+        same_m("look_at", Matrix::look_at(eye, Vector3::zero(), Vector3::y_axis()), MatrixLookAt(eye, Vector3::zero(), Vector3::y_axis()));
+        same_m("perspective", Matrix::perspective(0.8, 1.6, 0.1, 100.0), MatrixPerspective(0.8, 1.6, 0.1, 100.0));
+        let p = Vector3::new(4.0, 5.0, 6.0).transform(q1.to_matrix() * Matrix::translate(1.0, 2.0, 3.0));
+        let t = Transform { translation: Vector3::new(1.0, 2.0, 3.0), rotation: q1, scale: Vector3::one() };
+        let p2 = t.apply(Vector3::new(4.0, 5.0, 6.0));
+        println("transform {}", if close(p.x, p2.x) && close(p.y, p2.y) && close(p.z, p2.z) { "ok" } else { "DIFFERENT" });
+        let lt = Quaternion::looking_to(Vector3::new(1.0, 0.0, 0.0), Vector3::y_axis());
+        let f = lt.rotate(Vector3::new(0.0, 0.0, -1.0));
+        println("looking_to {}", if close(f.x, 1.0) && close(f.y, 0.0) && close(f.z, 0.0) { "ok" } else { "DIFFERENT" });
+    }
+    let c = Color::hex(0x472D3C);
+    println("{} {} {} {}", c.r, c.g, c.b, c.a);
+    let v = Vector2::new(3.0, 4.0);
+    println("{} {} {}", v.length(), (v * 2.0 - Vector2::one()).x, (-v).normalize().y);
+}

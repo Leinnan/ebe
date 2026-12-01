@@ -1,0 +1,91 @@
+// Tests of whole files, directories and buffered reading by relative paths, and of the line
+// between bytes and text.
+
+use core::env;
+use core::io::{BufRead, BufReader, Error, Read, Write};
+
+/// Make a new scratch directory the working directory, so the test can use relative paths
+/// as a program does.
+fn enter_scratch_dir() -> Result<TempDir, Error> {
+    let scratch = TempDir::new("ebe-files-")?;
+    env::set_current_dir(scratch.path())?;
+    Ok(scratch)
+}
+
+#[test]
+fn files_and_directories_by_relative_path() -> Result<(), Error> {
+    let _scratch = enter_scratch_dir()?;
+    create_dir("data")?;
+    let mut f = File::create("data/log.txt")?;
+    f.write_str("alpha\n")?;
+    f.write_str("beta\n")?;
+    f.flush()?;
+    {
+        let mut more = File::append("data/log.txt")?;
+        more.write_str("gamma")?;
+    }
+    write_str("data/other.txt", "x")?;
+
+    let mut reader = BufReader::new(File::open("data/log.txt")?);
+    assert_eq(reader.read_line()?, Some(String::from("alpha")));
+    assert_eq(reader.read_to_string()?, "beta\ngamma");
+    assert_eq(reader.read_line()?, None);
+    assert_eq(read_to_string("data/log.txt")?.lines().collect::<Vec<_>>().as_slice(), ["alpha", "beta", "gamma"].as_slice());
+
+    let mut names = list_dir("data")?;
+    names.sort();
+    assert_eq(format("{}", names), "[log.txt, other.txt]");
+
+    assert(exists("data/log.txt"));
+    assert(!exists("data/missing.txt"));
+    remove_file("data/log.txt")?;
+    remove_file("data/other.txt")?;
+    assert(!exists("data/log.txt"));
+    remove_dir("data")?;
+    assert(!exists("data"));
+
+    assert_eq(format("{}", read_to_string("nope/missing.txt")), "Err(nope/missing.txt: not found)");
+    assert(File::open("missing.txt").is_err());
+    assert_eq(format("{}", list_dir("no-such-dir")), "Err(no-such-dir: not found)");
+    create_dir("twice")?;
+    assert_eq(format("{}", create_dir("twice")), "Err(twice: already exists)");
+    remove_dir("twice")?;
+    Ok(())
+}
+
+#[test]
+fn bytes_and_text_have_distinct_file_operations() -> Result<(), Error> {
+    let _scratch = enter_scratch_dir()?;
+    let bytes: [u8; 4] = [b'A', 0, 0xFF, b'\n'];
+    write("raw", bytes.as_slice())?;
+    assert(read("raw")?.as_slice() == bytes.as_slice());
+    assert(!exists("raw\0suffix"));
+    assert(remove_file("raw\0suffix").is_err());
+    assert(read_to_string("raw").is_err());
+    let mut raw = BufReader::new(File::open("raw")?);
+    assert(raw.read_line().is_err());
+    assert(raw.read_line()?.is_none());
+    raw.into_inner().close()?;
+
+    let mut file = BufReader::new(File::create("text")?);
+    assert(file.read_line().is_err());
+    file.into_inner().close()?;
+    let mut text = "a".repeat(4095);
+    text.push_str("é😀\r\nend\r");
+    write_str("text", text.as_str())?;
+    let mut file = BufReader::new(File::open("text")?);
+    let first = file.read_line()?.unwrap();
+    assert(first.ends_with("é😀"));
+    assert(file.read_line()?.unwrap().as_str() == "end\r");
+    assert(file.read_line()?.is_none());
+    assert(read_to_string("text")? == text);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.push(0);
+    assert(file.read(bytes.as_mut_slice())? == 0);
+    assert(read_to_string(".").is_err());
+    rename("text", "renamed")?;
+    assert(read_to_string("renamed")? == text);
+
+    assert(env::current_dir()?.is_absolute());
+    Ok(())
+}

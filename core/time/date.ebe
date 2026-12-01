@@ -1,0 +1,663 @@
+//! Calendar dates and times of day, in UTC or at an offset from it: [Date], [DateTime],
+//! [Month] and [Weekday], and the wall clock read as a date with [now_utc], [now_local]
+//! and [today].
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn localtime_r(time: *i64, out: *u8) -> *u8;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn _localtime64_s(out: *u8, time: *i64) -> i32;
+    fn _mkgmtime64(parts: *u8) -> i64;
+}
+
+/// `sizeof(struct tm)` on Windows: nine `int`s.
+#[cfg(os = "windows")]
+const WINDOWS_TM_SIZE: usize = 36;
+
+/// Where C's `struct tm` keeps the offset from UTC, in seconds east (the same on macOS and
+/// Linux, 64-bit).
+#[cfg(family = "unix")]
+const TM_GMTOFF: usize = 40;
+#[cfg(family = "unix")]
+const TM_SIZE: usize = 64;
+
+/// A month of the year. `Month::from_number(9)` is September, and `month as u32` its number.
+#[copy]
+pub enum Month {
+    /// January, month 1.
+    January = 1,
+    /// February, month 2.
+    February = 2,
+    /// March, month 3.
+    March = 3,
+    /// April, month 4.
+    April = 4,
+    /// May, month 5.
+    May = 5,
+    /// June, month 6.
+    June = 6,
+    /// July, month 7.
+    July = 7,
+    /// August, month 8.
+    August = 8,
+    /// September, month 9.
+    September = 9,
+    /// October, month 10.
+    October = 10,
+    /// November, month 11.
+    November = 11,
+    /// December, month 12.
+    December = 12,
+}
+
+impl Month {
+    /// 1 for January to 12 for December.
+    pub fn number(&self) -> u32 {
+        *self as u32
+    }
+
+    /// The English name: `January`.
+    pub fn name(&self) -> str {
+        match self {
+            Month::January => "January",
+            Month::February => "February",
+            Month::March => "March",
+            Month::April => "April",
+            Month::May => "May",
+            Month::June => "June",
+            Month::July => "July",
+            Month::August => "August",
+            Month::September => "September",
+            Month::October => "October",
+            Month::November => "November",
+            Month::December => "December",
+        }
+    }
+
+    /// The first three letters of the name: `Jan`.
+    pub fn short_name(&self) -> str {
+        self.name().slice(0, 3)
+    }
+}
+
+impl Fmt for Month {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.name());
+    }
+}
+
+/// A day of the week.
+#[copy]
+pub enum Weekday {
+    /// Monday, day 1 of the ISO week.
+    Monday,
+    /// Tuesday, day 2 of the ISO week.
+    Tuesday,
+    /// Wednesday, day 3 of the ISO week.
+    Wednesday,
+    /// Thursday, day 4 of the ISO week.
+    Thursday,
+    /// Friday, day 5 of the ISO week.
+    Friday,
+    /// Saturday, day 6 of the ISO week.
+    Saturday,
+    /// Sunday, day 7 of the ISO week.
+    Sunday,
+}
+
+impl Weekday {
+    /// 1 for Monday to 7 for Sunday, as ISO 8601 numbers them.
+    pub fn number(&self) -> u32 {
+        match self {
+            Weekday::Monday => 1,
+            Weekday::Tuesday => 2,
+            Weekday::Wednesday => 3,
+            Weekday::Thursday => 4,
+            Weekday::Friday => 5,
+            Weekday::Saturday => 6,
+            Weekday::Sunday => 7,
+        }
+    }
+
+    /// The English name: `Monday`.
+    pub fn name(&self) -> str {
+        match self {
+            Weekday::Monday => "Monday",
+            Weekday::Tuesday => "Tuesday",
+            Weekday::Wednesday => "Wednesday",
+            Weekday::Thursday => "Thursday",
+            Weekday::Friday => "Friday",
+            Weekday::Saturday => "Saturday",
+            Weekday::Sunday => "Sunday",
+        }
+    }
+
+    /// The first three letters of the name: `Mon`.
+    pub fn short_name(&self) -> str {
+        self.name().slice(0, 3)
+    }
+}
+
+impl Fmt for Weekday {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.name());
+    }
+}
+
+/// Whether `year` has a 29th of February.
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// How many days the month has in `year`.
+pub fn days_in_month(year: i32, month: Month) -> u32 {
+    match month {
+        Month::February => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        Month::April => 30,
+        Month::June => 30,
+        Month::September => 30,
+        Month::November => 30,
+        _ => 31,
+    }
+}
+
+/// A day in the Gregorian calendar, carried back before 1582 as ISO 8601 does. Dates
+/// compare and order by when they are. `{}` prints `2026-11-30`.
+#[copy]
+pub struct Date {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+impl Date {
+    /// The date, when it exists: `Date::new(2024, 2, 29)` does, `Date::new(2023, 2, 29)`
+    /// does not.
+    pub fn new(year: i32, month: u32, day: u32) -> Option<Date> {
+        let named = Month::from_number(month)?;
+        if day < 1 || day > days_in_month(year, named) {
+            return None;
+        }
+        Some(Date { year, month: month as u8, day: day as u8 })
+    }
+
+    /// The date `days` days after 1970-01-01, before it when negative.
+    pub fn from_days(days: i64) -> Date {
+        let (year, month, day) = civil_from_days(days);
+        Date { year: year as i32, month: month as u8, day: day as u8 }
+    }
+
+    /// Read `2026-11-30`.
+    pub fn parse(text: str) -> Option<Date> {
+        let bytes = text.bytes();
+        if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let year = digits(bytes, 0, 4)?;
+        let month = digits(bytes, 5, 2)?;
+        let day = digits(bytes, 8, 2)?;
+        if bytes.len() != 10 {
+            return None;
+        }
+        Date::new(year as i32, month, day)
+    }
+
+    /// The year: `2026`. Years before 1 count on through 0 and below, as ISO 8601 does.
+    pub fn year(&self) -> i32 {
+        self.year
+    }
+
+    /// The month of the year.
+    pub fn month(&self) -> Month {
+        match Month::from_number(self.month as u32) {
+            Some(month) => month,
+            None => Month::January,
+        }
+    }
+
+    /// The day of the month, from 1.
+    pub fn day(&self) -> u32 {
+        self.day as u32
+    }
+
+    /// The day of the year: 1 for the 1st of January.
+    pub fn ordinal(&self) -> u32 {
+        (self.days_since_epoch() - days_from_civil(self.year as i64, 1, 1)) as u32 + 1
+    }
+
+    /// The day of the week the date falls on.
+    pub fn weekday(&self) -> Weekday {
+        // 1970-01-01 was a Thursday
+        let index = ((self.days_since_epoch() % 7) + 7 + 3) % 7;
+        let all = [Weekday::Monday, Weekday::Tuesday, Weekday::Wednesday, Weekday::Thursday, Weekday::Friday, Weekday::Saturday, Weekday::Sunday];
+        all[index as usize]
+    }
+
+    /// The number of days from 1970-01-01, negative before it.
+    pub fn days_since_epoch(&self) -> i64 {
+        days_from_civil(self.year as i64, self.month as u32, self.day as u32)
+    }
+
+    /// The date `days` days later, earlier when negative.
+    pub fn add_days(&self, days: i64) -> Date {
+        Date::from_days(self.days_since_epoch() + days)
+    }
+
+    /// How many days from this date to `other`; negative when `other` is earlier.
+    pub fn days_until(&self, other: Date) -> i64 {
+        other.days_since_epoch() - self.days_since_epoch()
+    }
+
+    /// The moment `hour`:`minute`:`second` on this day, at the offset `offset_seconds` east
+    /// of UTC. `None` when the time of day does not exist: an hour over 23, or a minute or
+    /// second over 59.
+    pub fn at(&self, hour: u32, minute: u32, second: u32, offset_seconds: i32) -> Option<DateTime> {
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(DateTime { date: *self, hour: hour as u8, minute: minute as u8, second: second as u8, nanos: 0, offset: offset_seconds })
+    }
+}
+
+impl Fmt for Date {
+    fn fmt(&self, out: &mut String) {
+        push_year(out, self.year as i64);
+        out.push_str("-");
+        push_padded(out, self.month as i64, 2);
+        out.push_str("-");
+        push_padded(out, self.day as i64, 2);
+    }
+}
+
+/// A year as RFC 3339 writes it: four digits, with a sign outside 0 to 9999.
+fn push_year(out: &mut String, year: i64) {
+    if year > 9999 {
+        out.push_str("+");
+    }
+    push_padded(out, year, 4);
+}
+
+/// The number written with `count` digits at `at`.
+fn digits(bytes: [u8], at: usize, count: usize) -> Option<u32> {
+    if at + count > bytes.len() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    let mut i = 0;
+    while i < count {
+        let b = bytes[at + i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = value * 10 + (b - b'0') as u32;
+        i += 1;
+    }
+    Some(value)
+}
+
+/// A date and time of day at an offset from UTC, such as a local time: `{}` prints it as
+/// RFC 3339 says, `2026-11-30T10:11:00.5+01:00` or `...Z` in UTC.
+///
+/// ```
+/// let now = time::now_local();
+/// println("{}", now.format("%A %e %B %Y, %H:%M"));     // Monday 30 November 2026, 10:11
+/// let utc = SystemTime::now().to_utc();
+/// let parsed = DateTime::parse_rfc3339("2026-11-30T10:11:00+01:00").unwrap();
+/// ```
+///
+/// Two `DateTime`s compare by the moment they stand for, whatever their offsets.
+#[copy]
+pub struct DateTime {
+    /// The day, at the offset.
+    pub date: Date,
+    /// The hour of the day, 0 to 23.
+    pub hour: u8,
+    /// The minute of the hour, 0 to 59.
+    pub minute: u8,
+    /// The second of the minute, 0 to 59.
+    pub second: u8,
+    /// The part of a second, in nanoseconds.
+    pub nanos: u32,
+    /// Seconds east of UTC: 3600 for UTC+1, -18000 for UTC-5.
+    pub offset: i32,
+}
+
+impl DateTime {
+    /// The moment `time`, as seen at `offset_seconds` east of UTC.
+    pub fn from_system_time(time: SystemTime, offset_seconds: i32) -> DateTime {
+        let shifted = time.seconds + offset_seconds as i64;
+        let days = floor_div(shifted, 86400);
+        let in_day = shifted - days * 86400;
+        DateTime {
+            date: Date::from_days(days),
+            hour: (in_day / 3600) as u8,
+            minute: (in_day / 60 % 60) as u8,
+            second: (in_day % 60) as u8,
+            nanos: time.nanos,
+            offset: offset_seconds,
+        }
+    }
+
+    /// The moment this stands for.
+    pub fn to_system_time(&self) -> SystemTime {
+        let seconds = self.date.days_since_epoch() * 86400 + self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64 - self.offset as i64;
+        SystemTime { seconds, nanos: self.nanos }
+    }
+
+    /// The same moment at another offset.
+    pub fn to_offset(&self, offset_seconds: i32) -> DateTime {
+        DateTime::from_system_time(self.to_system_time(), offset_seconds)
+    }
+
+    /// The same moment in UTC.
+    pub fn to_utc(&self) -> DateTime {
+        self.to_offset(0)
+    }
+
+    /// The same moment in the system's time zone.
+    pub fn to_local(&self) -> DateTime {
+        self.to_system_time().to_local()
+    }
+
+    /// The day of the week of the date, at the offset.
+    pub fn weekday(&self) -> Weekday {
+        self.date.weekday()
+    }
+
+    /// Read a timestamp as RFC 3339 writes it: `2026-11-30T10:11:00Z`,
+    /// `2026-11-30 10:11:00.25+01:00`.
+    pub fn parse_rfc3339(text: str) -> Option<DateTime> {
+        let bytes = text.bytes();
+        if bytes.len() < 20 {
+            return None;
+        }
+        let date = Date::parse(text.slice(0, 10))?;
+        let separator = bytes[10];
+        if separator != b'T' && separator != b't' && separator != b' ' {
+            return None;
+        }
+        if bytes[13] != b':' || bytes[16] != b':' {
+            return None;
+        }
+        let hour = digits(bytes, 11, 2)?;
+        let minute = digits(bytes, 14, 2)?;
+        let second = digits(bytes, 17, 2)?;
+        let mut at = 19;
+        let mut nanos: u32 = 0;
+        if bytes[at] == b'.' {
+            at += 1;
+            let start = at;
+            let mut scale: u32 = 100000000;
+            while at < bytes.len() && bytes[at] >= b'0' && bytes[at] <= b'9' {
+                nanos += (bytes[at] - b'0') as u32 * scale;
+                scale /= 10;
+                at += 1;
+            }
+            if at == start {
+                return None;
+            }
+        }
+        if at >= bytes.len() {
+            return None;
+        }
+        let offset = if bytes[at] == b'Z' || bytes[at] == b'z' {
+            at += 1;
+            0
+        } else {
+            let sign = bytes[at];
+            if (sign != b'+' && sign != b'-') || at + 6 != bytes.len() || bytes[at + 3] != b':' {
+                return None;
+            }
+            let hours = digits(bytes, at + 1, 2)?;
+            let minutes = digits(bytes, at + 4, 2)?;
+            at += 6;
+            let total = (hours * 3600 + minutes * 60) as i32;
+            if sign == b'-' { 0 - total } else { total }
+        };
+        if at != bytes.len() {
+            return None;
+        }
+        let mut out = date.at(hour, minute, second, offset)?;
+        out.nanos = nanos;
+        Some(out)
+    }
+
+    /// The date and time as `pattern` says, with these codes:
+    ///
+    /// | Code | Gives | Code | Gives |
+    /// |---|---|---|---|
+    /// | `%Y` | `2026` | `%y` | `26` |
+    /// | `%m` | `11` | `%B` / `%b` | `November` / `Nov` |
+    /// | `%d` | `07` | `%e` | ` 7` |
+    /// | `%A` / `%a` | `Monday` / `Mon` | `%j` | day of the year, `334` |
+    /// | `%H` | `09` (24-hour) | `%I`, `%p` | `09`, `AM` |
+    /// | `%M` | `05` | `%S` | `03` |
+    /// | `%f` | nanoseconds, 9 digits | `%3f`, `%6f` | milliseconds, microseconds |
+    /// | `%z` | `+0100` | `%:z` | `+01:00` |
+    /// | `%Z` | `UTC`, or `+01:00` | `%s` | seconds since 1970 |
+    /// | `%F` | `%Y-%m-%d` | `%T` | `%H:%M:%S` |
+    /// | `%%` | `%` | | |
+    ///
+    /// Names are English; there are no locales.
+    pub fn format(&self, pattern: str) -> String {
+        let mut out = String::new();
+        let bytes = pattern.bytes();
+        let mut i = 0;
+        let mut plain_from = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'%' || i + 1 >= bytes.len() {
+                i += 1;
+                continue;
+            }
+            out.push_str(pattern.slice(plain_from, i));
+            let mut code = bytes[i + 1];
+            let mut used = 2;
+            let mut width = 9;
+            if code == b':' && i + 2 < bytes.len() && bytes[i + 2] == b'z' {
+                code = b'Z';
+                used = 3;
+                push_offset(&mut out, self.offset, true);
+                i += used;
+                plain_from = i;
+                continue;
+            }
+            if (code == b'3' || code == b'6' || code == b'9') && i + 2 < bytes.len() && bytes[i + 2] == b'f' {
+                width = (code - b'0') as usize;
+                code = b'f';
+                used = 3;
+            }
+            match code {
+                b'Y' => push_year(&mut out, self.date.year as i64),
+                b'y' => push_padded(&mut out, ((self.date.year % 100 + 100) % 100) as i64, 2),
+                b'm' => push_padded(&mut out, self.date.month as i64, 2),
+                b'B' => out.push_str(self.date.month().name()),
+                b'b' => out.push_str(self.date.month().short_name()),
+                b'd' => push_padded(&mut out, self.date.day as i64, 2),
+                b'e' => {
+                    if self.date.day < 10 {
+                        out.push_str(" ");
+                    }
+                    push_padded(&mut out, self.date.day as i64, 1);
+                }
+                b'A' => out.push_str(self.weekday().name()),
+                b'a' => out.push_str(self.weekday().short_name()),
+                b'j' => push_padded(&mut out, self.date.ordinal() as i64, 3),
+                b'H' => push_padded(&mut out, self.hour as i64, 2),
+                b'I' => {
+                    let twelve = if self.hour % 12 == 0 { 12 } else { self.hour % 12 };
+                    push_padded(&mut out, twelve as i64, 2);
+                }
+                b'p' => out.push_str(if self.hour < 12 { "AM" } else { "PM" }),
+                b'M' => push_padded(&mut out, self.minute as i64, 2),
+                b'S' => push_padded(&mut out, self.second as i64, 2),
+                b'f' => {
+                    let mut value = self.nanos as i64;
+                    let mut cut = 9;
+                    while cut > width {
+                        value /= 10;
+                        cut -= 1;
+                    }
+                    push_padded(&mut out, value, width);
+                }
+                b'z' => push_offset(&mut out, self.offset, false),
+                b'Z' => {
+                    if self.offset == 0 {
+                        out.push_str("UTC");
+                    } else {
+                        push_offset(&mut out, self.offset, true);
+                    }
+                }
+                b's' => push_padded(&mut out, self.to_system_time().seconds, 1),
+                b'F' => out.push_str(format("{}", self.date).as_str()),
+                b'T' => out.push_str(self.format("%H:%M:%S").as_str()),
+                b'%' => out.push_str("%"),
+                _ => out.push_str(pattern.slice(i, i + used)),
+            }
+            i += used;
+            plain_from = i;
+        }
+        out.push_str(pattern.slice(plain_from, bytes.len()));
+        out
+    }
+}
+
+/// `+01:00` (with `colon`) or `+0100`.
+fn push_offset(out: &mut String, offset: i32, colon: bool) {
+    let total = if offset < 0 { 0 - offset } else { offset };
+    out.push_str(if offset < 0 { "-" } else { "+" });
+    push_padded(out, (total / 3600) as i64, 2);
+    if colon {
+        out.push_str(":");
+    }
+    push_padded(out, (total / 60 % 60) as i64, 2);
+}
+
+impl Fmt for DateTime {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(format("{}", self.date).as_str());
+        out.push_str("T");
+        push_padded(out, self.hour as i64, 2);
+        out.push_str(":");
+        push_padded(out, self.minute as i64, 2);
+        out.push_str(":");
+        push_padded(out, self.second as i64, 2);
+        if self.nanos != 0 {
+            let mut digits = String::new();
+            push_padded(&mut digits, self.nanos as i64, 9);
+            let mut text = digits.as_str();
+            while text.ends_with("0") {
+                text = text.slice(0, text.len() - 1);
+            }
+            out.push_str(".");
+            out.push_str(text);
+        }
+        if self.offset == 0 {
+            out.push_str("Z");
+        } else {
+            push_offset(out, self.offset, true);
+        }
+    }
+}
+
+impl Eq for DateTime {
+    fn eq(&self, other: &DateTime) -> bool {
+        self.to_system_time() == other.to_system_time()
+    }
+}
+
+impl Ord for DateTime {
+    fn cmp(&self, other: &DateTime) -> Ordering {
+        self.to_system_time().cmp(&other.to_system_time())
+    }
+}
+
+impl Hash for DateTime {
+    fn hash(&self, state: u64) -> u64 {
+        hash_of(&self.to_system_time(), state)
+    }
+}
+
+impl Add<Duration> for DateTime {
+    type Output = DateTime;
+
+    fn add(self, rhs: Duration) -> DateTime {
+        DateTime::from_system_time(self.to_system_time() + rhs, self.offset)
+    }
+}
+
+impl Sub<Duration> for DateTime {
+    type Output = DateTime;
+
+    fn sub(self, rhs: Duration) -> DateTime {
+        DateTime::from_system_time(self.to_system_time() - rhs, self.offset)
+    }
+}
+
+impl SystemTime {
+    /// The moment as a date and time in UTC.
+    pub fn to_utc(&self) -> DateTime {
+        DateTime::from_system_time(*self, 0)
+    }
+
+    /// The moment as a date and time in the system's time zone (`TZ`, or the system's
+    /// setting), with the offset that zone had then.
+    pub fn to_local(&self) -> DateTime {
+        DateTime::from_system_time(*self, local_offset(self.seconds))
+    }
+}
+
+/// How many seconds east of UTC the system's time zone was at `seconds` after 1970.
+///
+/// Windows' C library keeps no offset in its `struct tm`: the local date and time, read as
+/// if it were UTC, is that many seconds ahead.
+#[cfg(os = "windows")]
+pub fn local_offset(seconds: i64) -> i32 {
+    let mut moment = seconds;
+    let mut parts: [u8; WINDOWS_TM_SIZE] = [0; WINDOWS_TM_SIZE];
+    unchecked {
+        if _localtime64_s(parts.as_mut_slice().ptr(), &mut moment as *i64) != 0 {
+            return 0;
+        }
+        let as_utc = _mkgmtime64(parts.as_mut_slice().ptr());
+        if as_utc == -1 {
+            return 0;
+        }
+        (as_utc - seconds) as i32
+    }
+}
+
+/// How many seconds east of UTC the system's time zone was at `seconds` after 1970.
+#[cfg(family = "unix")]
+pub fn local_offset(seconds: i64) -> i32 {
+    let mut moment = seconds;
+    let mut parts: [u8; TM_SIZE] = [0; TM_SIZE];
+    let found = unchecked { localtime_r(&mut moment as *i64, parts.as_mut_slice().ptr()) };
+    if found.is_null() {
+        return 0;
+    }
+    unchecked { (parts.as_slice().ptr().add(TM_GMTOFF) as *i64).read() as i32 }
+}
+
+/// The date and time now, in UTC.
+pub fn now_utc() -> DateTime {
+    SystemTime::now().to_utc()
+}
+
+/// The date and time now, in the system's time zone.
+pub fn now_local() -> DateTime {
+    SystemTime::now().to_local()
+}
+
+/// Today's date in the system's time zone.
+pub fn today() -> Date {
+    now_local().date
+}

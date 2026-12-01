@@ -1,0 +1,249 @@
+//! The value types SDL passes around, laid out as SDL's own (`SDL_Point`, `SDL_FRect`,
+//! `SDL_Color`, ..), so that a pointer to one is a pointer to the other.
+
+use sdl3::sys;
+
+/// A point with integer coordinates (`SDL_Point`).
+#[copy]
+#[reflect]
+pub struct Point {
+    /// The horizontal coordinate, growing rightwards.
+    pub x: i32,
+    /// The vertical coordinate, growing downwards.
+    pub y: i32,
+}
+
+/// A point with float coordinates (`SDL_FPoint`).
+#[copy]
+#[reflect]
+pub struct FPoint {
+    /// The horizontal coordinate, growing rightwards.
+    pub x: f32,
+    /// The vertical coordinate, growing downwards.
+    pub y: f32,
+}
+
+/// A rectangle with integer coordinates, its top left corner at `x`, `y` (`SDL_Rect`).
+#[copy]
+#[reflect]
+pub struct Rect {
+    /// The left edge.
+    pub x: i32,
+    /// The top edge.
+    pub y: i32,
+    /// The width.
+    pub w: i32,
+    /// The height.
+    pub h: i32,
+}
+
+/// A rectangle with float coordinates (`SDL_FRect`).
+#[copy]
+#[reflect]
+pub struct FRect {
+    /// The left edge.
+    pub x: f32,
+    /// The top edge.
+    pub y: f32,
+    /// The width.
+    pub w: f32,
+    /// The height.
+    pub h: f32,
+}
+
+/// A colour with 8 bits a component (`SDL_Color`); `a` 255 is opaque.
+#[copy]
+#[reflect]
+pub struct Color {
+    /// Red, from 0 to 255.
+    pub r: u8,
+    /// Green, from 0 to 255.
+    pub g: u8,
+    /// Blue, from 0 to 255.
+    pub b: u8,
+    /// Opacity, from 0 (transparent) to 255 (opaque).
+    pub a: u8,
+}
+
+/// A colour with float components between 0.0 and 1.0 (`SDL_FColor`).
+#[copy]
+#[reflect]
+pub struct FColor {
+    /// Red, from 0.0 to 1.0.
+    pub r: f32,
+    /// Green, from 0.0 to 1.0.
+    pub g: f32,
+    /// Blue, from 0.0 to 1.0.
+    pub b: f32,
+    /// Opacity, from 0.0 (transparent) to 1.0 (opaque).
+    pub a: f32,
+}
+
+/// A corner of a triangle `Renderer::geometry` draws (`SDL_Vertex`).
+#[copy]
+pub struct Vertex {
+    /// Where the corner is, in the coordinates of the target.
+    pub position: FPoint,
+    /// The colour at the corner, blended across the triangle and multiplied with the texture's.
+    pub color: FColor,
+    /// Where on the texture, from (0, 0) to (1, 1).
+    pub tex_coord: FPoint,
+}
+
+impl Point {
+    /// A point at `x`, `y`.
+    pub fn new(x: i32, y: i32) -> Point {
+        Point { x: x, y: y }
+    }
+
+    /// The same point with float coordinates.
+    pub fn to_fpoint(self) -> FPoint {
+        FPoint { x: self.x as f32, y: self.y as f32 }
+    }
+}
+
+impl FPoint {
+    /// A point at `x`, `y`.
+    pub fn new(x: f32, y: f32) -> FPoint {
+        FPoint { x: x, y: y }
+    }
+}
+
+impl Rect {
+    /// A rectangle `w` wide and `h` high, its top left corner at `x`, `y`.
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x: x, y: y, w: w, h: h }
+    }
+
+    /// Whether `p` is inside; the right and bottom edges are outside.
+    pub fn contains(self, p: Point) -> bool {
+        p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
+    }
+
+    /// Whether the rectangle has no area.
+    pub fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    /// The part both rectangles cover, if any.
+    pub fn intersection(self, other: Rect) -> Option<Rect> {
+        let mut out = Rect::new(0, 0, 0, 0);
+        let a = self;
+        let b = other;
+        let hit = unchecked {
+            sys::SDL_GetRectIntersection(&a as *Rect as *sys::SDL_Rect, &b as *Rect as *sys::SDL_Rect, &mut out as *Rect as *sys::SDL_Rect)
+        };
+        if hit { Some(out) } else { None }
+    }
+
+    /// The same rectangle with float coordinates.
+    pub fn to_frect(self) -> FRect {
+        FRect { x: self.x as f32, y: self.y as f32, w: self.w as f32, h: self.h as f32 }
+    }
+}
+
+impl FRect {
+    /// A rectangle `w` wide and `h` high, its top left corner at `x`, `y`.
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> FRect {
+        FRect { x: x, y: y, w: w, h: h }
+    }
+
+    /// Whether `p` is inside; the right and bottom edges are inside too, as `SDL_PointInRectFloat` has it.
+    pub fn contains(self, p: FPoint) -> bool {
+        p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
+    }
+
+    /// Whether the rectangle has no area.
+    pub fn is_empty(self) -> bool {
+        self.w < 0.0 || self.h < 0.0
+    }
+
+    /// The part both rectangles cover, if any.
+    pub fn intersection(self, other: FRect) -> Option<FRect> {
+        let mut out = FRect::new(0.0, 0.0, 0.0, 0.0);
+        let a = self;
+        let b = other;
+        let hit = unchecked {
+            sys::SDL_GetRectIntersectionFloat(&a as *FRect as *sys::SDL_FRect, &b as *FRect as *sys::SDL_FRect, &mut out as *FRect as *sys::SDL_FRect)
+        };
+        if hit { Some(out) } else { None }
+    }
+
+    /// Whether the two rectangles overlap.
+    pub fn intersects(self, other: FRect) -> bool {
+        self.intersection(other).is_some()
+    }
+
+    /// The point in the middle.
+    pub fn center(self) -> FPoint {
+        FPoint { x: self.x + self.w / 2.0, y: self.y + self.h / 2.0 }
+    }
+}
+
+impl Color {
+    /// An opaque colour.
+    pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color { r: r, g: g, b: b, a: 255 }
+    }
+
+    /// A colour with an opacity; `a` 255 is opaque, 0 transparent.
+    pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color { r: r, g: g, b: b, a: a }
+    }
+
+    /// A colour from `0xRRGGBB`, opaque: `Color::hex(0x472D3C)`.
+    pub fn hex(rgb: u32) -> Color {
+        Color { r: (rgb >> 16) as u8, g: (rgb >> 8) as u8, b: rgb as u8, a: 255 }
+    }
+
+    /// The same colour with another opacity.
+    pub fn with_alpha(self, a: u8) -> Color {
+        Color { r: self.r, g: self.g, b: self.b, a: a }
+    }
+
+    /// The colour `t` of the way to `to`, `t` from 0.0 to 1.0.
+    pub fn lerp(self, to: Color, t: f32) -> Color {
+        Color { r: mix(self.r, to.r, t), g: mix(self.g, to.g, t), b: mix(self.b, to.b, t), a: mix(self.a, to.a, t) }
+    }
+
+    /// The same colour with components from 0.0 to 1.0.
+    pub fn to_fcolor(self) -> FColor {
+        FColor { r: self.r as f32 / 255.0, g: self.g as f32 / 255.0, b: self.b as f32 / 255.0, a: self.a as f32 / 255.0 }
+    }
+
+    /// White, `rgb(255, 255, 255)`.
+    pub fn white() -> Color { Color::rgb(255, 255, 255) }
+    /// Black, `rgb(0, 0, 0)`.
+    pub fn black() -> Color { Color::rgb(0, 0, 0) }
+    /// Red, `rgb(230, 41, 55)`.
+    pub fn red() -> Color { Color::rgb(230, 41, 55) }
+    /// Green, `rgb(0, 200, 80)`.
+    pub fn green() -> Color { Color::rgb(0, 200, 80) }
+    /// Blue, `rgb(0, 121, 241)`.
+    pub fn blue() -> Color { Color::rgb(0, 121, 241) }
+    /// Yellow, `rgb(253, 216, 0)`.
+    pub fn yellow() -> Color { Color::rgb(253, 216, 0) }
+    /// Grey, `rgb(130, 130, 130)`.
+    pub fn gray() -> Color { Color::rgb(130, 130, 130) }
+    /// Fully transparent black, `rgba(0, 0, 0, 0)`.
+    pub fn transparent() -> Color { Color::rgba(0, 0, 0, 0) }
+}
+
+fn mix(a: u8, b: u8, t: f32) -> u8 {
+    let v = a as f32 + (b as f32 - a as f32) * t;
+    if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5) as u8 }
+}
+
+impl FColor {
+    /// A colour from components between 0.0 and 1.0.
+    pub fn new(r: f32, g: f32, b: f32, a: f32) -> FColor {
+        FColor { r: r, g: g, b: b, a: a }
+    }
+}
+
+impl Vertex {
+    /// A corner at `position`, of colour `color`, at `tex_coord` on the texture.
+    pub fn new(position: FPoint, color: FColor, tex_coord: FPoint) -> Vertex {
+        Vertex { position: position, color: color, tex_coord: tex_coord }
+    }
+}

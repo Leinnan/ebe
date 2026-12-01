@@ -1,0 +1,527 @@
+//! Clocks, lengths of time and sleeping, and calendar dates and times of day.
+//!
+//! There are two clocks. An [Instant] is read from a clock that only moves forward: use it
+//! to measure how long something takes and for deadlines and timeouts. A [SystemTime] is
+//! the wall clock, the moment files and logs record; it can be stored and compared across
+//! machines, but it jumps when the clock is set. A [Duration] is a length of time between
+//! two of either, to the nanosecond and never negative, and is what [sleep] and the
+//! timeouts of sockets, channels and locks take.
+//!
+//! [Date] and [DateTime] are the calendar: a day in the Gregorian calendar, and a date and
+//! time of day at an offset from UTC, read and written as RFC 3339 says and formatted with
+//! [DateTime::format]. [now_utc], [now_local] and [today] read the wall clock as one.
+//! There are no time zones beyond the system's own: [local_offset] says how far it is from
+//! UTC at a given moment.
+
+use core::fmt_uint;
+
+#[copy]
+struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn clock_gettime(clock: i32, time: *Timespec) -> i32;
+    fn nanosleep(duration: *Timespec, remaining: *Timespec) -> i32;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetSystemTimePreciseAsFileTime(time: *u64);
+    fn QueryPerformanceCounter(count: *i64) -> i32;
+    fn QueryPerformanceFrequency(frequency: *i64) -> i32;
+    fn Sleep(milliseconds: u32);
+}
+
+const REALTIME: i32 = 0;
+
+#[cfg(os = "macos")]
+const MONOTONIC: i32 = 6;
+
+#[cfg(os = "linux")]
+const MONOTONIC: i32 = 1;
+
+#[cfg(os = "windows")]
+const MONOTONIC: i32 = 1;
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+/// The wall clock counts 100 ns ticks from the start of 1601, which is this many seconds
+/// before the start of 1970.
+#[cfg(os = "windows")]
+const FILETIME_UNIX_SECONDS: i64 = 11644473600;
+
+#[cfg(os = "windows")]
+fn read_clock(clock: i32) -> Timespec {
+    if clock == REALTIME {
+        let mut ticks: u64 = 0;
+        unchecked {
+            GetSystemTimePreciseAsFileTime(&mut ticks as *u64);
+        }
+        let ticks = ticks as i64;
+        return Timespec {
+            seconds: ticks / 10000000 - FILETIME_UNIX_SECONDS,
+            nanos: (ticks % 10000000) * 100,
+        };
+    }
+    let mut count: i64 = 0;
+    let mut frequency: i64 = 1;
+    unchecked {
+        QueryPerformanceCounter(&mut count as *i64);
+        QueryPerformanceFrequency(&mut frequency as *i64);
+    }
+    Timespec {
+        seconds: count / frequency,
+        nanos: (count % frequency) * 1000000000 / frequency,
+    }
+}
+
+#[cfg(family = "unix")]
+fn read_clock(clock: i32) -> Timespec {
+    let mut time = Timespec { seconds: 0, nanos: 0 };
+    unchecked {
+        clock_gettime(clock, &mut time as *Timespec);
+    }
+    time
+}
+
+/// Nanoseconds since the start of 1970 (UTC), by the system's wall clock.
+pub fn unix_nanos() -> i64 {
+    let time = read_clock(REALTIME);
+    time.seconds * 1000000000 + time.nanos
+}
+
+/// Milliseconds since the start of 1970 (UTC), by the system's wall clock.
+pub fn unix_millis() -> i64 {
+    let time = read_clock(REALTIME);
+    time.seconds * 1000 + time.nanos / 1000000
+}
+
+/// Seconds since the start of 1970 (UTC), by the system's wall clock.
+pub fn unix_seconds() -> i64 {
+    read_clock(REALTIME).seconds
+}
+
+/// Pause the thread for at least `duration`.
+#[cfg(os = "windows")]
+pub fn sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    // whole milliseconds, rounded up so that the pause is never shorter than asked
+    let mut millis = duration.as_secs() * 1000 + (duration.subsec_nanos() as u64 + 999999) / 1000000;
+    while millis > 0 {
+        // INFINITE is 0xFFFFFFFF; stay below it
+        let part = if millis > 0xFFFFFFF0 { 0xFFFFFFF0 } else { millis };
+        unchecked {
+            Sleep(part as u32);
+        }
+        millis -= part;
+    }
+}
+
+/// Pause the thread for at least `duration`.
+#[cfg(family = "unix")]
+pub fn sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    let mut wait = Timespec {
+        seconds: duration.as_secs() as i64,
+        nanos: duration.subsec_nanos() as i64,
+    };
+    let mut left = Timespec { seconds: 0, nanos: 0 };
+    // a signal ends the sleep early; sleep for what is left
+    unchecked {
+        while nanosleep(&mut wait as *Timespec, &mut left as *Timespec) != 0 {
+            wait = left;
+        }
+    }
+}
+
+/// A length of time, to the nanosecond, never negative. Arithmetic that would go below
+/// zero stops at zero.
+///
+/// ```
+/// let wait = Duration::from_millis(1500);
+/// println("{} = {}s", wait, wait.as_secs_f64());     // 1.5s = 1.5s
+/// ```
+#[copy]
+pub struct Duration {
+    nanos: u64,
+}
+
+impl Duration {
+    /// No time at all.
+    pub fn zero() -> Duration {
+        Duration { nanos: 0 }
+    }
+
+    /// The longest length there is, about 584 years: "no limit".
+    pub fn max() -> Duration {
+        Duration { nanos: 18446744073709551615 }
+    }
+
+    /// A length of `seconds` whole seconds.
+    pub fn from_secs(seconds: u64) -> Duration {
+        Duration { nanos: seconds * NANOS_PER_SECOND }
+    }
+
+    /// A length of `millis` milliseconds.
+    pub fn from_millis(millis: u64) -> Duration {
+        Duration { nanos: millis * 1000000 }
+    }
+
+    /// A length of `micros` microseconds.
+    pub fn from_micros(micros: u64) -> Duration {
+        Duration { nanos: micros * 1000 }
+    }
+
+    /// A length of `nanos` nanoseconds.
+    pub fn from_nanos(nanos: u64) -> Duration {
+        Duration { nanos }
+    }
+
+    /// Seconds with a fraction; a negative number is zero.
+    pub fn from_secs_f64(seconds: f64) -> Duration {
+        if seconds <= 0.0 {
+            return Duration::zero();
+        }
+        Duration { nanos: (seconds * 1000000000.0) as u64 }
+    }
+
+    /// Whole seconds.
+    pub fn as_secs(&self) -> u64 {
+        self.nanos / NANOS_PER_SECOND
+    }
+
+    /// Whole milliseconds.
+    pub fn as_millis(&self) -> u64 {
+        self.nanos / 1000000
+    }
+
+    /// Whole microseconds.
+    pub fn as_micros(&self) -> u64 {
+        self.nanos / 1000
+    }
+
+    /// The whole length in nanoseconds.
+    pub fn as_nanos(&self) -> u64 {
+        self.nanos
+    }
+
+    /// Seconds with a fraction: `1.5` for 1500 ms.
+    pub fn as_secs_f64(&self) -> f64 {
+        self.nanos as f64 / 1000000000.0
+    }
+
+    /// The nanoseconds after the whole seconds.
+    pub fn subsec_nanos(&self) -> u32 {
+        (self.nanos % NANOS_PER_SECOND) as u32
+    }
+
+    /// Whether this is no time at all.
+    pub fn is_zero(&self) -> bool {
+        self.nanos == 0
+    }
+
+    /// `self * times`.
+    pub fn times(&self, times: u64) -> Duration {
+        Duration { nanos: self.nanos * times }
+    }
+
+    /// `self / parts`; `parts` must not be zero.
+    pub fn divided(&self, parts: u64) -> Duration {
+        Duration { nanos: self.nanos / parts }
+    }
+}
+
+impl Add<Duration> for Duration {
+    type Output = Duration;
+    fn add(self, rhs: Duration) -> Duration {
+        let sum = self.nanos + rhs.nanos;
+        // past the largest length, stay there
+        if sum < self.nanos {
+            return Duration::max();
+        }
+        Duration { nanos: sum }
+    }
+}
+
+impl Sub<Duration> for Duration {
+    type Output = Duration;
+    fn sub(self, rhs: Duration) -> Duration {
+        if rhs.nanos >= self.nanos {
+            return Duration::zero();
+        }
+        Duration { nanos: self.nanos - rhs.nanos }
+    }
+}
+
+/// `1.5s`, `250ms`, `12µs`, `40ns`: the largest unit that keeps the number at one or more.
+impl Fmt for Duration {
+    fn fmt(&self, out: &mut String) {
+        let (unit, scale) = if self.nanos >= NANOS_PER_SECOND {
+            ("s", NANOS_PER_SECOND)
+        } else if self.nanos >= 1000000 {
+            ("ms", 1000000)
+        } else if self.nanos >= 1000 {
+            ("µs", 1000)
+        } else {
+            ("ns", 1)
+        };
+        fmt_uint(out, self.nanos / scale);
+        let mut rest = self.nanos % scale;
+        if rest > 0 {
+            // the fraction, without the zeros it ends with
+            let mut digits = scale / 10;
+            out.push_byte(b'.');
+            while rest > 0 && digits > 0 {
+                let digit = rest / digits;
+                out.push_byte(b'0' + digit as u8);
+                rest = rest % digits;
+                digits = digits / 10;
+            }
+        }
+        out.push_str(unit);
+    }
+}
+
+/// A point in time on a clock that only moves forward, for measuring how long things take
+/// and for deadlines.
+///
+/// ```
+/// let start = Instant::now();
+/// work();
+/// println("took {}", start.elapsed());
+/// let deadline = Instant::now() + Duration::from_secs(5);
+/// ```
+#[copy]
+pub struct Instant {
+    nanos: u64,
+}
+
+impl Instant {
+    /// The present moment on the clock that only moves forward.
+    pub fn now() -> Instant {
+        let time = read_clock(MONOTONIC);
+        Instant { nanos: time.seconds as u64 * NANOS_PER_SECOND + time.nanos as u64 }
+    }
+
+    /// How long ago this instant was.
+    pub fn elapsed(&self) -> Duration {
+        Instant::now() - *self
+    }
+
+    /// The time from `earlier` to this instant; zero when `earlier` is later.
+    pub fn since(&self, earlier: Instant) -> Duration {
+        *self - earlier
+    }
+
+    /// The time from now until this instant; zero once it has passed.
+    pub fn remaining(&self) -> Duration {
+        *self - Instant::now()
+    }
+}
+
+impl Sub<Instant> for Instant {
+    type Output = Duration;
+    fn sub(self, rhs: Instant) -> Duration {
+        if rhs.nanos >= self.nanos {
+            return Duration::zero();
+        }
+        Duration { nanos: self.nanos - rhs.nanos }
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Instant;
+    fn add(self, rhs: Duration) -> Instant {
+        Instant { nanos: (Duration { nanos: self.nanos } + rhs).nanos }
+    }
+}
+
+impl Sub<Duration> for Instant {
+    type Output = Instant;
+    fn sub(self, rhs: Duration) -> Instant {
+        Instant { nanos: (Duration { nanos: self.nanos } - rhs).nanos }
+    }
+}
+
+/// A moment by the system's wall clock, as files record when they were changed. Unlike an
+/// `Instant` it can be compared with other machines' clocks and stored, but it can jump
+/// when the clock is set: use an `Instant` to measure how long something takes.
+///
+/// `{}` prints it in UTC as RFC 3339 says: `2026-11-30T10:11:00.5Z`.
+#[copy]
+pub struct SystemTime {
+    seconds: i64,
+    nanos: u32,
+}
+
+impl SystemTime {
+    /// The present moment by the system's wall clock.
+    pub fn now() -> SystemTime {
+        let time = read_clock(REALTIME);
+        SystemTime { seconds: time.seconds, nanos: time.nanos as u32 }
+    }
+
+    /// The start of 1970 in UTC, which the system counts time from.
+    pub fn unix_epoch() -> SystemTime {
+        SystemTime { seconds: 0, nanos: 0 }
+    }
+
+    /// The moment `seconds` and `nanos` after the start of 1970; `seconds` is negative
+    /// before it.
+    pub fn from_unix(seconds: i64, nanos: u32) -> SystemTime {
+        let carry = (nanos as u64 / NANOS_PER_SECOND) as i64;
+        SystemTime { seconds: seconds + carry, nanos: (nanos as u64 % NANOS_PER_SECOND) as u32 }
+    }
+
+    /// Whole seconds since the start of 1970, negative before it.
+    pub fn unix_seconds(&self) -> i64 {
+        self.seconds
+    }
+
+    /// Nanoseconds past `unix_seconds()`.
+    pub fn subsec_nanos(&self) -> u32 {
+        self.nanos
+    }
+
+    /// How long after `earlier` this is: `None` when `earlier` is later.
+    pub fn duration_since(&self, earlier: SystemTime) -> Option<Duration> {
+        if *self < earlier {
+            return None;
+        }
+        let mut seconds = self.seconds - earlier.seconds;
+        let mut nanos = self.nanos as i64 - earlier.nanos as i64;
+        if nanos < 0 {
+            seconds -= 1;
+            nanos += NANOS_PER_SECOND as i64;
+        }
+        Some(Duration::from_secs(seconds as u64) + Duration::from_nanos(nanos as u64))
+    }
+
+    /// How long ago this was, or zero when the clock says it has not come yet.
+    pub fn elapsed(&self) -> Duration {
+        SystemTime::now().duration_since(*self).unwrap_or(Duration::zero())
+    }
+}
+
+impl Add<Duration> for SystemTime {
+    type Output = SystemTime;
+
+    fn add(self, rhs: Duration) -> SystemTime {
+        let nanos = self.nanos as u64 + rhs.subsec_nanos() as u64;
+        SystemTime {
+            seconds: self.seconds + rhs.as_secs() as i64 + (nanos / NANOS_PER_SECOND) as i64,
+            nanos: (nanos % NANOS_PER_SECOND) as u32,
+        }
+    }
+}
+
+impl Sub<Duration> for SystemTime {
+    type Output = SystemTime;
+
+    fn sub(self, rhs: Duration) -> SystemTime {
+        let mut seconds = self.seconds - rhs.as_secs() as i64;
+        let mut nanos = self.nanos as i64 - rhs.subsec_nanos() as i64;
+        if nanos < 0 {
+            seconds -= 1;
+            nanos += NANOS_PER_SECOND as i64;
+        }
+        SystemTime { seconds, nanos: nanos as u32 }
+    }
+}
+
+impl Fmt for SystemTime {
+    fn fmt(&self, out: &mut String) {
+        let days = floor_div(self.seconds, 86400);
+        let in_day = self.seconds - days * 86400;
+        let (year, month, day) = civil_from_days(days);
+        push_padded(out, year, 4);
+        out.push_str("-");
+        push_padded(out, month as i64, 2);
+        out.push_str("-");
+        push_padded(out, day as i64, 2);
+        out.push_str("T");
+        push_padded(out, in_day / 3600, 2);
+        out.push_str(":");
+        push_padded(out, in_day / 60 % 60, 2);
+        out.push_str(":");
+        push_padded(out, in_day % 60, 2);
+        if self.nanos != 0 {
+            let mut digits = String::new();
+            push_padded(&mut digits, self.nanos as i64, 9);
+            let mut text = digits.as_str();
+            while text.ends_with("0") {
+                text = text.slice(0, text.len() - 1);
+            }
+            out.push_str(".");
+            out.push_str(text);
+        }
+        out.push_str("Z");
+    }
+}
+
+/// `a / b` rounded down, for a positive `b`.
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// The date `days` days after 1970-01-01 in the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's algorithm: eras of 400 years that start on 1 March
+    let z = days + 719468;
+    let era = floor_div(z, 146097);
+    let day_of_era = z - era * 146097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month as u32, day as u32)
+}
+
+/// The number of days from 1970-01-01 to the date, in the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = floor_div(y, 400);
+    let year_of_era = y - era * 400;
+    let m = month as i64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let day_of_year = (153 * mp + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+/// `value` in decimal with zeros in front up to `width` digits, and a `-` before a
+/// negative one.
+fn push_padded(out: &mut String, value: i64, width: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = if value < 0 { 0 - value } else { value };
+    loop {
+        digits.push(b'0' + (n % 10) as u8);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push_str("-");
+    }
+    let mut pad = digits.len();
+    while pad < width {
+        out.push_str("0");
+        pad += 1;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push_byte(digits[i]);
+    }
+}

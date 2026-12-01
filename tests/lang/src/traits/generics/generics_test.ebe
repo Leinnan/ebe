@@ -1,0 +1,381 @@
+//! Generic methods, traits with type parameters, and associated types.
+//!
+//! This package declares traits named `Add` and `Div` and types named `Map` and `Range` of
+//! its own, in place of those of `core`.
+
+trait Wrap {
+    fn pair<U>(&self, other: U) -> (i32, U);
+}
+
+struct Num { n: i32 }
+
+impl Wrap for Num {
+    fn pair<U>(&self, other: U) -> (i32, U) { (self.n, other) }
+}
+
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+impl Shape for Num {
+    fn area(&self) -> i32 { self.n * self.n }
+}
+
+fn apply(f: fn(&Num) -> i32, n: &Num) -> i32 { f(n) }
+
+#[test]
+fn generic_methods_and_functions_as_values() {
+    let n = Num { n: 4 };
+    assert_eq(n.pair("x"), (4, "x"));
+    assert_eq(n.pair::<bool>(true), (4, true));
+    assert_eq((apply(Shape::area, &n), apply(Num::area, &n)), (16, 16));
+    let numbers = [Num { n: 1 }, Num { n: 2 }];
+    let mut total = 0;
+    for x in &numbers {
+        total += x.area();
+    }
+    assert_eq(total, 5);
+}
+
+trait Scale<By> {
+    fn scale(self, by: By) -> Self;
+}
+
+trait Convert<To> {
+    fn convert(&self) -> To;
+}
+
+trait Make<From> {
+    fn make(from: From) -> Self;
+    fn make_two(a: From, b: From) -> (Self, Self) { (Self::make(a), Self::make(b)) }
+}
+
+#[copy]
+struct V { x: f64, y: f64 }
+
+// one type, one trait, two impls: the argument says which is meant
+impl Scale<f64> for V {
+    fn scale(self, by: f64) -> V { V { x: self.x * by, y: self.y * by } }
+}
+
+impl Scale<V> for V {
+    fn scale(self, by: V) -> V { V { x: self.x * by.x, y: self.y * by.y } }
+}
+
+impl Scale<i32> for i32 {
+    fn scale(self, by: i32) -> i32 { self * by }
+}
+
+impl Convert<f64> for V {
+    fn convert(&self) -> f64 { self.x + self.y }
+}
+impl Convert<String> for V {
+    fn convert(&self) -> String { format("<{} {}>", self.x, self.y) }
+}
+impl Make<f64> for V {
+    fn make(from: f64) -> V { V { x: from, y: from } }
+}
+impl Make<(f64, f64)> for V {
+    fn make(from: (f64, f64)) -> V { V { x: from.0, y: from.1 } }
+}
+
+impl<T> Make<T> for Vec<T> {
+    fn make(from: T) -> Vec<T> {
+        let mut v = Vec::new();
+        v.push(from);
+        v
+    }
+}
+
+fn twice<T: Scale<f64>>(t: T) -> T { t.scale(2.0) }
+fn both<T: Scale<f64> + Scale<V>>(t: T, by: V) -> T { t.scale(0.5).scale(by) }
+fn through<A, B: Convert<A>>(b: &B) -> A { b.convert() }
+fn made<T: Make<i32>>() -> T { T::make(7) }
+
+#[test]
+fn traits_with_type_parameters() {
+    let v = V { x: 1.0, y: 2.0 };
+    assert_eq(v.scale(2.0), V { x: 2.0, y: 4.0 });
+    assert_eq(v.scale(V { x: 3.0, y: 0.5 }), V { x: 3.0, y: 1.0 });
+    assert_eq(Scale::scale(v, 10.0), V { x: 10.0, y: 20.0 });
+    assert_eq(4.scale(5), 20);
+    assert_eq(twice(v), V { x: 2.0, y: 4.0 });
+    assert_eq(both(v, V { x: 2.0, y: 2.0 }), V { x: 1.0, y: 2.0 });
+    let sum: f64 = v.convert();
+    let text: String = v.convert();
+    assert_eq((sum, through::<f64, V>(&v)), (3.0, 3.0));
+    assert_eq(text, "<1.0 2.0>");
+    assert_eq(V::make(3.0), V { x: 3.0, y: 3.0 });
+    assert_eq(V::make((1.0, 4.0)), V { x: 1.0, y: 4.0 });
+    let (a, b) = V::make_two(1.0, 2.0);
+    let made: Vec<i32> = made();
+    assert_eq((a, b), (V { x: 1.0, y: 1.0 }, V { x: 2.0, y: 2.0 }));
+    assert_eq(format("{} {}", Vec::make("x"), made), "[x] [7]");
+}
+
+trait Iter {
+    type Item;
+    fn next(&mut self) -> Option<Item>;
+    fn count(mut self) -> usize {
+        let mut n = 0;
+        while let Some(_item) = self.next() {
+            n += 1;
+        }
+        n
+    }
+    fn nth(mut self, n: usize) -> Option<Self::Item> {
+        let mut left = n;
+        loop {
+            let item = self.next()?;
+            if left == 0 {
+                return Some(item);
+            }
+            left -= 1;
+        }
+    }
+}
+
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+impl Describe for i32 {
+    fn describe(&self) -> String { format("n{}", *self) }
+}
+impl Describe for str {
+    fn describe(&self) -> String { format("'{}'", *self) }
+}
+
+struct Counter { at: i32, end: i32 }
+
+impl Iter for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.at >= self.end {
+            return None;
+        }
+        self.at += 1;
+        Some(self.at)
+    }
+}
+
+struct Words { text: str, at: usize }
+
+impl Iter for Words {
+    type Item = str;
+    fn next(&mut self) -> Option<Item> {
+        let parts = self.text.split(" ").collect::<Vec<_>>();
+        if self.at >= parts.len() {
+            return None;
+        }
+        self.at += 1;
+        Some(parts[self.at - 1])
+    }
+}
+
+// an adapter: its items are whatever the items of what it wraps are
+struct Pairs<I> { inner: I }
+
+impl<I: Iter> Iter for Pairs<I> {
+    type Item = (I::Item, I::Item);
+    fn next(&mut self) -> Option<(I::Item, I::Item)> {
+        let a = self.inner.next()?;
+        let b = self.inner.next()?;
+        Some((a, b))
+    }
+}
+
+struct Doubled<I> { inner: I }
+
+impl<I: Iter<Item = i32>> Iter for Doubled<I> {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        match self.inner.next() {
+            Some(x) => Some(x * 2),
+            None => None,
+        }
+    }
+}
+
+fn sum<I: Iter<Item = i32>>(mut it: I) -> i32 {
+    let mut total = 0;
+    while let Some(x) = it.next() {
+        total += x;
+    }
+    total
+}
+
+fn first<I: Iter>(mut it: I) -> Option<I::Item> { it.next() }
+
+// `T` is settled by what `I` turns out to be
+fn collect<I, T>(mut it: I) -> Vec<T> where I: Iter<Item = T> {
+    let mut out = Vec::new();
+    while let Some(x) = it.next() {
+        out.push(x);
+    }
+    out
+}
+
+fn describe_all<I: Iter>(mut it: I) -> String where I::Item: Describe {
+    let mut out = String::new();
+    while let Some(x) = it.next() {
+        out.push_str(x.describe().as_str());
+    }
+    out
+}
+
+#[test]
+fn associated_types() {
+    assert_eq((sum(Counter { at: 0, end: 4 }), Counter { at: 0, end: 4 }.count()), (10, 4));
+    assert_eq(first(Words { text: "a bc d", at: 0 }), Some("a"));
+    assert_eq(first(Counter { at: 5, end: 5 }), None);
+    assert_eq(format("{}", collect(Pairs { inner: Counter { at: 0, end: 5 } })), "[(1, 2), (3, 4)]");
+    assert_eq(format("{}", collect(Doubled { inner: Doubled { inner: Counter { at: 0, end: 3 } } })), "[4, 8, 12]");
+    assert_eq(sum(Doubled { inner: Counter { at: 0, end: 3 } }), 12);
+    assert_eq(format("{}", collect(Words { text: "x y", at: 0 })), "[x, y]");
+    assert_eq(describe_all(Counter { at: 0, end: 3 }), "n1n2n3");
+    assert_eq(describe_all(Words { text: "p q", at: 0 }), "'p''q'");
+    let third: Option<i32> = Counter { at: 0, end: 9 }.nth(2);
+    let pair = Pairs { inner: Words { text: "k l m", at: 0 } }.next();
+    assert_eq(third, Some(3));
+    assert_eq(pair, Some(("k", "l")));
+}
+
+trait Add<Rhs> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Output;
+}
+
+#[copy]
+struct Meters { n: f64 }
+#[copy]
+struct Seconds { n: f64 }
+#[copy]
+struct Speed { n: f64 }
+
+trait Div<Rhs> {
+    type Output;
+    fn div(self, rhs: Rhs) -> Self::Output;
+}
+
+impl Add<Meters> for Meters {
+    type Output = Meters;
+    fn add(self, rhs: Meters) -> Meters { Meters { n: self.n + rhs.n } }
+}
+
+impl Add<f64> for Meters {
+    type Output = Meters;
+    fn add(self, rhs: f64) -> Meters { Meters { n: self.n + rhs } }
+}
+
+impl Div<Seconds> for Meters {
+    type Output = Speed;
+    fn div(self, rhs: Seconds) -> Speed { Speed { n: self.n / rhs.n } }
+}
+
+impl Div<f64> for Meters {
+    type Output = Meters;
+    fn div(self, rhs: f64) -> Meters { Meters { n: self.n / rhs } }
+}
+
+impl Add<i32> for i32 {
+    type Output = i32;
+    fn add(self, rhs: i32) -> i32 { self + rhs }
+}
+
+fn sum3<T: Add<T, Output = T>>(a: T, b: T, c: T) -> T { a.add(b).add(c) }
+fn halve<T: Div<f64>>(t: T) -> T::Output { t.div(2.0) }
+fn ratio<A, B>(a: A, b: B) -> A::Output where A: Div<B> { a.div(b) }
+
+#[test]
+fn an_associated_type_for_each_impl_of_a_generic_trait() {
+    let m = Meters { n: 10.0 };
+    // what a call gives depends on which impl it turned out to be
+    assert_eq(m.add(m).add(2.5).div(Seconds { n: 5.0 }).n, 4.5);
+    assert_eq((sum3(1, 2, 3), sum3(m, m, m).n), (6, 30.0));
+    assert_eq((halve(m).n, ratio(m, Seconds { n: 4.0 }).n), (5.0, 2.5));
+    let speed: Speed = m.div(Seconds { n: 2.0 });
+    assert_eq(speed.n, 5.0);
+}
+
+trait Stream {
+    type Item;
+    fn next(&mut self) -> Option<Item>;
+
+    // the item type of the adapter is spelt out in its type arguments
+    fn map<B>(self, f: |Item| -> B) -> Map<Self, Item, B> { Map { inner: self, f } }
+    fn filter(self, keep: |&Item| -> bool) -> Filter<Self, Item> { Filter { inner: self, keep } }
+    fn fold<A>(mut self, start: A, f: |A, Item| -> A) -> A {
+        let mut acc = start;
+        while let Some(item) = self.next() {
+            acc = f(acc, item);
+        }
+        acc
+    }
+    fn collect(mut self) -> Vec<Item> {
+        let mut out = Vec::new();
+        while let Some(item) = self.next() {
+            out.push(item);
+        }
+        out
+    }
+}
+
+// a trait that builds on another one speaks of its associated types as its own
+trait Peek: Stream {
+    fn first(&mut self) -> Option<Self::Item> { self.next() }
+}
+
+struct Map<I, A, B> { inner: I, f: |A| -> B }
+
+impl<I: Stream<Item = A>, A, B> Stream for Map<I, A, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        let item = self.inner.next()?;
+        Some((self.f)(item))
+    }
+}
+
+struct Filter<I, A> { inner: I, keep: |&A| -> bool }
+
+impl<I: Stream<Item = A>, A> Stream for Filter<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        loop {
+            let item = self.inner.next()?;
+            if (self.keep)(&item) {
+                return Some(item);
+            }
+        }
+    }
+}
+
+struct Range { at: i32, end: i32 }
+
+impl Stream for Range {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.at >= self.end {
+            return None;
+        }
+        self.at += 1;
+        Some(self.at - 1)
+    }
+}
+
+impl Peek for Range {}
+
+fn squares_of_odds<I: Stream<Item = i32>>(it: I) -> Vec<i32> {
+    it.filter(|n| *n % 2 == 1).map(|n| n * n).collect()
+}
+
+#[test]
+fn adapters_built_on_associated_types() {
+    let limit = 3;
+    let texts = Range { at: 0, end: 6 }.filter(|n| *n > limit - 2).map(|n| format("<{}>", n)).collect();
+    assert_eq(format("{}", texts), "[<2>, <3>, <4>, <5>]");
+    assert_eq(squares_of_odds(Range { at: 0, end: 8 }).as_slice(), [1, 9, 25, 49].as_slice());
+    assert_eq(Range { at: 1, end: 5 }.map(|n| n as f64 / 2.0).fold(0.0, |a, b| a + b), 5.0);
+    let mut r = Range { at: 7, end: 9 };
+    assert_eq((r.first(), Stream::next(&mut r), Peek::first(&mut r)), (Some(7), Some(8), None));
+}

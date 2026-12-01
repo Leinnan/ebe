@@ -1,0 +1,50 @@
+// Tests of `Cell`: a value changed through a shared reference.
+
+/// What was dropped so far: the ids, each followed by a space.
+#[thread_local]
+static CELL_DROPS: Cell<String> = Cell::new(String::new());
+
+struct CellNoisy {
+    id: i32,
+}
+
+impl Drop for CellNoisy {
+    fn drop(&mut self) {
+        CELL_DROPS.set(format("{}{} ", CELL_DROPS.get(), self.id));
+    }
+}
+
+struct CellStats {
+    hits: Cell<i32>,
+    last: Cell<String>,
+}
+
+fn cell_record(stats: &CellStats, what: str) {
+    stats.hits.set(stats.hits.get() + 1);
+    stats.last.set(String::from(what));
+}
+
+#[test]
+fn a_cell_changes_through_a_shared_reference() {
+    let stats = CellStats { hits: Cell::new(0), last: Cell::new(String::new()) };
+    cell_record(&stats, "first");
+    cell_record(&stats, "second");
+    assert_eq(stats.hits.get(), 2);
+    assert_eq(stats.last.get(), "second");
+    assert_eq(stats.last.replace(String::from("third")), "second");
+    let CellStats { hits: _, last } = stats;
+    assert_eq(last.into_inner(), "third");
+}
+
+#[test]
+fn a_cell_drops_what_it_no_longer_holds() {
+    {
+        let cell = Cell::new(CellNoisy { id: 1 });
+        cell.set(CellNoisy { id: 2 });
+        assert_eq(CELL_DROPS.get(), "1 ");
+        let old = cell.replace(CellNoisy { id: 3 });
+        assert_eq(old.id, 2);
+        assert_eq(CELL_DROPS.get(), "1 ");
+    }
+    assert_eq(CELL_DROPS.get(), "1 2 3 ");
+}

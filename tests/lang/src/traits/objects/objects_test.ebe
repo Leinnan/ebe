@@ -1,0 +1,178 @@
+//! Trait objects: values of any type that implements a trait, behind a pointer.
+
+use core::reflect;
+
+trait Named {
+    fn name(&self) -> str;
+}
+
+trait Figure: Named {
+    fn area(&self) -> f64;
+    fn scale(&mut self, by: f64);
+    fn describe(&self) -> String { format("{} of {}", self.name(), self.area()) }
+    // not callable on a `dyn Figure`, which does not keep an impl from having it
+    fn twice(self) -> (Self, f64) {
+        let a = self.area();
+        (self, a * 2.0)
+    }
+}
+
+struct Circle { r: f64 }
+struct Square { side: f64 }
+
+impl Named for Circle {
+    fn name(&self) -> str { "circle" }
+}
+impl Named for Square {
+    fn name(&self) -> str { "square" }
+}
+
+impl Figure for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn scale(&mut self, by: f64) {
+        self.r = self.r * by;
+    }
+}
+
+impl Figure for Square {
+    fn area(&self) -> f64 { self.side * self.side }
+    fn scale(&mut self, by: f64) {
+        self.side = self.side * by;
+    }
+    fn describe(&self) -> String { format("a square, {}", self.area()) }
+}
+
+impl Fmt for Square {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "[{}]", self.side);
+    }
+}
+
+struct Scene { front: &dyn Figure, others: Vec<&dyn Figure> }
+
+fn show(shape: &dyn Figure) -> String { shape.describe() }
+fn grow(shape: &mut dyn Figure) {
+    shape.scale(2.0);
+}
+
+fn total(shapes: &Vec<&dyn Figure>) -> f64 {
+    let mut sum = 0.0;
+    for shape in &shapes {
+        sum += shape.area();
+    }
+    sum
+}
+
+fn pick(a: &Circle, b: &Square, first: bool) -> &dyn Figure {
+    if first {
+        return a;
+    }
+    b
+}
+
+fn named(thing: &dyn Named) -> str { thing.name() }
+
+#[test]
+fn trait_objects_behind_references() {
+    let mut circle = Circle { r: 1.0 };
+    let mut square = Square { side: 2.0 };
+    assert_eq(show(&circle), "circle of 3.0");
+    assert_eq(show(&square), "a square, 4.0");
+    grow(&mut circle);
+    grow(&mut square);
+    let mut list: Vec<&dyn Figure> = Vec::new();
+    list.push(&circle);
+    list.push(&square);
+    assert_eq((total(&list), list.len()), (28.0, 2));
+    assert_eq((pick(&circle, &square, true).name(), pick(&circle, &square, false).name()), ("circle", "square"));
+    assert_eq((named(&circle), Figure::area(pick(&circle, &square, false))), ("circle", 16.0));
+    // a `dyn` value prints as the value it is
+    let any: &dyn Figure = &circle;
+    let scene = Scene { front: &square, others: Vec::new() };
+    assert_eq(format("{} {}", any, list), "Circle { r: 2.0 } [Circle { r: 2.0 }, [4.0]]");
+    assert_eq(format("{}", scene), "Scene { front: [4.0], others: [] }");
+    let (same, doubled) = Square { side: 3.0 }.twice();
+    assert_eq(format("{} {}", same, doubled), "[3.0] 18.0");
+}
+
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+struct Coin { r: f64 }
+
+impl Shape for Coin {
+    fn area(&self) -> f64 { self.r }
+}
+
+#[reflect]
+struct Frame { name: str, front: &dyn Shape }
+
+struct Wrapper<T: ?Sized> { inner: *T }
+
+fn through<T: ?Sized + Shape>(shape: &T) -> f64 { shape.area() * 2.0 }
+
+#[test]
+fn trait_objects_inside_other_things() {
+    let coin = Coin { r: 4.0 };
+    let frame = Frame { name: "s", front: &coin };
+    // a struct that holds a pointer to a `dyn` value is copied and described like any other
+    let copy = frame.clone();
+    let info = type_info::<Frame>();
+    assert_eq((copy.front.area(), info.fields[1].ty.name, size_of::<Frame>()), (4.0, "&dyn Shape", 32));
+    let wide: &dyn Shape = &coin;
+    let wrapper: Wrapper<dyn Shape> = Wrapper { inner: wide as *dyn Shape };
+    assert_eq((through(wide), through(&coin)), (8.0, 8.0));
+    assert_eq((size_of::<Wrapper<dyn Shape>>(), unchecked { (&*wrapper.inner).area() }), (16, 4.0));
+    let pair: (&dyn Shape, i32) = (wide, 1);
+    let maybe: Option<&dyn Shape> = Some(wide);
+    assert_eq((pair.0.area(), maybe.map(|s| s.area()).unwrap_or(0.0)), (4.0, 4.0));
+}
+
+trait Sound {
+    fn sound(&self) -> String;
+    fn loud(&self) -> String { format("{}!", self.sound()) }
+}
+
+struct Dog { name: str }
+struct Bell { rings: i32 }
+
+impl Sound for Dog {
+    fn sound(&self) -> String { format("{} says woof", self.name) }
+}
+
+impl Sound for Bell {
+    fn sound(&self) -> String {
+        let mut out = String::new();
+        for _ in 0..self.rings {
+            out.push_str("ding");
+        }
+        out
+    }
+    fn loud(&self) -> String { String::from("DONG") }
+}
+
+fn all_sounds(things: [Box<dyn Sound>]) -> String {
+    let mut out = String::new();
+    for thing in things.iter() {
+        out.push_str(thing.loud().as_str());
+        out.push_str("; ");
+    }
+    out
+}
+
+fn hear(thing: &dyn Sound) -> String {
+    thing.sound()
+}
+
+#[test]
+fn values_of_different_types_share_a_list_behind_a_trait() {
+    let mut things: Vec<Box<dyn Sound>> = Vec::new();
+    things.push(Box::new(Dog { name: "Rex" }));
+    things.push(Box::new(Bell { rings: 2 }));
+    // a default method, and one an impl replaced
+    assert_eq(all_sounds(things.as_slice()), "Rex says woof!; DONG; ");
+    let bell = Bell { rings: 3 };
+    assert_eq(hear(&bell), "dingdingding");
+    assert_eq(hear(&*things[0]), "Rex says woof");
+}

@@ -1,0 +1,509 @@
+//! Raw mode, keys, and questions asked on the terminal. [RawMode] hands keys to the
+//! program as they are pressed, [Keys] turns what arrives into [Key]s, and [prompt],
+//! [confirm] and [read_password] ask the person at the terminal for an answer.
+
+use core::io;
+use core::io::{Error, ErrorKind, Write};
+use core::os;
+use core::os::{Fd, errno};
+use core::time::Duration;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn tcgetattr(fd: i32, settings: *u8) -> i32;
+    fn tcsetattr(fd: i32, when: i32, settings: *u8) -> i32;
+    fn cfmakeraw(settings: *u8);
+    fn poll(fds: *u8, count: usize, timeout: i32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+}
+
+// C's `struct termios`: four sets of flags (8 bytes each on macOS, 4 on Linux), then the
+// control characters and the speeds. Only the flags are read and written here.
+
+#[cfg(os = "macos")]
+const TERMIOS_FLAG: usize = 8;
+#[cfg(os = "linux")]
+const TERMIOS_FLAG: usize = 4;
+
+const TERMIOS_ROOM: usize = 96;
+const OFLAG: usize = 1;
+const LFLAG: usize = 3;
+const OPOST: u64 = 1;
+const ECHO: u64 = 8;
+const TCSANOW: i32 = 0;
+const TCSAFLUSH: i32 = 2;
+
+#[cfg(os = "macos")]
+const F_DUPFD_CLOEXEC: i32 = 67;
+#[cfg(os = "linux")]
+const F_DUPFD_CLOEXEC: i32 = 1030;
+
+/// How long a lone Esc waits for the rest of a key's escape sequence.
+const ESCAPE_WAIT: i32 = 25;
+
+/// The settings of the terminal behind `fd`.
+#[cfg(family = "unix")]
+fn get_settings(fd: i32) -> Result<[u8; TERMIOS_ROOM], Error> {
+    let mut settings: [u8; TERMIOS_ROOM] = [0; TERMIOS_ROOM];
+    if unchecked { tcgetattr(fd, settings.as_mut_slice().ptr()) } != 0 {
+        return Err(not_a_terminal(fd));
+    }
+    Ok(settings)
+}
+
+#[cfg(family = "unix")]
+fn not_a_terminal(fd: i32) -> Error {
+    let code = errno();
+    let name = match fd {
+        0 => "<stdin>",
+        1 => "<stdout>",
+        2 => "<stderr>",
+        _ => "terminal",
+    };
+    if code == os::ENOTTY || code == os::EINVAL {
+        return Error::new(ErrorKind::Unsupported, format("{}: not a terminal", name).as_str());
+    }
+    Error::from_code(code, name)
+}
+
+#[cfg(family = "unix")]
+fn set_settings(fd: i32, when: i32, settings: [u8]) -> Result<(), Error> {
+    loop {
+        if unchecked { tcsetattr(fd, when, settings.ptr()) } == 0 {
+            return Ok(());
+        }
+        if errno() != os::EINTR {
+            return Err(not_a_terminal(fd));
+        }
+    }
+}
+
+#[cfg(family = "unix")]
+fn flag_word(settings: [u8], which: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut i = TERMIOS_FLAG;
+    while i > 0 {
+        i -= 1;
+        value = (value << 8) | settings[which * TERMIOS_FLAG + i] as u64;
+    }
+    value
+}
+
+#[cfg(family = "unix")]
+fn set_flag_word(settings: [mut u8], which: usize, value: u64) {
+    let mut i = 0;
+    while i < TERMIOS_FLAG {
+        settings[which * TERMIOS_FLAG + i] = ((value >>(8 * i as u64)) & 255) as u8;
+        i += 1;
+    }
+}
+
+/// The terminal in raw mode while this is alive: keys reach the program one at a time as
+/// they are pressed, without being shown, and Ctrl-C is a key rather than a signal. The
+/// settings it found are put back when it is dropped, also when the program panics no
+/// further than there; a newline still starts a new line.
+///
+/// ```
+/// let _raw = RawMode::enable()?;
+/// let mut keys = Keys::new();
+/// loop {
+///     match keys.next()? {
+///         Key::Char('q') | Key::Ctrl('c') => break,
+///         key => print("{}\r\n", key),
+///     }
+/// }
+/// ```
+pub struct RawMode {
+    fd: i32,
+    saved: [u8; TERMIOS_ROOM],
+}
+
+impl RawMode {
+    /// Raw mode for the terminal of standard input. `ErrorKind::Unsupported` when standard
+    /// input is not a terminal.
+    pub fn enable() -> Result<RawMode, Error> {
+        RawMode::enable_fd(0)
+    }
+
+    /// Raw mode for the terminal behind `fd`.
+    #[cfg(family = "unix")]
+    pub fn enable_fd(fd: i32) -> Result<RawMode, Error> {
+        let saved = get_settings(fd)?;
+        let mut raw = saved;
+        unchecked {
+            cfmakeraw(raw.as_mut_slice().ptr());
+        }
+        let output = flag_word(raw.as_slice(), OFLAG);
+        set_flag_word(raw.as_mut_slice(), OFLAG, output | OPOST);
+        core::flush_stdout();
+        set_settings(fd, TCSAFLUSH, raw.as_slice())?;
+        Ok(RawMode { fd, saved })
+    }
+
+    /// Put the settings back now, and report what goes wrong.
+    pub fn disable(self) -> Result<(), Error> {
+        let me = self;
+        core::flush_stdout();
+        set_settings(me.fd, TCSANOW, me.saved.as_slice())
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        core::flush_stdout();
+        let _ = set_settings(self.fd, TCSANOW, self.saved.as_slice());
+    }
+}
+
+/// A key pressed on the terminal, as `Keys` reads it. `{}` prints it as `Ctrl+C`, `Up`,
+/// `F5` or the character.
+#[copy]
+pub enum Key {
+    /// A character typed on its own, or with Shift: `Char('a')`, `Char('A')`.
+    Char(char),
+    /// A letter with Ctrl held, in lower case: `Ctrl('c')`. Ctrl+Space is `Ctrl(' ')`.
+    Ctrl(char),
+    /// A character with Alt (Option) held.
+    Alt(char),
+    /// Enter (Return); a carriage return or a line feed.
+    Enter,
+    /// Tab.
+    Tab,
+    /// Shift+Tab.
+    BackTab,
+    /// Backspace, whichever of the two bytes the terminal sends for it (127 or 8).
+    Backspace,
+    /// Delete (forward delete).
+    Delete,
+    /// Insert.
+    Insert,
+    /// Esc pressed on its own, with nothing following it at once.
+    Esc,
+    /// The up arrow.
+    Up,
+    /// The down arrow.
+    Down,
+    /// The left arrow.
+    Left,
+    /// The right arrow.
+    Right,
+    /// Home.
+    Home,
+    /// End.
+    End,
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
+    /// A function key, `F(1)` to `F(12)`.
+    F(u8),
+    /// An escape sequence this does not know.
+    Unknown,
+}
+
+impl Fmt for Key {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Key::Char(c) => out.push_char(*c),
+            Key::Ctrl(c) => {
+                out.push_str("Ctrl+");
+                out.push_char(c.to_upper());
+            }
+            Key::Alt(c) => {
+                out.push_str("Alt+");
+                out.push_char(*c);
+            }
+            Key::Enter => out.push_str("Enter"),
+            Key::Tab => out.push_str("Tab"),
+            Key::BackTab => out.push_str("Shift+Tab"),
+            Key::Backspace => out.push_str("Backspace"),
+            Key::Delete => out.push_str("Delete"),
+            Key::Insert => out.push_str("Insert"),
+            Key::Esc => out.push_str("Esc"),
+            Key::Up => out.push_str("Up"),
+            Key::Down => out.push_str("Down"),
+            Key::Left => out.push_str("Left"),
+            Key::Right => out.push_str("Right"),
+            Key::Home => out.push_str("Home"),
+            Key::End => out.push_str("End"),
+            Key::PageUp => out.push_str("PageUp"),
+            Key::PageDown => out.push_str("PageDown"),
+            Key::F(n) => out.push_str(format("F{}", n).as_str()),
+            Key::Unknown => out.push_str("Unknown"),
+        }
+    }
+}
+
+/// The keys pressed on a terminal, one at a time, from its own descriptor for standard
+/// input (or another), with escape sequences turned into `Key`s. Use it in raw mode: in the
+/// normal mode the terminal hands over a line at a time, after Enter.
+pub struct Keys {
+    fd: Fd,
+    pending: Vec<u8>,
+}
+
+impl Keys {
+    /// The keys of standard input.
+    pub fn new() -> Keys {
+        Keys::from_fd(0)
+    }
+
+    /// The keys read from the terminal behind `fd`, through a descriptor of its own.
+    #[cfg(family = "unix")]
+    pub fn from_fd(fd: i32) -> Keys {
+        Keys { fd: Fd::from_raw(unchecked { fcntl(fd, F_DUPFD_CLOEXEC, 0) }), pending: Vec::new() }
+    }
+
+    /// Wait for the next key. `ErrorKind::UnexpectedEof` when the input has ended.
+    pub fn next(&mut self) -> Result<Key, Error> {
+        loop {
+            if let Some(key) = self.next_timeout(Duration::max())? {
+                return Ok(key);
+            }
+        }
+    }
+
+    /// The next key, waiting at most `limit` for it.
+    pub fn next_timeout(&mut self, limit: Duration) -> Result<Option<Key>, Error> {
+        if self.pending.is_empty() {
+            let millis = if limit.as_millis() > 2147483647 { -1 } else { limit.as_millis() as i32 };
+            if !self.fill(millis)? {
+                return Ok(None);
+            }
+        }
+        // an escape sequence comes all at once: wait a moment for the rest of one
+        if self.pending.len() == 1 && self.pending[0] == 27 {
+            self.fill(ESCAPE_WAIT)?;
+        }
+        Ok(Some(self.decode()))
+    }
+
+    /// Read what has arrived, waiting at most `millis` (-1: for ever) for something.
+    #[cfg(family = "unix")]
+    fn fill(&mut self, millis: i32) -> Result<bool, Error> {
+        let mut entry: [i32; 2] = [self.fd.raw(), 1];
+        loop {
+            let ready = unchecked { poll(entry.as_mut_slice().ptr() as *u8, 1, millis) };
+            if ready > 0 {
+                break;
+            }
+            if ready == 0 {
+                return Ok(false);
+            }
+            if errno() != os::EINTR {
+                return Err(Error::last("<stdin>"));
+            }
+        }
+        let mut chunk: [u8; 64] = [0; 64];
+        let count = match self.fd.read(chunk.as_mut_slice()) {
+            Ok(count) => count,
+            Err(code) => return Err(Error::from_code(code, "<stdin>")),
+        };
+        if count == 0 {
+            if self.pending.is_empty() {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "<stdin>"));
+            }
+            return Ok(false);
+        }
+        self.pending.extend_from_slice(chunk.as_slice()[0..count]);
+        Ok(true)
+    }
+
+    /// Take the first key out of what has arrived.
+    fn decode(&mut self) -> Key {
+        let (key, used) = decode_key(self.pending.as_slice());
+        let mut i = 0;
+        while i < used {
+            self.pending.remove(0);
+            i += 1;
+        }
+        key
+    }
+}
+
+/// The first key in `bytes`, and how many bytes it took.
+pub fn decode_key(bytes: [u8]) -> (Key, usize) {
+    if bytes.len() == 0 {
+        return (Key::Unknown, 0);
+    }
+    let b = bytes[0];
+    if b == 27 {
+        if bytes.len() == 1 {
+            return (Key::Esc, 1);
+        }
+        if bytes[1] == b'[' {
+            return decode_csi(bytes);
+        }
+        if bytes[1] == b'O' && bytes.len() > 2 {
+            let key = match bytes[2] {
+                b'P' => Key::F(1),
+                b'Q' => Key::F(2),
+                b'R' => Key::F(3),
+                b'S' => Key::F(4),
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                b'C' => Key::Right,
+                b'D' => Key::Left,
+                b'H' => Key::Home,
+                b'F' => Key::End,
+                _ => Key::Unknown,
+            };
+            return (key, 3);
+        }
+        // Alt with a key
+        let (inner, used) = decode_key(bytes[1..bytes.len()]);
+        return match inner {
+            Key::Char(c) => (Key::Alt(c), used + 1),
+            Key::Esc => (Key::Esc, 1),
+            _ => (Key::Esc, 1),
+        };
+    }
+    if b == 13 || b == 10 {
+        return (Key::Enter, 1);
+    }
+    if b == 9 {
+        return (Key::Tab, 1);
+    }
+    if b == 127 || b == 8 {
+        return (Key::Backspace, 1);
+    }
+    if b == 0 {
+        return (Key::Ctrl(' '), 1);
+    }
+    if b < 27 {
+        return (Key::Ctrl(core::char_from(b as u32 + 96)), 1);
+    }
+    if b < 32 {
+        return (Key::Ctrl(core::char_from(b as u32 + 64)), 1);
+    }
+    // a character of UTF-8 takes 1 to 4 bytes
+    let len = if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 };
+    if len > bytes.len() {
+        return (Key::Unknown, bytes.len());
+    }
+    match str::from_utf8(bytes[0..len]) {
+        Ok(text) => {
+            let chars = text.chars().collect::<Vec<_>>();
+            if chars.is_empty() { (Key::Unknown, len) } else { (Key::Char(chars[0]), len) }
+        }
+        Err(_) => (Key::Unknown, 1),
+    }
+}
+
+/// `ESC [`, numbers separated by `;`, and a final byte.
+fn decode_csi(bytes: [u8]) -> (Key, usize) {
+    let mut i = 2;
+    let mut first: u32 = 0;
+    let mut in_first = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'0' && b <= b'9' {
+            if in_first {
+                first = first * 10 + (b - b'0') as u32;
+            }
+        } else if b == b';' {
+            in_first = false;
+        } else if b >= 64 && b <= 126 {
+            let key = match b {
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                b'C' => Key::Right,
+                b'D' => Key::Left,
+                b'H' => Key::Home,
+                b'F' => Key::End,
+                b'Z' => Key::BackTab,
+                b'~' => tilde_key(first),
+                _ => Key::Unknown,
+            };
+            return (key, i + 1);
+        }
+        i += 1;
+    }
+    (Key::Unknown, bytes.len())
+}
+
+fn tilde_key(number: u32) -> Key {
+    match number {
+        1 => Key::Home,
+        7 => Key::Home,
+        2 => Key::Insert,
+        3 => Key::Delete,
+        4 => Key::End,
+        8 => Key::End,
+        5 => Key::PageUp,
+        6 => Key::PageDown,
+        11 => Key::F(1),
+        12 => Key::F(2),
+        13 => Key::F(3),
+        14 => Key::F(4),
+        15 => Key::F(5),
+        17 => Key::F(6),
+        18 => Key::F(7),
+        19 => Key::F(8),
+        20 => Key::F(9),
+        21 => Key::F(10),
+        23 => Key::F(11),
+        24 => Key::F(12),
+        _ => Key::Unknown,
+    }
+}
+
+// Questions.
+
+/// Print `question` and read the answer, a line of standard input without its newline.
+/// `ErrorKind::UnexpectedEof` when the input has ended.
+pub fn prompt(question: str) -> Result<String, Error> {
+    print("{}", question);
+    match io::read_line()? {
+        Some(answer) => Ok(answer),
+        None => Err(Error::new(ErrorKind::UnexpectedEof, "<stdin>")),
+    }
+}
+
+/// Ask a yes-or-no question, with `[Y/n]` or `[y/N]` after it; an empty answer is
+/// `default`. Asks again after an answer that is neither.
+pub fn confirm(question: str, default: bool) -> Result<bool, Error> {
+    let hint = if default { "[Y/n]" } else { "[y/N]" };
+    loop {
+        let answer = prompt(format("{} {} ", question, hint).as_str())?;
+        let answer = answer.trim().to_lower();
+        if answer.is_empty() {
+            return Ok(default);
+        }
+        if answer.as_str() == "y" || answer.as_str() == "yes" {
+            return Ok(true);
+        }
+        if answer.as_str() == "n" || answer.as_str() == "no" {
+            return Ok(false);
+        }
+    }
+}
+
+/// Print `question` to standard error and read a line from standard input without showing
+/// what is typed, as for a password. When standard input is not a terminal, the line is
+/// read as it is.
+#[cfg(family = "unix")]
+pub fn read_password(question: str) -> Result<String, Error> {
+    let mut err = io::stderr();
+    let saved = match get_settings(0) {
+        Ok(settings) => Some(settings),
+        Err(_) => None,
+    };
+    // echo goes off before the question shows, so that nothing typed after it is shown
+    if let Some(settings) = saved {
+        let mut quiet = settings;
+        let local = flag_word(quiet.as_slice(), LFLAG);
+        set_flag_word(quiet.as_mut_slice(), LFLAG, local & !ECHO);
+        set_settings(0, TCSANOW, quiet.as_slice())?;
+    }
+    err.write_str(question)?;
+    let answer = io::read_line();
+    if let Some(settings) = saved {
+        let _ = set_settings(0, TCSANOW, settings.as_slice());
+        err.write_str("\n")?;
+    }
+    match answer? {
+        Some(line) => Ok(line),
+        None => Err(Error::new(ErrorKind::UnexpectedEof, "<stdin>")),
+    }
+}

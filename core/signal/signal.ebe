@@ -1,0 +1,490 @@
+//! Signals: what the system sends a program when the user presses Ctrl-C, closes the
+//! terminal, resizes it, or another program asks it to stop.
+//!
+//! A signal can arrive at any moment, on any thread. Ebe never runs a program's code in the
+//! middle of something else to handle one: the system's handler only notes the signal, and
+//! the program reads the signals it asked for from a [Signals], when it is ready to, on a
+//! thread of its choosing, or through a [core::io::Poller] with its other sources.
+//!
+//! [on_interrupt] covers the usual case, a clean stop on Ctrl-C, in one call. [ignore],
+//! [reset] and [raise] change what a [Signal] does or send one to this program; another
+//! program is sent one with [core::process::kill] or [core::process::Child::signal].
+//!
+//! On Windows there are no signals, only the console's control events: Ctrl-C arrives as
+//! `Int`, Ctrl-Break as `Quit`, closing the console as `Hup`, and logging off or shutting
+//! down as `Term`. The other signals are seen only when this program raises them, and a
+//! `Signals` cannot be waited on with a `Poller` there.
+
+use core::io;
+use core::io::{AsFd, Error, ErrorKind};
+use core::os;
+use core::os::{Fd, errno, set_errno};
+use core::sync::Mutex;
+use core::thread;
+use core::time::Duration;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn sigaction(signal: i32, action: *u8, old: *u8) -> i32;
+    fn pipe(fds: *i32) -> i32;
+    fn write(fd: i32, bytes: *u8, count: usize) -> isize;
+    fn poll(fds: *u8, count: usize, timeout: i32) -> i32;
+    #[link_name("raise")]
+    fn c_raise(signal: i32) -> i32;
+    #[link_name("exit")]
+    fn c_exit(code: i32) -> !;
+}
+
+/// A signal the system sends. `{}` prints its name, such as `SIGINT`.
+#[copy]
+pub enum Signal {
+    /// The terminal was closed; daemons take it as "read the configuration again".
+    Hup,
+    /// Ctrl-C.
+    Int,
+    /// Ctrl-\.
+    Quit,
+    /// Ends the program at once; it cannot be caught.
+    Kill,
+    /// Left to programs to give a meaning of their own.
+    Usr1,
+    /// Left to programs to give a meaning of their own, like `Usr1`.
+    Usr2,
+    /// Written to a pipe nobody reads any more.
+    Pipe,
+    /// A timer set with C's `alarm` ran out.
+    Alrm,
+    /// The polite request to end: what `kill` sends unless told otherwise.
+    Term,
+    /// A child program ended or stopped.
+    Chld,
+    /// A stopped program goes on.
+    Cont,
+    /// Stops the program; it cannot be caught.
+    Stop,
+    /// Ctrl-Z.
+    Tstp,
+    /// The terminal changed size.
+    Winch,
+    /// Any other, by its number.
+    Other(i32),
+}
+
+/// The two ends of the pipe a `Signals` reads its signals from: the handler writes to the
+/// second without waiting.
+#[cfg(family = "unix")]
+fn signal_pipe() -> Result<(Fd, Fd), Error> {
+    let mut ends: [i32; 2] = [-1, -1];
+    if unchecked { pipe(ends.as_mut_slice().ptr()) } != 0 {
+        return Err(Error::last("signal pipe"));
+    }
+    let read = Fd::from_raw(ends[0]);
+    let write_end = Fd::from_raw(ends[1]);
+    for fd in [&read, &write_end] {
+        if let Err(code) = fd.set_cloexec(true) {
+            return Err(Error::from_code(code, "signal pipe"));
+        }
+    }
+    if let Err(code) = write_end.set_nonblocking(true) {
+        return Err(Error::from_code(code, "signal pipe"));
+    }
+    Ok((read, write_end))
+}
+
+#[cfg(os = "macos")]
+const SIGUSR1: i32 = 30;
+#[cfg(os = "linux")]
+const SIGUSR1: i32 = 10;
+#[cfg(os = "macos")]
+const SIGUSR2: i32 = 31;
+#[cfg(os = "linux")]
+const SIGUSR2: i32 = 12;
+#[cfg(os = "macos")]
+const SIGCHLD: i32 = 20;
+#[cfg(os = "linux")]
+const SIGCHLD: i32 = 17;
+#[cfg(os = "macos")]
+const SIGCONT: i32 = 19;
+#[cfg(os = "linux")]
+const SIGCONT: i32 = 18;
+#[cfg(os = "macos")]
+const SIGSTOP: i32 = 17;
+#[cfg(os = "linux")]
+const SIGSTOP: i32 = 19;
+#[cfg(os = "macos")]
+const SIGTSTP: i32 = 18;
+#[cfg(os = "linux")]
+const SIGTSTP: i32 = 20;
+
+impl Signal {
+    /// The number the system knows the signal by.
+    pub fn number(&self) -> i32 {
+        match self {
+            Signal::Hup => 1,
+            Signal::Int => 2,
+            Signal::Quit => 3,
+            Signal::Kill => 9,
+            Signal::Usr1 => SIGUSR1,
+            Signal::Usr2 => SIGUSR2,
+            Signal::Pipe => 13,
+            Signal::Alrm => 14,
+            Signal::Term => 15,
+            Signal::Chld => SIGCHLD,
+            Signal::Cont => SIGCONT,
+            Signal::Stop => SIGSTOP,
+            Signal::Tstp => SIGTSTP,
+            Signal::Winch => 28,
+            Signal::Other(number) => *number,
+        }
+    }
+
+    /// The signal with this number.
+    pub fn from_number(number: i32) -> Signal {
+        let known = [
+            Signal::Hup,
+            Signal::Int,
+            Signal::Quit,
+            Signal::Kill,
+            Signal::Usr1,
+            Signal::Usr2,
+            Signal::Pipe,
+            Signal::Alrm,
+            Signal::Term,
+            Signal::Chld,
+            Signal::Cont,
+            Signal::Stop,
+            Signal::Tstp,
+            Signal::Winch,
+        ];
+        for signal in known {
+            if signal.number() == number {
+                return signal;
+            }
+        }
+        Signal::Other(number)
+    }
+
+    /// The name C gives it: `SIGINT`, or `SIG42` for one without a name here.
+    pub fn name(&self) -> String {
+        let name = match self {
+            Signal::Hup => "SIGHUP",
+            Signal::Int => "SIGINT",
+            Signal::Quit => "SIGQUIT",
+            Signal::Kill => "SIGKILL",
+            Signal::Usr1 => "SIGUSR1",
+            Signal::Usr2 => "SIGUSR2",
+            Signal::Pipe => "SIGPIPE",
+            Signal::Alrm => "SIGALRM",
+            Signal::Term => "SIGTERM",
+            Signal::Chld => "SIGCHLD",
+            Signal::Cont => "SIGCONT",
+            Signal::Stop => "SIGSTOP",
+            Signal::Tstp => "SIGTSTP",
+            Signal::Winch => "SIGWINCH",
+            Signal::Other(number) => return format("SIG{}", number),
+        };
+        String::from(name)
+    }
+}
+
+impl Fmt for Signal {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.name().as_str());
+    }
+}
+
+impl Eq for Signal {
+    fn eq(&self, other: &Signal) -> bool {
+        self.number() == other.number()
+    }
+}
+
+// C's `struct sigaction`: the handler first, then the signals blocked while it runs (none
+// here), then the flags. glibc's set of signals is 128 bytes.
+
+#[cfg(os = "macos")]
+const ACTION_SIZE: usize = 16;
+#[cfg(os = "macos")]
+const ACTION_FLAGS: usize = 12;
+#[cfg(os = "macos")]
+const SA_RESTART: i32 = 2;
+
+#[cfg(os = "linux")]
+const ACTION_SIZE: usize = 152;
+#[cfg(os = "linux")]
+const ACTION_FLAGS: usize = 136;
+#[cfg(os = "linux")]
+const SA_RESTART: i32 = 268435456;
+
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+/// How many `Signals` may be alive at once in a program.
+const SLOTS: usize = 32;
+
+/// The highest signal number a `Signals` can ask for.
+const LAST_SIGNAL: i32 = 63;
+
+/// Who wants which signals: the handler reads this while the program changes it, so every
+/// field is read and written whole, with atomic operations.
+struct Table {
+    /// For each slot, the writing end of its pipe, or -1 for a free slot.
+    fds: [isize; SLOTS],
+    /// For each slot, the signals it asked for, one bit per number.
+    masks: [usize; SLOTS],
+    /// How many handlers are running right now, so that a slot is not closed under one.
+    active: usize,
+}
+
+static TABLE: Table = Table { fds: [-1; SLOTS], masks: [0; SLOTS], active: 0 };
+
+/// Taken to change the table; the handler never takes it.
+static CHANGING: Mutex<i32> = Mutex::new(0);
+
+/// What the system calls when a signal that a `Signals` asked for arrives, on whichever
+/// thread it interrupted. It does as little as C allows a handler to: it writes the number
+/// to the pipe of each `Signals` that wants it, and puts back `errno`.
+#[cfg(family = "unix")]
+fn on_signal(number: i32) {
+    unchecked {
+        let saved = errno();
+        let table = &TABLE as *Table;
+        atomic_add(&(*table).active as *usize, 1);
+        let bit = 1usize << (number as usize);
+        let byte: [u8; 1] = [number as u8];
+        let mut i = 0;
+        while i < SLOTS {
+            let mask = atomic_load((&(*table).masks as *usize).add(i));
+            if mask & bit != 0 {
+                let fd = atomic_load((&(*table).fds as *isize).add(i));
+                if fd >= 0 {
+                    // a full pipe drops the byte: the reader has that signal waiting already
+                    write(fd as i32, byte.as_slice().ptr(), 1);
+                }
+            }
+            i += 1;
+        }
+        atomic_sub(&(*table).active as *usize, 1);
+        set_errno(saved);
+    }
+}
+
+#[cfg(family = "unix")]
+fn set_action(number: i32, handler: usize) -> Result<(), Error> {
+    let mut action: [u8; ACTION_SIZE] = [0; ACTION_SIZE];
+    unchecked {
+        let start = action.as_mut_slice().ptr();
+        (start as *usize).write(handler);
+        (start.add(ACTION_FLAGS) as *i32).write(SA_RESTART);
+        if sigaction(number, start, null::<u8>()) != 0 {
+            return Err(Error::last(Signal::from_number(number).name().as_str()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+fn handler_address() -> usize {
+    let f: fn(i32) = on_signal;
+    unchecked { (&f as *fn(i32) as *usize).read() }
+}
+
+/// Whether any slot other than `except` asks for `number`.
+fn wanted(number: i32, except: usize) -> bool {
+    let bit = 1usize << (number as usize);
+    let mut i = 0;
+    while i < SLOTS {
+        if i != except && unchecked { atomic_load((&TABLE.masks as *usize).add(i)) } & bit != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The signals a program has asked for, as they arrive. Each one that arrives is kept until
+/// it is read; the same signal arriving twice before it is read may be kept once.
+///
+/// ```
+/// let mut signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
+/// let signal = signals.wait();          // Ctrl-C, or `kill`
+/// println("stopping on {}", signal);
+/// ```
+///
+/// While a `Signals` for a signal is alive, the signal no longer does what it does by
+/// default (end the program, for most); when the last one is dropped, it does again.
+/// Several `Signals` may ask for the same signal, and each sees it. `Kill` and `Stop` cannot
+/// be asked for.
+pub struct Signals {
+    slot: usize,
+    read: Fd,
+    mask: usize,
+}
+
+impl Signals {
+    /// Ask for `signals`, which from now on are kept for this value instead of doing what
+    /// they do by default. `Kill`, `Stop` and numbers the system does not have are
+    /// `ErrorKind::InvalidInput`.
+    pub fn new(signals: [Signal]) -> Result<Signals, Error> {
+        let mut mask: usize = 0;
+        for signal in signals {
+            let number = signal.number();
+            if number < 1 || number > LAST_SIGNAL || number == 9 || number == SIGSTOP {
+                let detail = format("{} cannot be asked for", signal);
+                return Err(Error::new(ErrorKind::InvalidInput, detail.as_str()));
+            }
+            mask = mask | (1usize << (number as usize));
+        }
+        let (read, write_end) = signal_pipe()?;
+        let _held = CHANGING.lock();
+        let mut slot = SLOTS;
+        let mut i = 0;
+        while i < SLOTS {
+            if unchecked { atomic_load((&TABLE.fds as *isize).add(i)) } < 0 {
+                slot = i;
+                break;
+            }
+            i += 1;
+        }
+        if slot == SLOTS {
+            return Err(Error::new(ErrorKind::Other, "too many `Signals` at once"));
+        }
+        unchecked {
+            atomic_store((&TABLE.fds as *isize).add(slot), write_end.into_raw() as isize);
+            atomic_store((&TABLE.masks as *usize).add(slot), mask);
+        }
+        let mut number = 1;
+        while number <= LAST_SIGNAL {
+            if mask & (1usize << (number as usize)) != 0 && !wanted(number, slot) {
+                if let Err(e) = set_action(number, handler_address()) {
+                    release(slot, mask);
+                    return Err(e);
+                }
+            }
+            number += 1;
+        }
+        Ok(Signals { slot, read, mask })
+    }
+
+    /// Wait for the next signal.
+    pub fn wait(&mut self) -> Signal {
+        loop {
+            if let Some(signal) = self.wait_timeout(Duration::max()) {
+                return signal;
+            }
+        }
+    }
+
+    /// The next signal if one has arrived, without waiting.
+    pub fn try_next(&mut self) -> Option<Signal> {
+        self.wait_timeout(Duration::zero())
+    }
+
+    /// Wait for the next signal for at most `limit`.
+    #[cfg(family = "unix")]
+    pub fn wait_timeout(&mut self, limit: Duration) -> Option<Signal> {
+        let millis = if limit.as_millis() > 2147483647 { -1 } else { limit.as_millis() as i32 };
+        // C's `struct pollfd`: the descriptor, what to wait for (readable), what happened
+        let mut entry: [i32; 2] = [self.read.raw(), 1];
+        loop {
+            let ready = unchecked { poll(entry.as_mut_slice().ptr() as *u8, 1, millis) };
+            if ready > 0 {
+                break;
+            }
+            if ready == 0 {
+                return None;
+            }
+            if errno() != os::EINTR {
+                return None;
+            }
+        }
+        let mut byte: [u8; 1] = [0; 1];
+        match self.read.read(byte.as_mut_slice()) {
+            Ok(1) => Some(Signal::from_number(byte[0] as i32)),
+            _ => None,
+        }
+    }
+}
+
+impl AsFd for Signals {
+    fn fd(&self) -> i32 {
+        self.read.raw()
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        let _held = CHANGING.lock();
+        release(self.slot, self.mask);
+    }
+}
+
+/// Free a slot and give back the default action of each signal no one else asks for. The
+/// caller holds `CHANGING`.
+fn release(slot: usize, mask: usize) {
+    unchecked {
+        atomic_store((&TABLE.masks as *usize).add(slot), 0);
+        let mut number = 1;
+        while number <= LAST_SIGNAL {
+            if mask & (1usize << (number as usize)) != 0 && !wanted(number, slot) {
+                let _ = set_action(number, SIG_DFL);
+            }
+            number += 1;
+        }
+        // a handler that started before the mask was cleared may still write to the pipe
+        while atomic_load(&TABLE.active as *usize) != 0 {
+            thread::yield_now();
+        }
+        let fd = atomic_swap((&TABLE.fds as *isize).add(slot), -1);
+        if fd >= 0 {
+            Fd::from_raw(fd as i32);
+        }
+    }
+}
+
+/// Call `handler` on a thread of its own when the user presses Ctrl-C or the program is
+/// asked to stop (`SIGINT` or `SIGTERM`), typically to set a flag that makes the work stop
+/// cleanly. If the signal comes again, the program ends at once with status 130, as a
+/// program that does not wait for its cleanup is expected to.
+///
+/// ```
+/// static STOP: Atomic<bool> = Atomic::new(false);
+///
+/// signal::on_interrupt(|| STOP.store(true))?;
+/// while !STOP.load() { work(); }
+/// ```
+pub fn on_interrupt(handler: send ||) -> Result<(), Error> {
+    let signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
+    let listener = thread::spawn_with((signals, handler), |pair| {
+            let (signals, handler) = pair;
+            let mut signals = signals;
+            signals.wait();
+            let worker = thread::spawn(handler);
+            worker.detach();
+            signals.wait();
+            core::flush_stdout();
+            unchecked { c_exit(130) }
+        });
+    listener.detach();
+    Ok(())
+}
+
+/// Make the system drop `signal` from now on, until `reset`. Use this for `Pipe` in a
+/// program that wants a write to a closed pipe to be an error rather than the end of it.
+pub fn ignore(signal: Signal) -> Result<(), Error> {
+    set_action(signal.number(), SIG_IGN)
+}
+
+/// Give `signal` back its default action.
+pub fn reset(signal: Signal) -> Result<(), Error> {
+    set_action(signal.number(), SIG_DFL)
+}
+
+/// Send `signal` to this program, as another program could with `kill`.
+#[cfg(family = "unix")]
+pub fn raise(signal: Signal) -> Result<(), Error> {
+    if unchecked { c_raise(signal.number()) } != 0 {
+        return Err(Error::last(signal.name().as_str()));
+    }
+    Ok(())
+}

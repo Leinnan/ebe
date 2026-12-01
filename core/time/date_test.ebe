@@ -1,0 +1,97 @@
+// Tests of calendar dates and times of day: the arithmetic over many centuries, reading and
+// writing them, and comparing them across offsets.
+
+#[test]
+fn every_day_of_eight_centuries_goes_there_and_back() {
+    let first = Date::new(1600, 1, 1).unwrap().days_since_epoch();
+    let last = Date::new(2400, 12, 31).unwrap().days_since_epoch();
+    let mut previous = Date::from_days(first - 1);
+    let mut day = first;
+    while day <= last {
+        let date = Date::from_days(day);
+        assert_eq(date.days_since_epoch(), day);
+        assert_eq(Date::new(date.year(), date.month().number(), date.day()), Some(date));
+        // one day after the one before: the next day of the month, or the 1st of the next
+        if date.day() == 1 {
+            assert_eq(previous.day(), days_in_month(previous.year(), previous.month()));
+        } else {
+            assert_eq(date.day(), previous.day() + 1);
+        }
+        assert_eq((previous.weekday().number() % 7) + 1, date.weekday().number());
+        assert(previous < date);
+        previous = date;
+        day += 1;
+    }
+    // the 1st of January 2000 was a Saturday, and leap years skip 1900 and 2100 but not 2000
+    assert(Date::new(2000, 1, 1).unwrap().weekday() == Weekday::Saturday);
+    assert(is_leap_year(2000) && is_leap_year(2024) && is_leap_year(1600));
+    assert(!is_leap_year(1900) && !is_leap_year(2100) && !is_leap_year(2023));
+    assert_eq(Date::new(2024, 12, 31).unwrap().ordinal(), 366);
+    assert_eq(Date::new(2023, 12, 31).unwrap().ordinal(), 365);
+}
+
+#[test]
+fn dates_that_do_not_exist_are_none() {
+    assert(Date::new(2023, 2, 29).is_none());
+    assert(Date::new(2024, 2, 30).is_none());
+    assert(Date::new(2024, 4, 31).is_none());
+    assert(Date::new(2024, 0, 1).is_none());
+    assert(Date::new(2024, 13, 1).is_none());
+    assert(Date::new(2024, 1, 0).is_none());
+    assert(Date::new(1, 1, 1).is_some());
+}
+
+#[test]
+fn dates_are_read_only_when_written_exactly() {
+    assert_eq(format("{}", Date::parse("0042-03-07").unwrap()), "0042-03-07");
+    for bad in ["2024-1-01", "2024-01-1", "2024/01/01", "2024-01-011", "20240101", "2024-02-30", "abcd-ef-gh", ""] {
+        assert(Date::parse(bad).is_none());
+    }
+    assert_eq(format("{}", Date::new(12345, 6, 7).unwrap()), "+12345-06-07");
+    assert_eq(format("{}", Date::from_days(0)), "1970-01-01");
+    assert_eq(format("{}", Date::from_days(-1)), "1969-12-31");
+}
+
+#[test]
+fn timestamps_go_from_text_and_back() {
+    for text in ["2026-11-30T10:11:00Z", "2026-11-30T10:11:00.5+01:00", "1969-12-31T23:59:59.999999999-05:30", "2000-02-29T00:00:00+14:00"] {
+        let parsed = DateTime::parse_rfc3339(text).unwrap();
+        assert_eq(format("{}", parsed), text);
+        assert(DateTime::parse_rfc3339(format("{}", parsed).as_str()).unwrap() == parsed);
+    }
+    // lower case and a space are read too, and written the usual way
+    assert_eq(format("{}", DateTime::parse_rfc3339("2026-11-30 10:11:00z").unwrap()), "2026-11-30T10:11:00Z");
+    for bad in ["2026-11-30T10:11Z", "2026-11-30T24:00:00Z", "2026-11-30T10:60:00Z", "2026-11-30T10:11:00", "2026-11-30T10:11:00.Z", "2026-11-30T10:11:00+0100", "2026-11-30T10:11:00+01:00x"] {
+        assert(DateTime::parse_rfc3339(bad).is_none());
+    }
+}
+
+#[test]
+fn times_compare_by_the_moment_whatever_their_offset() {
+    let paris = DateTime::parse_rfc3339("2026-11-30T10:00:00+01:00").unwrap();
+    let london = DateTime::parse_rfc3339("2026-11-30T09:00:00Z").unwrap();
+    let new_york = DateTime::parse_rfc3339("2026-11-30T04:00:00-05:00").unwrap();
+    assert(paris == london && london == new_york);
+    assert(hash_of(&paris, 0) == hash_of(&new_york, 0));
+    assert(paris < DateTime::parse_rfc3339("2026-11-30T09:00:01Z").unwrap());
+    assert_eq(format("{}", paris.to_utc()), "2026-11-30T09:00:00Z");
+    assert_eq(format("{}", london.to_offset(-18000)), "2026-11-30T04:00:00-05:00");
+    // across midnight, the end of a year, and a leap day
+    let late = DateTime::parse_rfc3339("2024-12-31T23:30:00Z").unwrap();
+    assert_eq(format("{}", late.to_offset(3600)), "2025-01-01T00:30:00+01:00");
+    assert_eq(format("{}", late + Duration::from_secs(59 * 86400)), "2025-02-28T23:30:00Z");
+    let leap = DateTime::parse_rfc3339("2024-02-28T12:00:00Z").unwrap();
+    assert_eq(format("{}", leap + Duration::from_secs(86400)), "2024-02-29T12:00:00Z");
+    assert_eq(format("{}", leap - Duration::from_millis(1)), "2024-02-28T11:59:59.999Z");
+}
+
+#[test]
+fn formats_give_each_part() {
+    let t = DateTime::parse_rfc3339("2026-03-07T00:05:09.012345678+05:30").unwrap();
+    assert_eq(t.format("%Y %y %m %d %e|%j %A %a %B %b"), "2026 26 03 07  7|066 Saturday Sat March Mar");
+    assert_eq(t.format("%H:%M:%S %I %p %3f %6f %9f"), "00:05:09 12 AM 012 012345 012345678");
+    assert_eq(t.format("%z %:z %Z %F %T %% %q"), "+0530 +05:30 +05:30 2026-03-07 00:05:09 % %q");
+    let noon = DateTime::parse_rfc3339("2026-03-07T12:00:00Z").unwrap();
+    assert_eq(noon.format("%I %p %Z %s"), "12 PM UTC 1772884800");
+    assert_eq(noon.format("ends in %"), "ends in %");
+}

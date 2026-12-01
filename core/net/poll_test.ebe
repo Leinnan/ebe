@@ -1,0 +1,144 @@
+// Tests of `io::Poller` with sockets: many of them on one thread. They are here rather than
+// in `core/io`, as `core::net` uses `core::io`, so a test there cannot use `core::net`.
+
+use core::io;
+use core::io::{ErrorKind, Event, Interest, Poller, Read, Write};
+use core::thread;
+use core::time;
+use core::time::{Duration, Instant};
+
+#[test]
+fn one_thread_serves_many_connections() -> Result<(), io::Error> {
+    let poller = Poller::new()?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    listener.set_nonblocking(true)?;
+    poller.add(&listener, 0, Interest::readable())?;
+    let port = listener.port();
+    let clients = thread::spawn(|| {
+            let mut answers: Vec<String> = Vec::new();
+            let mut open: Vec<TcpStream> = Vec::new();
+            // every connection is made before any is answered
+            for i in 0..20 {
+                let mut c = TcpStream::connect("127.0.0.1", port).unwrap();
+                c.write_str(format("hello {}", i).as_str()).unwrap();
+                open.push(c);
+            }
+            // the server writes its answer in two pieces, then says it is done
+            for c in open.iter_mut() {
+                answers.push(c.read_to_string().unwrap());
+            }
+            answers
+        });
+    let mut connections: Vec<Option<TcpStream>> = Vec::new();
+    connections.push(None);
+    let mut events: Vec<Event> = Vec::new();
+    let mut closed = 0;
+    while closed < 20 {
+        let ready = poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+        assert(ready > 0, "timed out with {} connections closed", closed);
+        for event in events.iter() {
+            if event.key == 0 {
+                loop {
+                    match listener.accept() {
+                        Ok(c) => {
+                            c.set_nonblocking(true)?;
+                            poller.add(&c, connections.len(), Interest::readable())?;
+                            connections.push(Some(c));
+                        }
+                        Err(e) => {
+                            if e.kind == ErrorKind::WouldBlock {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut room: [u8; 64] = [0; 64];
+            let mut close = false;
+            if let Some(c) = &mut connections[event.key] {
+                match c.read(room.as_mut_slice()) {
+                    Ok(0) => {
+                        close = true;
+                    }
+                    Ok(n) => {
+                        c.write_str("echo ")?;
+                        c.write_all(room.as_slice()[0..n])?;
+                        c.shutdown(Shutdown::Write)?;
+                    }
+                    Err(e) => {
+                        if e.kind != ErrorKind::WouldBlock {
+                            close = true;
+                        }
+                    }
+                }
+            }
+            if close {
+                if let Some(c) = connections[event.key].take() {
+                    poller.delete(&c)?;
+                }
+                closed += 1;
+            }
+        }
+    }
+    let answers = clients.join();
+    assert_eq(answers.len(), 20);
+    for i in 0..20 {
+        assert_eq(answers[i], format("echo hello {}", i));
+    }
+    Ok(())
+}
+
+#[test]
+fn waiting_ends_with_time_a_waker_or_an_event() -> Result<(), io::Error> {
+    let poller = Poller::new()?;
+    let mut events: Vec<Event> = Vec::new();
+
+    // nothing is ready: the time runs out
+    let start = Instant::now();
+    assert_eq(poller.wait(&mut events, Some(Duration::from_millis(40)))?, 0);
+    assert(start.elapsed() >= Duration::from_millis(35));
+
+    // another thread ends the wait
+    let waker = poller.waker(7)?;
+    let other = waker.clone();
+    let waking = thread::spawn_with(other, |w| {
+            time::sleep(Duration::from_millis(20));
+            w.wake().unwrap();
+        });
+    poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+    assert_eq((events.len(), events[0].key, events[0].readable), (1, 7, true));
+    waking.join();
+    // the wake is used up
+    assert_eq(poller.wait(&mut events, Some(Duration::from_millis(10)))?, 0);
+    // a wake before the wait is kept for it
+    waker.wake()?;
+    assert_eq(poller.wait(&mut events, Some(Duration::from_secs(10)))?, 1);
+    assert(poller.waker(8).err().unwrap().kind == ErrorKind::AlreadyExists);
+
+    // readable, writable, and the other side gone
+    let (mut left, mut right) = UnixStream::pair()?;
+    right.set_nonblocking(true)?;
+    poller.add(&right, 1, Interest::readable())?;
+    let mut room: [u8; 8] = [0; 8];
+    assert(right.read(room.as_mut_slice()).err().unwrap().kind == ErrorKind::WouldBlock);
+    left.write_str("hi")?;
+    poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+    assert_eq((events[0].key, events[0].readable, events[0].hangup), (1, true, false));
+    // what is not read stays readable
+    poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+    assert_eq(events.len(), 1);
+    assert_eq(right.read(room.as_mut_slice())?, 2);
+    poller.modify(&right, 2, Interest::writable())?;
+    poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+    assert_eq((events[0].key, events[0].writable), (2, true));
+    poller.modify(&right, 3, Interest::readable())?;
+    left.shutdown(Shutdown::Write)?;
+    poller.wait(&mut events, Some(Duration::from_secs(10)))?;
+    assert_eq((events[0].key, events[0].hangup), (3, true));
+    assert_eq(right.read(room.as_mut_slice())?, 0);
+    poller.delete(&right)?;
+    assert_eq(poller.wait(&mut events, Some(Duration::from_millis(10)))?, 0);
+    Ok(())
+}

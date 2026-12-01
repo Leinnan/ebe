@@ -1,0 +1,483 @@
+//! Arguments described by a `#[reflect]` struct, rather than built with [Command] and
+//! [Arg]: [parse] fills in the struct, and [command_of] gives the [Command] it parses with.
+
+use core::path::{Path, PathBuf};
+use core::reflect;
+use core::reflect::{Builder, Field, Kind, TypeInfo, Value, Variant};
+
+/// Fill in a `#[reflect]` struct from `main`'s `args`:
+///
+/// ```
+/// /// Search files for text.
+/// #[reflect]
+/// #[version("0.1.0")]
+/// struct Args {
+///     /// Match without regard to case
+///     #[short("i")]
+///     ignore_case: bool,
+///     /// Say more; give it twice to say even more
+///     #[short("v")]
+///     #[count]
+///     verbose: u8,
+///     /// Stop after this many matches
+///     #[short("m")]
+///     #[default("100")]
+///     max_count: u64,
+///     /// What to look for
+///     #[positional]
+///     pattern: String,
+///     /// Where to look
+///     #[positional]
+///     paths: Vec<PathBuf>,
+/// }
+///
+/// fn main(args: Vec<String>) {
+///     let args: Args = cli::parse_or_exit(args.as_slice());
+/// }
+/// ```
+///
+/// Each field is an argument named after it (`max_count` is `--max-count`), with its `///`
+/// comment as its help:
+/// * a `bool` is a flag, and an integer marked `#[count]` counts how often it is given;
+/// * a field marked `#[positional]` is given by its place, and a `Vec` takes every value
+///   left;
+/// * an `Option` may be left out, a `Vec` may be given many times, and any other field must
+///   be given unless it has a `#[default("..")]` or an `#[env("NAME")]`;
+/// * an enum of unit variants takes one of their names, in kebab-case;
+/// * a field marked `#[subcommand]` whose type is an enum (or an `Option` of one) makes each
+///   variant a subcommand: its record fields, or the fields of the one struct it holds,
+///   are the subcommand's arguments.
+///
+/// `#[short("x")]`, `#[long("name")]`, `#[help("..")]` and `#[value_name("N")]` adjust an
+/// argument; on the struct, `#[name("..")]`, `#[about("..")]` (or its `///` comment) and
+/// `#[version("..")]` describe the program. Numbers, `char`s, `String`s and `PathBuf`s can be
+/// arguments; a field of another type is a mistake in the program, reported with a panic.
+pub fn parse<T>(args: [String]) -> Result<T, Error> {
+    let info = type_info::<T>();
+    let command = command_of::<T>(program_name(info, args).as_str());
+    let found = command.parse(args)?;
+    let value = match build(info, &found) {
+        Ok(value) => value,
+        Err(e) => {
+            let mut e = e;
+            e.usage = command.usage();
+            return Err(e);
+        }
+    };
+    match value.take::<T>() {
+        Ok(out) => Ok(out),
+        Err(_) => panic("cli::parse built a value of another type"),
+    }
+}
+
+/// `parse`, and on a mistake, `--help` or `--version`, print what should be printed and
+/// end the program.
+pub fn parse_or_exit<T>(args: [String]) -> T {
+    match parse::<T>(args) {
+        Ok(out) => out,
+        Err(e) => e.exit(),
+    }
+}
+
+/// The `Command` that `parse` makes of the `#[reflect]` type `T`, for its help or usage.
+pub fn command_of<T>(program: str) -> Command {
+    let info = type_info::<T>();
+    let mut command = Command::new(program);
+    command = describe(command, info.doc, info.attr("about"));
+    if let Some(attr) = info.attr("version") {
+        command = command.version(attr.get("").unwrap_or(""));
+    }
+    if info.kind == Kind::Enum {
+        command = add_variants(command, info, false);
+    } else if info.kind == Kind::Struct {
+        for field in info.fields {
+            command = add_field(command, field, info);
+        }
+    } else {
+        panic("cli::parse needs a struct or an enum marked #[reflect], not `{}`", info.name);
+    }
+    command
+}
+
+fn program_name(info: &TypeInfo, args: [String]) -> String {
+    if let Some(attr) = info.attr("name") {
+        if let Some(name) = attr.get("") {
+            return String::from(name);
+        }
+    }
+    if args.len() > 0 {
+        let program = Path::new(args[0].as_str());
+        if let Some(name) = program.file_name() {
+            // a Windows program is `name.exe`, and is run as `name`
+            if core::env::OS == "windows" && name.to_lower().as_str().ends_with(".exe") {
+                return String::from(name.slice(0, name.len() - 4));
+            }
+            return String::from(name);
+        }
+    }
+    kebab(info.name)
+}
+
+/// `name` in kebab-case: `max_count` and `MaxCount` are `max-count`.
+fn kebab(name: str) -> String {
+    let mut out = String::new();
+    let chars = name.chars().collect::<Vec<_>>();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '_' {
+            out.push_char('-');
+        } else if c.is_uppercase() {
+            if i > 0 && chars[i - 1] != '_' {
+                out.push_char('-');
+            }
+            out.push_char(c.to_lower());
+        } else {
+            out.push_char(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The help of a command: `#[about("..")]`, or the `///` comment.
+fn describe(command: Command, doc: str, about: Option<reflect::Attr>) -> Command {
+    if let Some(attr) = about {
+        return command.about(attr.get("").unwrap_or(""));
+    }
+    command.about(doc.trim())
+}
+
+fn attr_text(field: Field, name: str) -> Option<str> {
+    match field.attr(name) {
+        Some(attr) => attr.get(""),
+        None => None,
+    }
+}
+
+/// What a field holds: the type of one value, and whether it is an `Option` or a `Vec`.
+fn shape(field: Field) -> (&TypeInfo, bool, bool) {
+    let ty = field.ty;
+    if ty.kind == Kind::Option {
+        return (ty.args[0], true, false);
+    }
+    if ty.kind == Kind::List {
+        return (ty.args[0], false, true);
+    }
+    (ty, false, false)
+}
+
+fn add_field(command: Command, field: Field, owner: &TypeInfo) -> Command {
+    let name = kebab(field.name);
+    if field.attr("subcommand").is_some() {
+        let (inner, optional, _) = shape(field);
+        if inner.kind != Kind::Enum {
+            panic("cli::parse: the #[subcommand] field `{}` of `{}` must be an enum", field.name, owner.name);
+        }
+        return add_variants(command, inner, optional);
+    }
+    let (inner, optional, many) = shape(field);
+    check_supported(inner, field, owner);
+    let positional = field.attr("positional").is_some();
+    let mut arg = if field.attr("count").is_some() {
+        Arg::count(name.as_str())
+    } else if inner.kind == Kind::Bool && !positional && !optional && !many {
+        Arg::flag(name.as_str())
+    } else if positional {
+        Arg::positional(name.as_str())
+    } else {
+        Arg::option(name.as_str())
+    };
+    if let Some(letters) = attr_text(field, "short") {
+        let chars = letters.chars().collect::<Vec<_>>();
+        if chars.len() > 0 {
+            arg = arg.short(chars[0]);
+        }
+    }
+    if let Some(long) = attr_text(field, "long") {
+        arg = arg.long(long);
+    }
+    match attr_text(field, "help") {
+        Some(help) => arg = arg.help(help),
+        None => arg = arg.help(field.doc.trim()),
+    }
+    if let Some(value_name) = attr_text(field, "value_name") {
+        arg = arg.value_name(value_name);
+    }
+    let default = attr_text(field, "default");
+    if let Some(value) = default {
+        arg = arg.default(value);
+    }
+    let env = attr_text(field, "env");
+    if let Some(variable) = env {
+        arg = arg.env(variable);
+    }
+    if many {
+        arg = arg.many();
+    }
+    let takes_value = !(inner.kind == Kind::Bool && !positional) && field.attr("count").is_none();
+    if takes_value && !optional && !many && default.is_none() && env.is_none() {
+        arg = arg.required();
+    }
+    if inner.kind == Kind::Enum {
+        let mut names: Vec<String> = Vec::new();
+        for variant in inner.variants {
+            names.push(kebab(variant.name));
+        }
+        let mut views: Vec<str> = Vec::new();
+        for name in &names {
+            views.push(name.as_str());
+        }
+        arg = arg.choices(views.as_slice());
+    }
+    command.arg(arg)
+}
+
+fn check_supported(inner: &TypeInfo, field: Field, owner: &TypeInfo) {
+    let fine = match inner.kind {
+        Kind::Bool => true,
+        Kind::Int => true,
+        Kind::Uint => true,
+        Kind::Float => true,
+        Kind::Char => true,
+        Kind::String => true,
+        Kind::Enum => all_unit(inner),
+        Kind::Struct => is_path_buf(inner),
+        _ => false,
+    };
+    if !fine {
+        panic("cli::parse: the field `{}` of `{}` is a `{}`, which cannot come from the command line", field.name, owner.name, field.ty.name);
+    }
+}
+
+fn is_path_buf(info: &TypeInfo) -> bool {
+    info.is(type_info::<PathBuf>())
+}
+
+fn all_unit(info: &TypeInfo) -> bool {
+    for variant in info.variants {
+        if variant.fields.len() > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Each variant of the enum `info` as a subcommand.
+fn add_variants(command: Command, info: &TypeInfo, optional: bool) -> Command {
+    let mut command = command;
+    for variant in info.variants {
+        command = command.subcommand(variant_command(variant, info));
+    }
+    if !optional {
+        command = command.subcommand_required();
+    }
+    command
+}
+
+fn variant_name(variant: Variant) -> String {
+    match variant.attr("name") {
+        Some(attr) => String::from(attr.get("").unwrap_or(variant.name)),
+        None => kebab(variant.name),
+    }
+}
+
+fn variant_command(variant: Variant, owner: &TypeInfo) -> Command {
+    let mut command = Command::new(variant_name(variant).as_str());
+    command = describe(command, variant.doc, variant.attr("help"));
+    if let Some(inner) = holds_struct(variant) {
+        for field in inner.fields {
+            command = add_field(command, field, inner);
+        }
+    } else {
+        for field in variant.fields {
+            command = add_field(command, field, owner);
+        }
+    }
+    command
+}
+
+/// The struct a variant holds, when it is a tuple variant of one struct.
+fn holds_struct(variant: Variant) -> Option<&TypeInfo> {
+    if variant.kind == reflect::VariantKind::Tuple && variant.fields.len() == 1 && variant.fields[0].ty.kind == Kind::Struct && !is_path_buf(variant.fields[0].ty) {
+        return Some(variant.fields[0].ty);
+    }
+    None
+}
+
+fn failed(e: reflect::Error) -> Error {
+    Error::new(e.message().as_str())
+}
+
+/// The value of the struct `info` from what the arguments said.
+fn build(info: &TypeInfo, found: &Matches) -> Result<Value, Error> {
+    if info.kind == Kind::Enum {
+        return build_subcommand(info, found);
+    }
+    let mut builder = match Builder::new(info) {
+        Ok(builder) => builder,
+        Err(e) => return Err(failed(e)),
+    };
+    let mut i = 0;
+    while i < info.fields.len() {
+        let value = field_value(info.fields[i], found)?;
+        if let Err(e) = builder.set(i, value) {
+            return Err(failed(e));
+        }
+        i += 1;
+    }
+    match builder.finish() {
+        Ok(value) => Ok(value),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+fn build_subcommand(info: &TypeInfo, found: &Matches) -> Result<Value, Error> {
+    let (name, inner) = match found.subcommand() {
+        Some(pair) => pair,
+        None => return Err(Error::new("a subcommand is required but none was supplied")),
+    };
+    for variant in info.variants {
+        if variant_name(variant).as_str() != name {
+            continue;
+        }
+        let mut builder = match Builder::variant(info, variant.name) {
+            Ok(builder) => builder,
+            Err(e) => return Err(failed(e)),
+        };
+        if let Some(held) = holds_struct(variant) {
+            let value = build(held, inner)?;
+            if let Err(e) = builder.set(0, value) {
+                return Err(failed(e));
+            }
+        } else {
+            let mut i = 0;
+            while i < variant.fields.len() {
+                let value = field_value(variant.fields[i], inner)?;
+                if let Err(e) = builder.set(i, value) {
+                    return Err(failed(e));
+                }
+                i += 1;
+            }
+        }
+        return match builder.finish() {
+            Ok(value) => Ok(value),
+            Err(e) => Err(failed(e)),
+        };
+    }
+    Err(Error::new(format("unknown subcommand '{}'", name).as_str()))
+}
+
+fn field_value(field: Field, found: &Matches) -> Result<Value, Error> {
+    let name = kebab(field.name);
+    let (inner, optional, many) = shape(field);
+    // how errors name the argument
+    let shown = if field.attr("positional").is_some() { format("<{}>", name.replace("-", "_").to_upper()) } else { format("--{}", name) };
+    if field.attr("subcommand").is_some() {
+        if !optional {
+            return build_subcommand(inner, found);
+        }
+        if found.subcommand().is_none() {
+            return lift(Value::none(field.ty));
+        }
+        let value = build_subcommand(inner, found)?;
+        return lift(Value::some(field.ty, value));
+    }
+    if field.attr("count").is_some() {
+        let count = found.count(name.as_str());
+        if inner.kind == Kind::Int {
+            return lift(Value::from_i64(field.ty, count as i64));
+        }
+        return lift(Value::from_u64(field.ty, count as u64));
+    }
+    if inner.kind == Kind::Bool && field.attr("positional").is_none() && !optional && !many {
+        return lift(Value::from_bool(field.ty, found.flag(name.as_str())));
+    }
+    if optional {
+        return match found.value(name.as_str()) {
+            Some(text) => {
+                let value = convert(inner, shown.as_str(), text)?;
+                lift(Value::some(field.ty, value))
+            }
+            None => lift(Value::none(field.ty)),
+        };
+    }
+    if many {
+        let mut list = lift(Value::list(field.ty))?;
+        for text in found.values(name.as_str()) {
+            let item = convert(inner, shown.as_str(), text)?;
+            if let Err(e) = list.as_mut().push(item) {
+                return Err(failed(e));
+            }
+        }
+        return Ok(list);
+    }
+    match found.value(name.as_str()) {
+        Some(text) => convert(inner, shown.as_str(), text),
+        None => Err(Error::new(format("'--{}' is required", name).as_str())),
+    }
+}
+
+fn lift(made: Result<Value, reflect::Error>) -> Result<Value, Error> {
+    match made {
+        Ok(value) => Ok(value),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+fn bad(text: str, name: str, why: str) -> Error {
+    Error::new(format("invalid value '{}' for '{}': {}", text, name, why).as_str())
+}
+
+/// The value of the type `info` that `text` stands for.
+fn convert(info: &TypeInfo, name: str, text: str) -> Result<Value, Error> {
+    match info.kind {
+        Kind::String => lift(Value::from_str(info, text)),
+        Kind::Int => match text.parse_int() {
+            Ok(n) => match Value::from_i64(info, n) {
+                Ok(value) => Ok(value),
+                Err(_) => Err(bad(text, name, "out of range")),
+            },
+            Err(_) => Err(bad(text, name, "not a whole number")),
+        },
+        Kind::Uint => match text.parse_uint() {
+            Ok(n) => match Value::from_u64(info, n) {
+                Ok(value) => Ok(value),
+                Err(_) => Err(bad(text, name, "out of range")),
+            },
+            Err(_) => Err(bad(text, name, "not a whole number of zero or more")),
+        },
+        Kind::Float => match text.parse_float() {
+            Ok(n) => lift(Value::from_f64(info, n)),
+            Err(_) => Err(bad(text, name, "not a number")),
+        },
+        Kind::Bool => {
+            if text == "true" {
+                lift(Value::from_bool(info, true))
+            } else if text == "false" {
+                lift(Value::from_bool(info, false))
+            } else {
+                Err(bad(text, name, "not true or false"))
+            }
+        }
+        Kind::Char => {
+            let chars = text.chars().collect::<Vec<_>>();
+            if chars.len() != 1 {
+                return Err(bad(text, name, "not one character"));
+            }
+            lift(Value::from_char(info, chars[0]))
+        }
+        Kind::Enum => {
+            for variant in info.variants {
+                if kebab(variant.name).as_str() == text {
+                    return match Builder::variant(info, variant.name) {
+                        Ok(builder) => lift(builder.finish()),
+                        Err(e) => Err(failed(e)),
+                    };
+                }
+            }
+            Err(bad(text, name, "not one of the possible values"))
+        }
+        _ => Ok(Value::of(PathBuf::from(text))),
+    }
+}

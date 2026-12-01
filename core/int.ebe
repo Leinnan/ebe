@@ -1,0 +1,2054 @@
+//! The methods of the integer types that arithmetic does not express: arithmetic that says
+//! when it overflows (`checked_add`, `overflowing_mul`, `saturating_sub`, `wrapping_neg`),
+//! the bits of a number (`leading_zeros`, `count_ones`, `rotate_left`, `swap_bytes`), byte
+//! order and bytes (`to_le_bytes`, `from_be_bytes`; not for `isize` and `usize`, whose
+//! width depends on the machine), and powers of two. `+`, `-` and `*` themselves wrap;
+//! these are the ways to find out.
+
+// Written out for each type in turn (the language has no macros): the same methods, the
+// same words, with the type's name and width.
+
+impl i8 {
+    /// `self + rhs`, or `None` when the result does not fit in an `i8`.
+    pub fn checked_add(self, rhs: i8) -> Option<i8> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `i8`.
+    pub fn checked_sub(self, rhs: i8) -> Option<i8> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `i8`.
+    pub fn checked_mul(self, rhs: i8) -> Option<i8> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_div(self, rhs: i8) -> Option<i8> {
+        if rhs == 0 || (self == i8::MIN && rhs == -1) { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_rem(self, rhs: i8) -> Option<i8> {
+        if rhs == 0 || (self == i8::MIN && rhs == -1) { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, or `None` for `i8::MIN`, whose negation does not fit.
+    pub fn checked_neg(self) -> Option<i8> {
+        if self == i8::MIN { None } else { Some(-self) }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<i8> {
+        let mut result: i8 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: i8) -> (i8, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: i8) -> (i8, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: i8) -> (i8, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: i8) -> i8 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: i8) -> i8 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: i8) -> i8 {
+        self * rhs
+    }
+
+    /// `-self`, with `i8::MIN` staying as it is.
+    pub fn wrapping_neg(self) -> i8 {
+        -self
+    }
+
+    /// `self + rhs`, or the nearest of `i8::MIN` and `i8::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: i8) -> i8 {
+        if int_add_overflows(self, rhs) {
+            if rhs > 0 { i8::MAX } else { i8::MIN }
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `i8::MIN` and `i8::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: i8) -> i8 {
+        if int_sub_overflows(self, rhs) {
+            if rhs > 0 { i8::MIN } else { i8::MAX }
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `i8::MIN` and `i8::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: i8) -> i8 {
+        if int_mul_overflows(self, rhs) {
+            if (self < 0) != (rhs < 0) { i8::MIN } else { i8::MAX }
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        8 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> i8 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> i8 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> i8 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> i8 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> i8 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: i8) -> i8 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: i8) -> i8 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 1] {
+        [self as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 1] {
+        [self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 1] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 1]) -> i8 {
+        bytes[0] as i8
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 1]) -> i8 {
+        bytes[0] as i8
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 1]) -> i8 {
+        i8::from_le(i8::from_le_bytes(bytes))
+    }
+}
+
+impl i16 {
+    /// `self + rhs`, or `None` when the result does not fit in an `i16`.
+    pub fn checked_add(self, rhs: i16) -> Option<i16> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `i16`.
+    pub fn checked_sub(self, rhs: i16) -> Option<i16> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `i16`.
+    pub fn checked_mul(self, rhs: i16) -> Option<i16> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_div(self, rhs: i16) -> Option<i16> {
+        if rhs == 0 || (self == i16::MIN && rhs == -1) { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_rem(self, rhs: i16) -> Option<i16> {
+        if rhs == 0 || (self == i16::MIN && rhs == -1) { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, or `None` for `i16::MIN`, whose negation does not fit.
+    pub fn checked_neg(self) -> Option<i16> {
+        if self == i16::MIN { None } else { Some(-self) }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<i16> {
+        let mut result: i16 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: i16) -> (i16, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: i16) -> (i16, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: i16) -> (i16, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: i16) -> i16 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: i16) -> i16 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: i16) -> i16 {
+        self * rhs
+    }
+
+    /// `-self`, with `i16::MIN` staying as it is.
+    pub fn wrapping_neg(self) -> i16 {
+        -self
+    }
+
+    /// `self + rhs`, or the nearest of `i16::MIN` and `i16::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: i16) -> i16 {
+        if int_add_overflows(self, rhs) {
+            if rhs > 0 { i16::MAX } else { i16::MIN }
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `i16::MIN` and `i16::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: i16) -> i16 {
+        if int_sub_overflows(self, rhs) {
+            if rhs > 0 { i16::MIN } else { i16::MAX }
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `i16::MIN` and `i16::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: i16) -> i16 {
+        if int_mul_overflows(self, rhs) {
+            if (self < 0) != (rhs < 0) { i16::MIN } else { i16::MAX }
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        16 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> i16 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> i16 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> i16 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> i16 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> i16 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: i16) -> i16 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: i16) -> i16 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 2] {
+        [self as u8, (self >> 8) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 2] {
+        [(self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 2] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 2]) -> i16 {
+        (bytes[0] as i16) | ((bytes[1] as i16) << 8)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 2]) -> i16 {
+        (bytes[1] as i16) | ((bytes[0] as i16) << 8)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 2]) -> i16 {
+        i16::from_le(i16::from_le_bytes(bytes))
+    }
+}
+
+impl i32 {
+    /// `self + rhs`, or `None` when the result does not fit in an `i32`.
+    pub fn checked_add(self, rhs: i32) -> Option<i32> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `i32`.
+    pub fn checked_sub(self, rhs: i32) -> Option<i32> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `i32`.
+    pub fn checked_mul(self, rhs: i32) -> Option<i32> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_div(self, rhs: i32) -> Option<i32> {
+        if rhs == 0 || (self == i32::MIN && rhs == -1) { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_rem(self, rhs: i32) -> Option<i32> {
+        if rhs == 0 || (self == i32::MIN && rhs == -1) { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, or `None` for `i32::MIN`, whose negation does not fit.
+    pub fn checked_neg(self) -> Option<i32> {
+        if self == i32::MIN { None } else { Some(-self) }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<i32> {
+        let mut result: i32 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: i32) -> (i32, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: i32) -> (i32, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: i32) -> (i32, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: i32) -> i32 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: i32) -> i32 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: i32) -> i32 {
+        self * rhs
+    }
+
+    /// `-self`, with `i32::MIN` staying as it is.
+    pub fn wrapping_neg(self) -> i32 {
+        -self
+    }
+
+    /// `self + rhs`, or the nearest of `i32::MIN` and `i32::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: i32) -> i32 {
+        if int_add_overflows(self, rhs) {
+            if rhs > 0 { i32::MAX } else { i32::MIN }
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `i32::MIN` and `i32::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: i32) -> i32 {
+        if int_sub_overflows(self, rhs) {
+            if rhs > 0 { i32::MIN } else { i32::MAX }
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `i32::MIN` and `i32::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: i32) -> i32 {
+        if int_mul_overflows(self, rhs) {
+            if (self < 0) != (rhs < 0) { i32::MIN } else { i32::MAX }
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        32 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> i32 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> i32 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> i32 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> i32 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> i32 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: i32) -> i32 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: i32) -> i32 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 4] {
+        [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 4] {
+        [(self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 4] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 4]) -> i32 {
+        (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16) | ((bytes[3] as i32) << 24)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 4]) -> i32 {
+        (bytes[3] as i32) | ((bytes[2] as i32) << 8) | ((bytes[1] as i32) << 16) | ((bytes[0] as i32) << 24)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 4]) -> i32 {
+        i32::from_le(i32::from_le_bytes(bytes))
+    }
+}
+
+impl i64 {
+    /// `self + rhs`, or `None` when the result does not fit in an `i64`.
+    pub fn checked_add(self, rhs: i64) -> Option<i64> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `i64`.
+    pub fn checked_sub(self, rhs: i64) -> Option<i64> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `i64`.
+    pub fn checked_mul(self, rhs: i64) -> Option<i64> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_div(self, rhs: i64) -> Option<i64> {
+        if rhs == 0 || (self == i64::MIN && rhs == -1) { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_rem(self, rhs: i64) -> Option<i64> {
+        if rhs == 0 || (self == i64::MIN && rhs == -1) { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, or `None` for `i64::MIN`, whose negation does not fit.
+    pub fn checked_neg(self) -> Option<i64> {
+        if self == i64::MIN { None } else { Some(-self) }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<i64> {
+        let mut result: i64 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: i64) -> (i64, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: i64) -> (i64, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: i64) -> (i64, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: i64) -> i64 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: i64) -> i64 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: i64) -> i64 {
+        self * rhs
+    }
+
+    /// `-self`, with `i64::MIN` staying as it is.
+    pub fn wrapping_neg(self) -> i64 {
+        -self
+    }
+
+    /// `self + rhs`, or the nearest of `i64::MIN` and `i64::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: i64) -> i64 {
+        if int_add_overflows(self, rhs) {
+            if rhs > 0 { i64::MAX } else { i64::MIN }
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `i64::MIN` and `i64::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: i64) -> i64 {
+        if int_sub_overflows(self, rhs) {
+            if rhs > 0 { i64::MIN } else { i64::MAX }
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `i64::MIN` and `i64::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: i64) -> i64 {
+        if int_mul_overflows(self, rhs) {
+            if (self < 0) != (rhs < 0) { i64::MIN } else { i64::MAX }
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        64 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> i64 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> i64 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> i64 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> i64 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> i64 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: i64) -> i64 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: i64) -> i64 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 8] {
+        [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8, (self >> 32) as u8, (self >> 40) as u8, (self >> 48) as u8, (self >> 56) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 8] {
+        [(self >> 56) as u8, (self >> 48) as u8, (self >> 40) as u8, (self >> 32) as u8, (self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 8] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 8]) -> i64 {
+        (bytes[0] as i64) | ((bytes[1] as i64) << 8) | ((bytes[2] as i64) << 16) | ((bytes[3] as i64) << 24) | ((bytes[4] as i64) << 32) | ((bytes[5] as i64) << 40) | ((bytes[6] as i64) << 48) | ((bytes[7] as i64) << 56)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 8]) -> i64 {
+        (bytes[7] as i64) | ((bytes[6] as i64) << 8) | ((bytes[5] as i64) << 16) | ((bytes[4] as i64) << 24) | ((bytes[3] as i64) << 32) | ((bytes[2] as i64) << 40) | ((bytes[1] as i64) << 48) | ((bytes[0] as i64) << 56)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 8]) -> i64 {
+        i64::from_le(i64::from_le_bytes(bytes))
+    }
+}
+
+impl isize {
+    /// `self + rhs`, or `None` when the result does not fit in an `isize`.
+    pub fn checked_add(self, rhs: isize) -> Option<isize> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `isize`.
+    pub fn checked_sub(self, rhs: isize) -> Option<isize> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `isize`.
+    pub fn checked_mul(self, rhs: isize) -> Option<isize> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_div(self, rhs: isize) -> Option<isize> {
+        if rhs == 0 || (self == isize::MIN && rhs == -1) { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero or the quotient does not fit (`MIN / -1`).
+    pub fn checked_rem(self, rhs: isize) -> Option<isize> {
+        if rhs == 0 || (self == isize::MIN && rhs == -1) { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, or `None` for `isize::MIN`, whose negation does not fit.
+    pub fn checked_neg(self) -> Option<isize> {
+        if self == isize::MIN { None } else { Some(-self) }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<isize> {
+        let mut result: isize = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: isize) -> (isize, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: isize) -> (isize, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: isize) -> (isize, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: isize) -> isize {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: isize) -> isize {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: isize) -> isize {
+        self * rhs
+    }
+
+    /// `-self`, with `isize::MIN` staying as it is.
+    pub fn wrapping_neg(self) -> isize {
+        -self
+    }
+
+    /// `self + rhs`, or the nearest of `isize::MIN` and `isize::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: isize) -> isize {
+        if int_add_overflows(self, rhs) {
+            if rhs > 0 { isize::MAX } else { isize::MIN }
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `isize::MIN` and `isize::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: isize) -> isize {
+        if int_sub_overflows(self, rhs) {
+            if rhs > 0 { isize::MIN } else { isize::MAX }
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `isize::MIN` and `isize::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: isize) -> isize {
+        if int_mul_overflows(self, rhs) {
+            if (self < 0) != (rhs < 0) { isize::MIN } else { isize::MAX }
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        size_of::<isize>() as u32 * 8 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> isize {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> isize {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> isize {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> isize {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> isize {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: isize) -> isize {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: isize) -> isize {
+        x
+    }
+}
+
+impl u8 {
+    /// `self + rhs`, or `None` when the result does not fit in an `u8`.
+    pub fn checked_add(self, rhs: u8) -> Option<u8> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `u8`.
+    pub fn checked_sub(self, rhs: u8) -> Option<u8> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `u8`.
+    pub fn checked_mul(self, rhs: u8) -> Option<u8> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero.
+    pub fn checked_div(self, rhs: u8) -> Option<u8> {
+        if rhs == 0 { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero.
+    pub fn checked_rem(self, rhs: u8) -> Option<u8> {
+        if rhs == 0 { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, which only zero has among the `u8`s.
+    pub fn checked_neg(self) -> Option<u8> {
+        if self == 0 { Some(0) } else { None }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<u8> {
+        let mut result: u8 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: u8) -> (u8, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: u8) -> (u8, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: u8) -> (u8, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: u8) -> u8 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: u8) -> u8 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: u8) -> u8 {
+        self * rhs
+    }
+
+    /// `0 - self`, wrapping around.
+    pub fn wrapping_neg(self) -> u8 {
+        0 - self
+    }
+
+    /// `self + rhs`, or the nearest of `u8::MIN` and `u8::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: u8) -> u8 {
+        if int_add_overflows(self, rhs) {
+            u8::MAX
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `u8::MIN` and `u8::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: u8) -> u8 {
+        if int_sub_overflows(self, rhs) {
+            0
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `u8::MIN` and `u8::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: u8) -> u8 {
+        if int_mul_overflows(self, rhs) {
+            u8::MAX
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        8 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> u8 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> u8 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> u8 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> u8 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> u8 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: u8) -> u8 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: u8) -> u8 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 1] {
+        [self as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 1] {
+        [self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 1] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 1]) -> u8 {
+        bytes[0] as u8
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 1]) -> u8 {
+        bytes[0] as u8
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 1]) -> u8 {
+        u8::from_le(u8::from_le_bytes(bytes))
+    }
+
+    /// Whether this is 1, 2, 4, 8 and so on.
+    pub fn is_power_of_two(self) -> bool {
+        self != 0 && self & (self - 1) == 0
+    }
+
+    /// The least power of two at or above this number; 0 when that does not fit in an `u8`.
+    pub fn next_power_of_two(self) -> u8 {
+        if self <= 1 {
+            return 1;
+        }
+        let shift = 8 - int_leading_zeros(self - 1);
+        if shift >= 8 { 0 } else { (1 as u8) << shift }
+    }
+
+    /// The whole product of two `u8`s, which takes twice the bits: (low half, high half).
+    pub fn widening_mul(self, rhs: u8) -> (u8, u8) {
+        (self * rhs, int_mul_high(self, rhs))
+    }
+}
+
+impl u16 {
+    /// `self + rhs`, or `None` when the result does not fit in an `u16`.
+    pub fn checked_add(self, rhs: u16) -> Option<u16> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `u16`.
+    pub fn checked_sub(self, rhs: u16) -> Option<u16> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `u16`.
+    pub fn checked_mul(self, rhs: u16) -> Option<u16> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero.
+    pub fn checked_div(self, rhs: u16) -> Option<u16> {
+        if rhs == 0 { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero.
+    pub fn checked_rem(self, rhs: u16) -> Option<u16> {
+        if rhs == 0 { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, which only zero has among the `u16`s.
+    pub fn checked_neg(self) -> Option<u16> {
+        if self == 0 { Some(0) } else { None }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<u16> {
+        let mut result: u16 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: u16) -> (u16, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: u16) -> (u16, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: u16) -> (u16, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: u16) -> u16 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: u16) -> u16 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: u16) -> u16 {
+        self * rhs
+    }
+
+    /// `0 - self`, wrapping around.
+    pub fn wrapping_neg(self) -> u16 {
+        0 - self
+    }
+
+    /// `self + rhs`, or the nearest of `u16::MIN` and `u16::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: u16) -> u16 {
+        if int_add_overflows(self, rhs) {
+            u16::MAX
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `u16::MIN` and `u16::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: u16) -> u16 {
+        if int_sub_overflows(self, rhs) {
+            0
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `u16::MIN` and `u16::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: u16) -> u16 {
+        if int_mul_overflows(self, rhs) {
+            u16::MAX
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        16 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> u16 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> u16 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> u16 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> u16 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> u16 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: u16) -> u16 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: u16) -> u16 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 2] {
+        [self as u8, (self >> 8) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 2] {
+        [(self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 2] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 2]) -> u16 {
+        (bytes[0] as u16) | ((bytes[1] as u16) << 8)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 2]) -> u16 {
+        (bytes[1] as u16) | ((bytes[0] as u16) << 8)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 2]) -> u16 {
+        u16::from_le(u16::from_le_bytes(bytes))
+    }
+
+    /// Whether this is 1, 2, 4, 8 and so on.
+    pub fn is_power_of_two(self) -> bool {
+        self != 0 && self & (self - 1) == 0
+    }
+
+    /// The least power of two at or above this number; 0 when that does not fit in an `u16`.
+    pub fn next_power_of_two(self) -> u16 {
+        if self <= 1 {
+            return 1;
+        }
+        let shift = 16 - int_leading_zeros(self - 1);
+        if shift >= 16 { 0 } else { (1 as u16) << shift }
+    }
+
+    /// The whole product of two `u16`s, which takes twice the bits: (low half, high half).
+    pub fn widening_mul(self, rhs: u16) -> (u16, u16) {
+        (self * rhs, int_mul_high(self, rhs))
+    }
+}
+
+impl u32 {
+    /// `self + rhs`, or `None` when the result does not fit in an `u32`.
+    pub fn checked_add(self, rhs: u32) -> Option<u32> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `u32`.
+    pub fn checked_sub(self, rhs: u32) -> Option<u32> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `u32`.
+    pub fn checked_mul(self, rhs: u32) -> Option<u32> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero.
+    pub fn checked_div(self, rhs: u32) -> Option<u32> {
+        if rhs == 0 { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero.
+    pub fn checked_rem(self, rhs: u32) -> Option<u32> {
+        if rhs == 0 { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, which only zero has among the `u32`s.
+    pub fn checked_neg(self) -> Option<u32> {
+        if self == 0 { Some(0) } else { None }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<u32> {
+        let mut result: u32 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: u32) -> (u32, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: u32) -> (u32, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: u32) -> (u32, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: u32) -> u32 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: u32) -> u32 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: u32) -> u32 {
+        self * rhs
+    }
+
+    /// `0 - self`, wrapping around.
+    pub fn wrapping_neg(self) -> u32 {
+        0 - self
+    }
+
+    /// `self + rhs`, or the nearest of `u32::MIN` and `u32::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: u32) -> u32 {
+        if int_add_overflows(self, rhs) {
+            u32::MAX
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `u32::MIN` and `u32::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: u32) -> u32 {
+        if int_sub_overflows(self, rhs) {
+            0
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `u32::MIN` and `u32::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: u32) -> u32 {
+        if int_mul_overflows(self, rhs) {
+            u32::MAX
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        32 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> u32 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> u32 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> u32 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> u32 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> u32 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: u32) -> u32 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: u32) -> u32 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 4] {
+        [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 4] {
+        [(self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 4] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 4]) -> u32 {
+        (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 4]) -> u32 {
+        (bytes[3] as u32) | ((bytes[2] as u32) << 8) | ((bytes[1] as u32) << 16) | ((bytes[0] as u32) << 24)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 4]) -> u32 {
+        u32::from_le(u32::from_le_bytes(bytes))
+    }
+
+    /// Whether this is 1, 2, 4, 8 and so on.
+    pub fn is_power_of_two(self) -> bool {
+        self != 0 && self & (self - 1) == 0
+    }
+
+    /// The least power of two at or above this number; 0 when that does not fit in an `u32`.
+    pub fn next_power_of_two(self) -> u32 {
+        if self <= 1 {
+            return 1;
+        }
+        let shift = 32 - int_leading_zeros(self - 1);
+        if shift >= 32 { 0 } else { (1 as u32) << shift }
+    }
+
+    /// The whole product of two `u32`s, which takes twice the bits: (low half, high half).
+    pub fn widening_mul(self, rhs: u32) -> (u32, u32) {
+        (self * rhs, int_mul_high(self, rhs))
+    }
+}
+
+impl u64 {
+    /// `self + rhs`, or `None` when the result does not fit in an `u64`.
+    pub fn checked_add(self, rhs: u64) -> Option<u64> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `u64`.
+    pub fn checked_sub(self, rhs: u64) -> Option<u64> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `u64`.
+    pub fn checked_mul(self, rhs: u64) -> Option<u64> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero.
+    pub fn checked_div(self, rhs: u64) -> Option<u64> {
+        if rhs == 0 { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero.
+    pub fn checked_rem(self, rhs: u64) -> Option<u64> {
+        if rhs == 0 { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, which only zero has among the `u64`s.
+    pub fn checked_neg(self) -> Option<u64> {
+        if self == 0 { Some(0) } else { None }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<u64> {
+        let mut result: u64 = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: u64) -> (u64, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: u64) -> (u64, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: u64) -> (u64, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: u64) -> u64 {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: u64) -> u64 {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: u64) -> u64 {
+        self * rhs
+    }
+
+    /// `0 - self`, wrapping around.
+    pub fn wrapping_neg(self) -> u64 {
+        0 - self
+    }
+
+    /// `self + rhs`, or the nearest of `u64::MIN` and `u64::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: u64) -> u64 {
+        if int_add_overflows(self, rhs) {
+            u64::MAX
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `u64::MIN` and `u64::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: u64) -> u64 {
+        if int_sub_overflows(self, rhs) {
+            0
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `u64::MIN` and `u64::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: u64) -> u64 {
+        if int_mul_overflows(self, rhs) {
+            u64::MAX
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        64 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> u64 {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> u64 {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> u64 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> u64 {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> u64 {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: u64) -> u64 {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: u64) -> u64 {
+        x
+    }
+
+    /// The bytes of the number, the least significant first.
+    pub fn to_le_bytes(self) -> [u8; 8] {
+        [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8, (self >> 32) as u8, (self >> 40) as u8, (self >> 48) as u8, (self >> 56) as u8]
+    }
+
+    /// The bytes of the number, the most significant first.
+    pub fn to_be_bytes(self) -> [u8; 8] {
+        [(self >> 56) as u8, (self >> 48) as u8, (self >> 40) as u8, (self >> 32) as u8, (self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8]
+    }
+
+    /// The bytes of the number in the order the machine keeps them.
+    pub fn to_ne_bytes(self) -> [u8; 8] {
+        self.to_le().to_le_bytes()
+    }
+
+    /// The number whose bytes, the least significant first, are `bytes`.
+    pub fn from_le_bytes(bytes: [u8; 8]) -> u64 {
+        (bytes[0] as u64) | ((bytes[1] as u64) << 8) | ((bytes[2] as u64) << 16) | ((bytes[3] as u64) << 24) | ((bytes[4] as u64) << 32) | ((bytes[5] as u64) << 40) | ((bytes[6] as u64) << 48) | ((bytes[7] as u64) << 56)
+    }
+
+    /// The number whose bytes, the most significant first, are `bytes`.
+    pub fn from_be_bytes(bytes: [u8; 8]) -> u64 {
+        (bytes[7] as u64) | ((bytes[6] as u64) << 8) | ((bytes[5] as u64) << 16) | ((bytes[4] as u64) << 24) | ((bytes[3] as u64) << 32) | ((bytes[2] as u64) << 40) | ((bytes[1] as u64) << 48) | ((bytes[0] as u64) << 56)
+    }
+
+    /// The number whose bytes, in the order the machine keeps them, are `bytes`.
+    pub fn from_ne_bytes(bytes: [u8; 8]) -> u64 {
+        u64::from_le(u64::from_le_bytes(bytes))
+    }
+
+    /// Whether this is 1, 2, 4, 8 and so on.
+    pub fn is_power_of_two(self) -> bool {
+        self != 0 && self & (self - 1) == 0
+    }
+
+    /// The least power of two at or above this number; 0 when that does not fit in an `u64`.
+    pub fn next_power_of_two(self) -> u64 {
+        if self <= 1 {
+            return 1;
+        }
+        let shift = 64 - int_leading_zeros(self - 1);
+        if shift >= 64 { 0 } else { (1 as u64) << shift }
+    }
+
+    /// The whole product of two `u64`s, which takes twice the bits: (low half, high half).
+    pub fn widening_mul(self, rhs: u64) -> (u64, u64) {
+        (self * rhs, int_mul_high(self, rhs))
+    }
+}
+
+impl usize {
+    /// `self + rhs`, or `None` when the result does not fit in an `usize`.
+    pub fn checked_add(self, rhs: usize) -> Option<usize> {
+        if int_add_overflows(self, rhs) { None } else { Some(self + rhs) }
+    }
+
+    /// `self - rhs`, or `None` when the result does not fit in an `usize`.
+    pub fn checked_sub(self, rhs: usize) -> Option<usize> {
+        if int_sub_overflows(self, rhs) { None } else { Some(self - rhs) }
+    }
+
+    /// `self * rhs`, or `None` when the result does not fit in an `usize`.
+    pub fn checked_mul(self, rhs: usize) -> Option<usize> {
+        if int_mul_overflows(self, rhs) { None } else { Some(self * rhs) }
+    }
+
+    /// `self / rhs`, or `None` when `rhs` is zero.
+    pub fn checked_div(self, rhs: usize) -> Option<usize> {
+        if rhs == 0 { None } else { Some(self / rhs) }
+    }
+
+    /// `self % rhs`, or `None` when `rhs` is zero.
+    pub fn checked_rem(self, rhs: usize) -> Option<usize> {
+        if rhs == 0 { None } else { Some(self % rhs) }
+    }
+
+    /// `-self`, which only zero has among the `usize`s.
+    pub fn checked_neg(self) -> Option<usize> {
+        if self == 0 { Some(0) } else { None }
+    }
+
+    /// This number raised to `power`, or `None` when the result does not fit.
+    pub fn checked_pow(self, power: u32) -> Option<usize> {
+        let mut result: usize = 1;
+        let mut i = 0;
+        while i < power {
+            result = result.checked_mul(self)?;
+            i += 1;
+        }
+        Some(result)
+    }
+
+    /// `self + rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_add(self, rhs: usize) -> (usize, bool) {
+        (self + rhs, int_add_overflows(self, rhs))
+    }
+
+    /// `self - rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_sub(self, rhs: usize) -> (usize, bool) {
+        (self - rhs, int_sub_overflows(self, rhs))
+    }
+
+    /// `self * rhs` as it wraps, and whether it wrapped.
+    pub fn overflowing_mul(self, rhs: usize) -> (usize, bool) {
+        (self * rhs, int_mul_overflows(self, rhs))
+    }
+
+    /// `self + rhs`, wrapping around as `+` does; for code that says it means to.
+    pub fn wrapping_add(self, rhs: usize) -> usize {
+        self + rhs
+    }
+
+    /// `self - rhs`, wrapping around as `-` does; for code that says it means to.
+    pub fn wrapping_sub(self, rhs: usize) -> usize {
+        self - rhs
+    }
+
+    /// `self * rhs`, wrapping around as `*` does; for code that says it means to.
+    pub fn wrapping_mul(self, rhs: usize) -> usize {
+        self * rhs
+    }
+
+    /// `0 - self`, wrapping around.
+    pub fn wrapping_neg(self) -> usize {
+        0 - self
+    }
+
+    /// `self + rhs`, or the nearest of `usize::MIN` and `usize::MAX` when it does not fit.
+    pub fn saturating_add(self, rhs: usize) -> usize {
+        if int_add_overflows(self, rhs) {
+            usize::MAX
+        } else {
+            self + rhs
+        }
+    }
+
+    /// `self - rhs`, or the nearest of `usize::MIN` and `usize::MAX` when it does not fit.
+    pub fn saturating_sub(self, rhs: usize) -> usize {
+        if int_sub_overflows(self, rhs) {
+            0
+        } else {
+            self - rhs
+        }
+    }
+
+    /// `self * rhs`, or the nearest of `usize::MIN` and `usize::MAX` when it does not fit.
+    pub fn saturating_mul(self, rhs: usize) -> usize {
+        if int_mul_overflows(self, rhs) {
+            usize::MAX
+        } else {
+            self * rhs
+        }
+    }
+
+    /// How many zero bits come before the first one, from the top.
+    pub fn leading_zeros(self) -> u32 {
+        int_leading_zeros(self)
+    }
+
+    /// How many zero bits come after the last one, from the bottom; all of them for zero.
+    pub fn trailing_zeros(self) -> u32 {
+        int_trailing_zeros(self)
+    }
+
+    /// How many bits are one.
+    pub fn count_ones(self) -> u32 {
+        int_count_ones(self)
+    }
+
+    /// How many bits are zero.
+    pub fn count_zeros(self) -> u32 {
+        size_of::<usize>() as u32 * 8 - int_count_ones(self)
+    }
+
+    /// How many one bits come before the first zero, from the top.
+    pub fn leading_ones(self) -> u32 {
+        int_leading_zeros(!self)
+    }
+
+    /// How many one bits come after the last zero, from the bottom.
+    pub fn trailing_ones(self) -> u32 {
+        int_trailing_zeros(!self)
+    }
+
+    /// The bits moved `n` places up, those that fall off the top coming in at the bottom.
+    pub fn rotate_left(self, n: u32) -> usize {
+        int_rotate_left(self, n)
+    }
+
+    /// The bits moved `n` places down, those that fall off the bottom coming in at the top.
+    pub fn rotate_right(self, n: u32) -> usize {
+        int_rotate_right(self, n)
+    }
+
+    /// The bytes in the other order.
+    pub fn swap_bytes(self) -> usize {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a big-endian machine would hold it: its bytes swapped on the
+    /// little-endian ones Ebe builds for.
+    pub fn to_be(self) -> usize {
+        int_swap_bytes(self)
+    }
+
+    /// This number as a little-endian machine holds it: itself, on every machine Ebe builds for.
+    pub fn to_le(self) -> usize {
+        self
+    }
+
+    /// The number a big-endian machine would hold as `x`.
+    pub fn from_be(x: usize) -> usize {
+        int_swap_bytes(x)
+    }
+
+    /// The number a little-endian machine holds as `x`: `x`.
+    pub fn from_le(x: usize) -> usize {
+        x
+    }
+
+    /// Whether this is 1, 2, 4, 8 and so on.
+    pub fn is_power_of_two(self) -> bool {
+        self != 0 && self & (self - 1) == 0
+    }
+
+    /// The least power of two at or above this number; 0 when that does not fit in an `usize`.
+    pub fn next_power_of_two(self) -> usize {
+        if self <= 1 {
+            return 1;
+        }
+        let shift = size_of::<usize>() as u32 * 8 - int_leading_zeros(self - 1);
+        if shift >= size_of::<usize>() as u32 * 8 { 0 } else { (1 as usize) << shift }
+    }
+
+    /// The whole product of two `usize`s, which takes twice the bits: (low half, high half).
+    pub fn widening_mul(self, rhs: usize) -> (usize, usize) {
+        (self * rhs, int_mul_high(self, rhs))
+    }
+}

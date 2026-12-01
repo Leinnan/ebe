@@ -1,0 +1,154 @@
+//! Building a value from its parts through its description.
+
+use core::reflect;
+use core::reflect::{Builder, Error, Value};
+
+#[reflect]
+struct Scene {
+    name: String, count: u16, inner: Inner, pair: (i32, String), shape: Shape,
+    maybe: Option<Inner>, nothing: Option<i32>, list: Vec<Shape>, grid: [i16; 3],
+    ages: Map<String, u8>, unit: (),
+}
+
+fn inner(a: i64, b: i64) -> Value {
+    let info = type_info::<Inner>();
+    let mut built = Builder::new(info).unwrap();
+    // in any order, by name or by position
+    built.set_named("b", Value::from_i64(info.fields[1].ty, b).unwrap()).unwrap();
+    built.set(0, Value::from_i64(info.fields[0].ty, a).unwrap()).unwrap();
+    built.finish().unwrap()
+}
+
+#[test]
+fn a_value_can_be_built_from_its_parts() {
+    let scene = type_info::<Scene>();
+    let field = |name: str| scene.fields[scene.field(name).unwrap()].ty;
+    let mut built = Builder::new(scene).unwrap();
+    built.set_named("name", Value::from_str(field("name"), "built").unwrap()).unwrap();
+    built.set_named("count", Value::from_u64(field("count"), 65535).unwrap()).unwrap();
+    built.set_named("inner", inner(1, -2)).unwrap();
+
+    let pair_info = field("pair");
+    let mut pair = Builder::new(pair_info).unwrap();
+    pair.set(0, Value::of(7)).unwrap();
+    pair.set(1, Value::of(String::from("seven"))).unwrap();
+    built.set_named("pair", pair.finish().unwrap()).unwrap();
+
+    let shape_info = type_info::<Shape>();
+    let mut rect = Builder::variant(shape_info, "Rect").unwrap();
+    rect.set_named("h", Value::from_f64(type_info::<f32>(), 3.5).unwrap()).unwrap();
+    rect.set_named("w", Value::from_f64(type_info::<f32>(), 2.0).unwrap()).unwrap();
+    built.set_named("shape", rect.finish().unwrap()).unwrap();
+
+    built.set_named("maybe", Value::some(field("maybe"), inner(3, 4)).unwrap()).unwrap();
+    built.set_named("nothing", Value::none(field("nothing")).unwrap()).unwrap();
+
+    let mut list = Value::list(field("list")).unwrap();
+    list.as_mut().push(Builder::variant(shape_info, "Empty").unwrap().finish().unwrap()).unwrap();
+    let mut circle = Builder::variant(shape_info, "Circle").unwrap();
+    circle.set(0, Value::of(1.5)).unwrap();
+    list.as_mut().push(circle.finish().unwrap()).unwrap();
+    built.set_named("list", list).unwrap();
+
+    let mut grid = Builder::new(field("grid")).unwrap();
+    let mut i = 0;
+    while i < grid.len() {
+        grid.set(i, Value::from_i64(grid.info_of(i), (i as i64 + 1) * -10).unwrap()).unwrap();
+        i += 1;
+    }
+    built.set_named("grid", grid.finish().unwrap()).unwrap();
+
+    let mut ages = Value::map(field("ages")).unwrap();
+    ages.as_mut().insert(Value::of(String::from("ada")), Value::of(36 as u8)).unwrap();
+    built.set_named("ages", ages).unwrap();
+    built.set_named("unit", Value::unit(field("unit")).unwrap()).unwrap();
+
+    let value = built.finish().unwrap();
+    assert_eq(value.info().name, "Scene");
+    let scene: Scene = value.take::<Scene>().ok().unwrap();
+    let expected = [
+        "Scene{name=\"built\", count=65535u, inner=Inner{a=1u, b=-2}, ",
+        "pair=(i32, String){_0=7, _1=\"seven\"}, shape=Rect{w=2.00, h=3.50}, ",
+        "maybe=Inner{a=3u, b=4}, nothing=null, list=[Empty, Circle{0=1.50}], ",
+        "grid=[-10, -20, -30], ages=<\"ada\": 36u>, unit=()}",
+    ];
+    assert_eq(show(&scene), "".join(expected.as_slice()));
+    assert_eq(scene.name, "built");
+    assert_eq(scene.grid[2], -30);
+    assert_eq(scene.list.len(), 2);
+
+    // a box only opens as the type it holds, and is still whole afterwards
+    let boxed = Value::of(Inner { a: 5, b: 6 });
+    let boxed = match boxed.take::<Shape>() {
+        Ok(_) => panic("an Inner is not a Shape"),
+        Err(same) => same,
+    };
+    assert_eq(format("{}", boxed), "Inner { a: 5, b: 6 }");
+    assert_eq(boxed.take::<Inner>().ok().unwrap().b, 6);
+
+    // a copy through the description
+    let copy = reflect::of(&scene).to_value().unwrap().take::<Scene>().ok().unwrap();
+    assert(copy == scene);
+}
+
+#[reflect]
+struct Borrowing {
+    text: str,
+    link: &Inner,
+}
+
+/// What a step of building gave: `built`, or why not.
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("built"),
+        Err(e) => e.message(),
+    }
+}
+
+#[test]
+fn building_refuses_what_does_not_fit() {
+    let inner = type_info::<Inner>();
+    let mut partial = Builder::new(inner).unwrap();
+    partial.set(0, Value::of(1 as u8)).unwrap();
+    assert_eq(outcome(partial.finish()), "field `b` of `Inner` has no value");
+    assert_eq(outcome(Builder::new(inner).unwrap().finish()), "field `a` of `Inner` has no value");
+
+    let mut wrong = Builder::new(inner).unwrap();
+    assert_eq(outcome(wrong.set(0, Value::of(1))), "expected a `u8`, found a `i32`");
+    assert_eq(outcome(wrong.set(2, Value::of(1))), "`Inner` has no field `2`");
+    assert_eq(outcome(wrong.set_named("c", Value::of(1))), "`Inner` has no field `c`");
+    assert(!wrong.is_set(0));
+
+    assert_eq(outcome(Builder::variant(type_info::<Shape>(), "Square")), "`Shape` has no variant `Square`");
+    assert_eq(outcome(Builder::new(type_info::<Shape>())), "cannot build without naming a variant of a `Shape`");
+    assert_eq(outcome(Builder::variant(inner, "Circle")), "cannot build a variant of a `Inner`");
+    assert_eq(outcome(Builder::new(type_info::<i32>())), "a `i32` cannot be built from its parts");
+    assert_eq(outcome(Builder::new(type_info::<Vec<i32>>())), "a `Vec<i32>` cannot be built from its parts");
+    assert_eq(outcome(Builder::new(type_info::<&Inner>())), "a `&Inner` cannot be built from its parts");
+
+    assert_eq(outcome(Value::from_i64(type_info::<u8>(), 300)), "the number does not fit in a `u8`");
+    assert_eq(outcome(Value::from_i64(type_info::<i8>(), -129)), "the number does not fit in a `i8`");
+    assert_eq(outcome(Value::from_i64(type_info::<i8>(), -128)), "built");
+    assert_eq(outcome(Value::from_u64(type_info::<i64>(), 18446744073709551615)), "the number does not fit in a `i64`");
+    assert_eq(outcome(Value::from_u64(type_info::<u64>(), 18446744073709551615)), "built");
+    assert_eq(outcome(Value::from_i64(type_info::<f64>(), 1)), "expected a `f64`, found a `i64`");
+    assert_eq(outcome(Value::from_f64(type_info::<i32>(), 1.0)), "expected a `i32`, found a `f64`");
+    assert_eq(outcome(Value::from_str(type_info::<str>(), "text")), "a `str` cannot be built from its parts");
+    assert_eq(outcome(Value::from_str(type_info::<i32>(), "text")), "expected a `i32`, found a `str`");
+    assert_eq(outcome(Value::from_bool(type_info::<char>(), true)), "expected a `char`, found a `bool`");
+    assert_eq(outcome(Value::from_char(type_info::<bool>(), 'c')), "expected a `bool`, found a `char`");
+    assert_eq(outcome(Value::list(type_info::<String>())), "cannot make an empty list of a `String`");
+    assert_eq(outcome(Value::map(type_info::<Vec<u8>>())), "cannot make an empty map of a `Vec<u8>`");
+    assert_eq(outcome(Value::none(inner)), "expected a `Inner`, found a `None`");
+    assert_eq(outcome(Value::some(type_info::<Option<u8>>(), Value::of(1))), "expected a `u8`, found a `i32`");
+    assert_eq(outcome(Value::some(type_info::<Option<u8>>(), Value::of(1 as u8))), "built");
+
+    // a `str` or a reference can sit in a described type, but only as a part given whole
+    let target = Inner { a: 1, b: 2 };
+    let mut borrowing = Builder::new(type_info::<Borrowing>()).unwrap();
+    borrowing.set_named("text", Value::of("lent")).unwrap();
+    borrowing.set_named("link", Value::of(&target)).unwrap();
+    let built = borrowing.finish().unwrap().take::<Borrowing>().ok().unwrap();
+    assert_eq(built.text, "lent");
+    assert_eq(built.link.b, 2);
+}

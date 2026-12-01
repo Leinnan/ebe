@@ -1,0 +1,107 @@
+//! The running program and the programs it starts.
+//!
+//! [Command] says what to run and how: arguments, environment, working directory, standard
+//! streams, a time limit. It runs the program and waits ([Command::status],
+//! [Command::run], [Command::output], [Command::read]) or starts it and goes on
+//! ([Command::spawn]), which gives a [Child] to wait for. How a program ended is an
+//! [ExitStatus]; what it wrote, when it was gathered, is an [Output]. A [Pipeline] runs
+//! commands with each one's output the next one's input, as `a | b` does in a shell, and
+//! [pipe] makes a pipe to connect things by hand.
+//!
+//! No shell is involved: each argument reaches the program exactly as it was given, with
+//! nothing split or expanded. [Command::from_line] splits a line of text first, as
+//! [core::shell::split] does. For this program itself there are [exit], [abort], [id],
+//! [kill] and [ExitCode], which `main` may return. Arguments and environment variables are
+//! a parameter of `main` and [core::env].
+//!
+//! On Windows a program is started with `CreateProcessW` and gets its arguments as one line
+//! of text, written so that the usual C library splits it back into the arguments given.
+//! A batch file (`.bat`, `.cmd`) runs under `cmd.exe`, and an argument that `cmd.exe` could
+//! take for something other than text is refused. Windows has no signals to send: killing
+//! ends a program with exit code 1, and any signal but `Kill` and `Term` is
+//! `ErrorKind::Unsupported`.
+
+extern "C" {
+    #[link_name("exit")]
+    fn c_exit(code: i32) -> !;
+    #[link_name("abort")]
+    fn c_abort() -> !;
+}
+
+/// What a program tells whoever started it when it ends: 0 for success, anything else up
+/// to 255 for a failure. `main` may return one, or a `Result<ExitCode, E>`.
+///
+/// ```
+/// use core::process::ExitCode;
+///
+/// fn main(args: Vec<String>) -> ExitCode {
+///     if args.len() < 2 {
+///         eprintln("usage: greet NAME");
+///         return ExitCode::new(2);
+///     }
+///     println("hello, {}", args[1]);
+///     ExitCode::success()
+/// }
+/// ```
+#[copy]
+pub struct ExitCode {
+    code: u8,
+}
+
+impl ExitCode {
+    /// The code `code`: 0 for success, anything else for a failure.
+    pub fn new(code: u8) -> ExitCode {
+        ExitCode { code }
+    }
+
+    /// Code 0: the program did what it was asked.
+    pub fn success() -> ExitCode {
+        ExitCode { code: 0 }
+    }
+
+    /// Code 1, the usual code of a failure.
+    pub fn failure() -> ExitCode {
+        ExitCode { code: 1 }
+    }
+
+    /// The number the process ends with.
+    pub fn code(&self) -> i32 {
+        self.code as i32
+    }
+
+    /// Whether the code is 0.
+    pub fn is_success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+/// End the program with `code`. What `print` and `println` gathered is written out, but
+/// nothing else is cleaned up: values that are still alive are not dropped, so a
+/// `BufWriter` that was not flushed loses what it holds.
+pub fn exit(code: i32) -> ! {
+    unchecked { c_exit(code) }
+}
+
+/// End the program at once, as a crash does: nothing is written out or cleaned up.
+pub fn abort() -> ! {
+    core::quiet_abort();
+    unchecked { c_abort() }
+}
+
+/// Turn the `ExitCode` that `main` returned into the status of the process. Called by the
+/// program entry.
+pub fn report_exit_code(code: ExitCode) -> i32 {
+    code.code()
+}
+
+/// Turn the `Result<ExitCode, E>` that `main` returned into the status of the process: an
+/// error is printed and the status is 1. Called by the program entry.
+pub fn report_exit_result<E>(result: Result<ExitCode, E>) -> i32 {
+    match result {
+        Ok(code) => code.code(),
+        Err(e) => {
+            eprintln("Error: {}", e);
+            1
+        }
+    }
+}

@@ -1,0 +1,202 @@
+//! Reading and writing bytes, the standard streams, and what goes wrong with both.
+//!
+//! Reading and writing goes through the traits [Read][core::io::Read],
+//! [Write][core::io::Write], [BufRead] and [Seek], which files, sockets, pipes and memory
+//! share: `use core::io::{Read, Write, BufRead};` brings their methods into a file.
+//! [BufReader] and [BufWriter] put a buffer in front of any stream, [Cursor] reads and
+//! writes bytes in memory, and [copy] pumps one stream into another. [stdin], [stdout] and
+//! [stderr] are the standard streams; `print` and `println` share [stdout]'s buffer, and
+//! [read_line] reads one line without a buffer of its own.
+//!
+//! Every failure is an [Error]: an [ErrorKind] to match on, the system's error code and
+//! the path or address it was about, printed as `notes.txt: not found`. [core::fs],
+//! [core::net] and [core::process] fail with the same type, and [core::http] wraps it.
+//!
+//! A [Poller] waits on many sources at once (kqueue on macOS, epoll on Linux, `WSAPoll` on
+//! Windows, where only sockets can be waited on), and a [Waker] ends its wait from another
+//! thread. Sources take part through [AsFd]. Files and directories themselves are
+//! [core::fs]; the descriptors underneath are [core::os].
+
+use core::os;
+use core::os::{Fd, errno};
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn read(fd: i32, buf: *u8, count: usize) -> isize;
+}
+
+#[cfg(os = "macos")]
+const F_DUPFD_CLOEXEC: i32 = 67;
+#[cfg(os = "linux")]
+const F_DUPFD_CLOEXEC: i32 = 1030;
+
+/// A descriptor of its own for a standard stream, so that dropping the reader or writer
+/// leaves the stream open.
+#[cfg(family = "unix")]
+fn stream(fd: i32) -> Fd {
+    Fd::from_raw(unchecked { fcntl(fd, F_DUPFD_CLOEXEC, 0) })
+}
+
+/// A handle of its own for a standard stream, so that dropping the reader or writer
+/// leaves the stream open.
+#[cfg(os = "windows")]
+fn stream(fd: i32) -> Fd {
+    match os::duplicate_handle(os::std_handle(fd)) {
+        Ok(handle) => Fd::from_handle(handle),
+        Err(_) => Fd::from_raw(-1),
+    }
+}
+
+/// What standard output is known to the system as.
+#[cfg(family = "unix")]
+fn stdout_raw() -> i32 {
+    1
+}
+
+#[cfg(os = "windows")]
+fn stdout_raw() -> i32 {
+    os::std_handle(1) as i32
+}
+
+/// Read one byte of standard input; zero at its end.
+#[cfg(family = "unix")]
+fn read_input_byte(byte: [mut u8]) -> Result<usize, Error> {
+    loop {
+        let n = unchecked { read(0, byte.ptr(), 1) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        if errno() != os::EINTR {
+            return Err(Error::last("<stdin>"));
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+fn read_input_byte(byte: [mut u8]) -> Result<usize, Error> {
+    match os::read_handle(os::std_handle(0), byte) {
+        Ok(n) => Ok(n),
+        Err(code) => Err(Error::from_code(code, "<stdin>")),
+    }
+}
+
+/// Standard input, read ahead in large pieces. Use one reader for as long as the input
+/// is read: what it read ahead is lost with it.
+///
+/// ```
+/// let mut input = io::stdin();
+/// while let Some(line) = input.read_line()? { ... }
+/// ```
+pub fn stdin() -> BufReader<Stdin> {
+    BufReader::new(Stdin { fd: stream(0) })
+}
+
+/// Standard input without a buffer, as `io::stdin()` wraps it.
+pub struct Stdin {
+    fd: Fd,
+}
+
+impl Read for Stdin {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        // a prompt printed without a newline shows before the program waits
+        core::flush_stdout();
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "<stdin>")),
+        }
+    }
+}
+
+impl AsFd for Stdin {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+/// Standard output, through the same buffer as `print` and `println`, so that the two
+/// can be mixed. It goes out a line at a time to a terminal and in large pieces to a file
+/// or a pipe, and is written out when the program ends.
+pub fn stdout() -> Stdout {
+    Stdout {}
+}
+
+/// Standard output, as `io::stdout()` gives it.
+pub struct Stdout {}
+
+impl Write for Stdout {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        core::print_bytes(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        core::flush_stdout();
+        Ok(())
+    }
+}
+
+impl AsFd for Stdout {
+    fn fd(&self) -> i32 {
+        stdout_raw()
+    }
+}
+
+/// Standard error, written as it comes, after what standard output holds.
+pub fn stderr() -> Stderr {
+    Stderr { fd: stream(2) }
+}
+
+/// Standard error, as `io::stderr()` gives it.
+pub struct Stderr {
+    fd: Fd,
+}
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        core::flush_stdout();
+        match self.fd.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "<stderr>")),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for Stderr {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+/// Read one UTF-8 line from standard input without keeping a buffer between calls, so
+/// that nothing after the line is taken from the input.
+pub fn read_line() -> Result<Option<String>, Error> {
+    core::flush_stdout();
+    let mut out: Vec<u8> = Vec::new();
+    let mut byte: [u8; 1] = [0; 1];
+    loop {
+        let n = read_input_byte(byte.as_mut_slice())?;
+        if n == 0 {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        out.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    let mut end = out.len();
+    if end > 0 && out[end - 1] == b'\n' {
+        end -= 1;
+        if end > 0 && out[end - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    Ok(Some(text(out.as_slice()[0..end])?))
+}

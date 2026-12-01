@@ -1,0 +1,340 @@
+//! Sockets on Windows: Winsock, behind the names of the BSD calls the rest of this package
+//! makes. A socket is a handle, passed to Winsock at its full width, and every failure
+//! leaves its error, as a Unix code, where `os::errno()` finds it.
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::os::Fd;
+use core::time::Duration;
+
+#[cfg(os = "windows")]
+#[link(name = "ws2_32")]
+extern "C" {
+    fn WSAGetLastError() -> i32;
+    fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *u8, group: u32, flags: u32) -> isize;
+    fn WSAPoll(fds: *WsaPollFd, count: u32, timeout: i32) -> i32;
+    fn closesocket(socket: isize) -> i32;
+    #[link_name("bind")]
+    fn ws_bind(socket: isize, address: *u8, length: i32) -> i32;
+    #[link_name("listen")]
+    fn ws_listen(socket: isize, backlog: i32) -> i32;
+    #[link_name("connect")]
+    fn ws_connect(socket: isize, address: *u8, length: i32) -> i32;
+    #[link_name("accept")]
+    fn ws_accept(socket: isize, address: *u8, length: *u32) -> isize;
+    #[link_name("send")]
+    fn ws_send(socket: isize, bytes: *u8, count: i32, flags: i32) -> i32;
+    #[link_name("recv")]
+    fn ws_recv(socket: isize, buffer: *u8, count: i32, flags: i32) -> i32;
+    #[link_name("sendto")]
+    fn ws_sendto(socket: isize, bytes: *u8, count: i32, flags: i32, address: *u8, length: i32) -> i32;
+    #[link_name("recvfrom")]
+    fn ws_recvfrom(socket: isize, buffer: *u8, count: i32, flags: i32, address: *u8, length: *u32) -> i32;
+    #[link_name("shutdown")]
+    fn ws_shutdown(socket: isize, how: i32) -> i32;
+    #[link_name("setsockopt")]
+    fn ws_setsockopt(socket: isize, level: i32, option: i32, value: *u8, length: i32) -> i32;
+    #[link_name("getsockopt")]
+    fn ws_getsockopt(socket: isize, level: i32, option: i32, value: *u8, length: *u32) -> i32;
+    #[link_name("getsockname")]
+    fn ws_getsockname(socket: isize, address: *u8, length: *u32) -> i32;
+    #[link_name("getpeername")]
+    fn ws_getpeername(socket: isize, address: *u8, length: *u32) -> i32;
+    #[link_name("getaddrinfo")]
+    fn ws_getaddrinfo(host: *u8, service: *u8, hints: *AddrInfo, found: **AddrInfo) -> i32;
+    fn freeaddrinfo(list: *AddrInfo);
+}
+
+// What Windows numbers differently from Linux; mostly as macOS does.
+
+#[cfg(os = "windows")]
+const AF_INET6: i32 = 23;
+#[cfg(os = "windows")]
+const SOL_SOCKET: i32 = 65535;
+#[cfg(os = "windows")]
+const SO_REUSEADDR: i32 = 4;
+#[cfg(os = "windows")]
+const SO_KEEPALIVE: i32 = 8;
+#[cfg(os = "windows")]
+const SO_BROADCAST: i32 = 32;
+#[cfg(os = "windows")]
+const SO_ERROR: i32 = 4103;
+#[cfg(os = "windows")]
+const SO_RCVTIMEO: i32 = 4102;
+#[cfg(os = "windows")]
+const SO_SNDTIMEO: i32 = 4101;
+#[cfg(os = "windows")]
+const IP_TTL: i32 = 4;
+#[cfg(os = "windows")]
+const IPV6_UNICAST_HOPS: i32 = 4;
+#[cfg(os = "windows")]
+const IPV6_V6ONLY: i32 = 27;
+#[cfg(os = "windows")]
+const IP_ADD_MEMBERSHIP: i32 = 12;
+#[cfg(os = "windows")]
+const IP_DROP_MEMBERSHIP: i32 = 13;
+#[cfg(os = "windows")]
+const IP_MULTICAST_LOOP: i32 = 11;
+#[cfg(os = "windows")]
+const IP_MULTICAST_TTL: i32 = 10;
+#[cfg(os = "windows")]
+const IPV6_JOIN_GROUP: i32 = 12;
+#[cfg(os = "windows")]
+const IPV6_LEAVE_GROUP: i32 = 13;
+#[cfg(os = "windows")]
+const SOCK_CLOEXEC: i32 = 0;
+/// Windows has no signal for writing to a closed connection.
+#[cfg(os = "windows")]
+const SEND_FLAGS: i32 = 0;
+/// `POLLRDNORM | POLLRDBAND` and `POLLWRNORM`: what `WSAPoll` takes for reading and writing.
+#[cfg(os = "windows")]
+const POLLIN: i16 = 768;
+#[cfg(os = "windows")]
+const POLLOUT: i16 = 16;
+/// `SO_REUSEADDR` on Windows lets another program take a port that is in use; without it a
+/// server that is started again gets its port back all the same.
+#[cfg(os = "windows")]
+const REUSE_LISTENER_ADDRESS: bool = false;
+/// The longest path a Unix socket can have, in bytes.
+#[cfg(os = "windows")]
+const UNIX_PATH_BYTES: usize = 107;
+
+#[cfg(os = "windows")]
+const WSA_FLAG_OVERLAPPED: u32 = 1;
+#[cfg(os = "windows")]
+const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+#[cfg(os = "windows")]
+const WSAEWOULDBLOCK: i32 = 10035;
+
+/// `WSAPOLLFD`: the socket at its full width.
+#[cfg(os = "windows")]
+#[copy]
+struct WsaPollFd {
+    fd: isize,
+    events: i16,
+    revents: i16,
+}
+
+/// Start Winsock, once, before the first call that needs it.
+#[cfg(os = "windows")]
+pub fn startup() {
+    os::winsock_startup();
+}
+
+/// The result of a Winsock call: -1 with the error in `errno` when it failed.
+#[cfg(os = "windows")]
+fn checked(status: i32) -> i32 {
+    if status < 0 {
+        os::last_socket_error();
+        return -1;
+    }
+    status
+}
+
+#[cfg(os = "windows")]
+fn count_of(len: usize) -> i32 {
+    if len > 0x7fffffff { 0x7fffffff } else { len as i32 }
+}
+
+#[cfg(os = "windows")]
+unchecked fn socket(family: i32, kind: i32, protocol: i32) -> i32 {
+    startup();
+    let made = WSASocketW(family, kind, protocol, null(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if made == -1 {
+        os::last_socket_error();
+        return -1;
+    }
+    made as i32
+}
+
+#[cfg(os = "windows")]
+unchecked fn bind(fd: i32, address: *u8, length: u32) -> i32 {
+    checked(ws_bind(fd as isize, address, length as i32))
+}
+
+#[cfg(os = "windows")]
+unchecked fn listen(fd: i32, backlog: i32) -> i32 {
+    checked(ws_listen(fd as isize, backlog))
+}
+
+/// A connect that cannot finish at once says so as Unix does, with `EINPROGRESS`.
+#[cfg(os = "windows")]
+unchecked fn connect(fd: i32, address: *u8, length: u32) -> i32 {
+    if ws_connect(fd as isize, address, length as i32) == 0 {
+        return 0;
+    }
+    if WSAGetLastError() == WSAEWOULDBLOCK {
+        os::set_errno(os::EINPROGRESS);
+        return -1;
+    }
+    os::last_socket_error();
+    -1
+}
+
+#[cfg(os = "windows")]
+unchecked fn accept_raw(fd: i32, address: *u8, length: *u32) -> i32 {
+    let taken = ws_accept(fd as isize, address, length);
+    if taken == -1 {
+        os::last_socket_error();
+        return -1;
+    }
+    taken as i32
+}
+
+#[cfg(os = "windows")]
+unchecked fn send(fd: i32, bytes: *u8, count: usize, flags: i32) -> isize {
+    checked(ws_send(fd as isize, bytes, count_of(count), flags)) as isize
+}
+
+#[cfg(os = "windows")]
+unchecked fn recv(fd: i32, buffer: *u8, count: usize, flags: i32) -> isize {
+    checked(ws_recv(fd as isize, buffer, count_of(count), flags)) as isize
+}
+
+#[cfg(os = "windows")]
+unchecked fn sendto(fd: i32, bytes: *u8, count: usize, flags: i32, address: *u8, length: u32) -> isize {
+    checked(ws_sendto(fd as isize, bytes, count_of(count), flags, address, length as i32)) as isize
+}
+
+#[cfg(os = "windows")]
+unchecked fn recvfrom(fd: i32, buffer: *u8, count: usize, flags: i32, address: *u8, length: *u32) -> isize {
+    checked(ws_recvfrom(fd as isize, buffer, count_of(count), flags, address, length)) as isize
+}
+
+#[cfg(os = "windows")]
+unchecked fn shutdown(fd: i32, how: i32) -> i32 {
+    checked(ws_shutdown(fd as isize, how))
+}
+
+#[cfg(os = "windows")]
+unchecked fn setsockopt(fd: i32, level: i32, option: i32, value: *u8, length: u32) -> i32 {
+    checked(ws_setsockopt(fd as isize, level, option, value, length as i32))
+}
+
+#[cfg(os = "windows")]
+unchecked fn getsockopt(fd: i32, level: i32, option: i32, value: *u8, length: *u32) -> i32 {
+    checked(ws_getsockopt(fd as isize, level, option, value, length))
+}
+
+#[cfg(os = "windows")]
+unchecked fn getsockname(fd: i32, address: *u8, length: *u32) -> i32 {
+    checked(ws_getsockname(fd as isize, address, length))
+}
+
+#[cfg(os = "windows")]
+unchecked fn getpeername(fd: i32, address: *u8, length: *u32) -> i32 {
+    checked(ws_getpeername(fd as isize, address, length))
+}
+
+#[cfg(os = "windows")]
+unchecked fn getaddrinfo(host: *u8, service: *u8, hints: *AddrInfo, found: **AddrInfo) -> i32 {
+    startup();
+    // Windows refuses hints with anything but zeros after their first four numbers, and the
+    // length is a `size_t` there: the padding after the `u32` of `AddrInfo` would count.
+    let mut clean: [u64; 6] = [0; 6];
+    let at = clean.as_mut_slice().ptr() as *i32;
+    if !hints.is_null() {
+        at.write((*hints).flags);
+        at.add(1).write((*hints).family);
+        at.add(2).write((*hints).kind);
+        at.add(3).write((*hints).protocol);
+    }
+    ws_getaddrinfo(host, service, at as *AddrInfo, found)
+}
+
+/// Two connected sockets: Windows has no `socketpair`, so they are the two ends of a
+/// connection on the loopback interface.
+#[cfg(os = "windows")]
+unchecked fn socketpair(family: i32, kind: i32, protocol: i32, ends: *i32) -> i32 {
+    match os::socket_pair() {
+        Ok((first, second)) => {
+            ends.write(first.into_raw());
+            ends.add(1).write(second.into_raw());
+            0
+        }
+        Err(code) => {
+            os::set_errno(code);
+            -1
+        }
+    }
+}
+
+/// `SO_ERROR` gives a Winsock code: as the rest of `core` numbers them.
+#[cfg(os = "windows")]
+fn pending_error(code: i32) -> i32 {
+    os::error_code(code as u32)
+}
+
+/// Own a socket the system made.
+#[cfg(os = "windows")]
+fn socket_fd(raw: i32) -> Fd {
+    Fd::from_socket(raw as isize)
+}
+
+#[cfg(os = "windows")]
+fn family_in(bytes: [u8]) -> i32 {
+    bytes[0] as i32 | ((bytes[1] as i32) << 8)
+}
+
+/// Put the family at the start of an address: Windows has no length there, as Linux has
+/// none.
+#[cfg(os = "windows")]
+fn put_family(bytes: [mut u8], _length: u32, family: i32) {
+    bytes[0] = family as u8;
+    bytes[1] = (family >> 8) as u8;
+}
+
+/// What a new socket of ours is set up with: not inherited by programs this one starts.
+#[cfg(os = "windows")]
+fn prepare_on_macos(socket: &Socket) {
+    let _ = socket.fd.set_cloexec(true);
+}
+
+/// `getaddrinfo` keeps the address after the canonical name on Windows, as on macOS.
+#[cfg(os = "windows")]
+fn address_of(info: &AddrInfo) -> *u8 {
+    info.second
+}
+
+#[cfg(os = "windows")]
+impl Socket {
+    /// Windows takes a time limit on a socket as a number of milliseconds; zero is none.
+    fn set_timeout(&self, option: i32, limit: Option<Duration>) -> Result<(), Error> {
+        let mut millis: u32 = 0;
+        if let Some(d) = limit {
+            if d.is_zero() {
+                return Err(Error::new(ErrorKind::InvalidInput, "a time limit of zero"));
+            }
+            let whole = (d.as_nanos() + 999999) / 1000000;
+            millis = if whole > 0xFFFFFFFE { 0xFFFFFFFE } else { whole as u32 };
+        }
+        let status = unchecked { setsockopt(self.raw(), SOL_SOCKET, option, &mut millis as *u32 as *u8, 4) };
+        if status != 0 {
+            return Err(Error::last("setting a time limit"));
+        }
+        Ok(())
+    }
+}
+
+/// Wait until `fd` is ready for what `events` says, for `limit` at most. `false` when the
+/// time ran out.
+#[cfg(os = "windows")]
+fn wait_for(fd: i32, events: i16, limit: Option<Duration>) -> Result<bool, Error> {
+    let millis = match limit {
+        Some(d) => {
+            let ms = (d.as_nanos() + 999999) / 1000000;
+            if ms > 2147483647 { 2147483647 } else { ms as i32 }
+        }
+        None => -1,
+    };
+    let mut entry = WsaPollFd { fd: fd as isize, events, revents: 0 };
+    let ready = unchecked { WSAPoll(&mut entry as *WsaPollFd, 1, millis) };
+    if ready > 0 {
+        return Ok(true);
+    }
+    if ready == 0 {
+        return Ok(false);
+    }
+    os::last_socket_error();
+    Err(Error::last("waiting on a socket"))
+}

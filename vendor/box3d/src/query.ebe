@@ -1,0 +1,203 @@
+//! Asking the world where things are: ray casts, shape casts, overlap tests, and moving a
+//! character's capsule.
+//!
+//! The functions that take a closure call it for each shape found, while they run, on the
+//! calling thread.
+
+use box3d::sys;
+
+/// Where a ray or a cast shape hit.
+#[copy]
+pub struct RayHit {
+    /// The shape hit.
+    pub shape: Shape,
+    /// The point hit, in the world.
+    pub point: Vec3,
+    /// The surface normal there.
+    pub normal: Vec3,
+    /// How far along the translation the hit is, from 0 to 1.
+    pub fraction: f32,
+    /// The triangle hit, for a mesh or height field; -1 otherwise.
+    pub triangle_index: i32,
+    /// The child hit, for a compound; -1 otherwise.
+    pub child_index: i32,
+    /// The user material id of the surface hit.
+    pub user_material_id: u64,
+}
+
+/// A convex shape to cast or test for overlaps: the hull of `points` (at most
+/// [MAX_SHAPE_CAST_POINTS]), grown by `radius`.
+pub struct ShapeProxy {
+    /// The points, relative to where the proxy is cast from.
+    pub points: Vec<Vec3>,
+    /// How much the hull of the points is grown by.
+    pub radius: f32,
+}
+
+impl ShapeProxy {
+    /// A sphere of `radius` around `center`.
+    pub fn sphere(center: Vec3, radius: f32) -> ShapeProxy {
+        let mut points = Vec::new();
+        points.push(center);
+        ShapeProxy { points, radius }
+    }
+
+    /// A capsule around the segment from `center1` to `center2`.
+    pub fn capsule(center1: Vec3, center2: Vec3, radius: f32) -> ShapeProxy {
+        let mut points = Vec::new();
+        points.push(center1);
+        points.push(center2);
+        ShapeProxy { points, radius }
+    }
+
+    /// A box of half-size `half_extents` around the origin.
+    pub fn cuboid(half_extents: Vec3) -> ShapeProxy {
+        let h = half_extents;
+        let mut points = Vec::new();
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    points.push(Vec3::new(h.x * sx, h.y * sy, h.z * sz));
+                }
+            }
+        }
+        ShapeProxy { points, radius: 0.0 }
+    }
+
+    fn to_c(&self) -> sys::b3ShapeProxy {
+        sys::b3ShapeProxy { points: self.points.as_ptr() as *sys::b3Vec3, count: self.points.len() as i32, radius: self.radius }
+    }
+}
+
+/// A plane a character's capsule pushes against, which [World::collide_mover] finds.
+#[copy]
+pub struct MoverPlane {
+    /// The shape the plane is on.
+    pub shape: Shape,
+    /// The plane, facing the capsule.
+    pub plane: Plane,
+    /// The closest point on the shape.
+    pub point: Vec3,
+}
+
+fn cast_result(shape: sys::b3ShapeId, point: sys::b3Vec3, normal: sys::b3Vec3, fraction: f32, user_material_id: u64, triangle_index: i32, child_index: i32, context: *u8) -> f32 {
+    let hit = RayHit {
+        shape: Shape { id: shape },
+        point: Vec3::from_c(point),
+        normal: Vec3::from_c(normal),
+        fraction,
+        triangle_index,
+        child_index,
+        user_material_id,
+    };
+    unchecked { (*(context as *|RayHit| -> f32))(hit) }
+}
+
+fn overlap_result(shape: sys::b3ShapeId, context: *u8) -> bool {
+    unchecked { (*(context as *|Shape| -> bool))(Shape { id: shape }) }
+}
+
+fn accept_all(_shape: sys::b3ShapeId, _context: *u8) -> bool {
+    true
+}
+
+fn plane_results(shape: sys::b3ShapeId, planes: *sys::b3PlaneResult, count: i32, context: *u8) -> bool {
+    unchecked {
+        let out = context as *Vec<MoverPlane>;
+        let mut i = 0;
+        while i < count {
+            let p = planes.add(i as usize).read();
+            (*out).push(MoverPlane { shape: Shape { id: shape }, plane: Plane::from_c(p.plane), point: Vec3::from_c(p.point) });
+            i += 1;
+        }
+    }
+    true
+}
+
+impl World {
+    /// The closest shape a ray from `origin` along `translation` hits, if any.
+    pub fn cast_ray_closest(self, origin: Vec3, translation: Vec3, filter: QueryFilter) -> Option<RayHit> {
+        let r = unchecked { sys::b3World_CastRayClosest(self.id, origin.to_c(), translation.to_c(), filter.to_c()) };
+        if !r.hit {
+            return None;
+        }
+        Some(RayHit {
+                shape: Shape { id: r.shapeId },
+                point: Vec3::from_c(r.point),
+                normal: Vec3::from_c(r.normal),
+                fraction: r.fraction,
+                triangle_index: r.triangleIndex,
+                child_index: r.childIndex,
+                user_material_id: r.userMaterialId,
+            })
+    }
+
+    /// Cast a ray from `origin` along `translation`, calling `hit` for the shapes it hits, in
+    /// no particular order. `hit` returns what to do next: -1 to ignore this hit, 0 to stop,
+    /// the hit's fraction to look only for closer hits, 1 to go on.
+    pub fn cast_ray(self, origin: Vec3, translation: Vec3, filter: QueryFilter, hit: |RayHit| -> f32) {
+        let mut hit = hit;
+        unchecked {
+            sys::b3World_CastRay(self.id, origin.to_c(), translation.to_c(), filter.to_c(), cast_result, &mut hit as *|RayHit| -> f32 as *u8);
+        }
+    }
+
+    /// Every shape a ray from `origin` along `translation` hits, closest first.
+    pub fn cast_ray_all(self, origin: Vec3, translation: Vec3, filter: QueryFilter) -> Vec<RayHit> {
+        let mut hits: Vec<RayHit> = Vec::new();
+        let slot = &mut hits;
+        self.cast_ray(origin, translation, filter, |hit| {
+                slot.push(hit);
+                1.0
+            });
+        hits.sort_by_key(|h| h.fraction);
+        hits
+    }
+
+    /// Call `found` for each shape whose bounding box overlaps `aabb`; it returns false to
+    /// stop.
+    pub fn overlap_aabb(self, aabb: AABB, filter: QueryFilter, found: |Shape| -> bool) {
+        let mut found = found;
+        unchecked {
+            sys::b3World_OverlapAABB(self.id, aabb.to_c(), filter.to_c(), overlap_result, &mut found as *|Shape| -> bool as *u8);
+        }
+    }
+
+    /// Call `found` for each shape that overlaps `proxy` placed at `origin`; it returns false
+    /// to stop.
+    pub fn overlap_shape(self, proxy: &ShapeProxy, origin: Vec3, filter: QueryFilter, found: |Shape| -> bool) {
+        let mut found = found;
+        let p = proxy.to_c();
+        unchecked {
+            sys::b3World_OverlapShape(self.id, origin.to_c(), &p as *sys::b3ShapeProxy, filter.to_c(), overlap_result, &mut found as *|Shape| -> bool as *u8);
+        }
+    }
+
+    /// Sweep `proxy` from `origin` along `translation`, calling `hit` as [World::cast_ray]
+    /// does.
+    pub fn cast_shape(self, proxy: &ShapeProxy, origin: Vec3, translation: Vec3, filter: QueryFilter, hit: |RayHit| -> f32) {
+        let mut hit = hit;
+        let p = proxy.to_c();
+        unchecked {
+            sys::b3World_CastShape(self.id, origin.to_c(), &p as *sys::b3ShapeProxy, translation.to_c(), filter.to_c(), cast_result, &mut hit as *|RayHit| -> f32 as *u8);
+        }
+    }
+
+    /// How far, from 0 to 1, a character's capsule (`mover`, relative to `origin`) can move
+    /// along `translation` before it touches something.
+    pub fn cast_mover(self, origin: Vec3, mover: Capsule, translation: Vec3, filter: QueryFilter) -> f32 {
+        let c = mover.to_c();
+        unchecked { sys::b3World_CastMover(self.id, origin.to_c(), &c as *sys::b3Capsule, translation.to_c(), filter.to_c(), accept_all, null::<u8>()) }
+    }
+
+    /// The planes a character's capsule (`mover`, relative to `origin`) touches, to slide it
+    /// along them.
+    pub fn collide_mover(self, origin: Vec3, mover: Capsule, filter: QueryFilter) -> Vec<MoverPlane> {
+        let c = mover.to_c();
+        let mut planes: Vec<MoverPlane> = Vec::new();
+        unchecked {
+            sys::b3World_CollideMover(self.id, origin.to_c(), &c as *sys::b3Capsule, filter.to_c(), plane_results, &mut planes as *Vec<MoverPlane> as *u8);
+        }
+        planes
+    }
+}

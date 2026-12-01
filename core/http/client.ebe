@@ -1,0 +1,413 @@
+//! Asking servers: a [Client] that connects, sends requests, follows redirects and keeps
+//! connections for the next request, and [get] for a single request. What a connection is
+//! made of is up to a [Connector]: the client's own speaks plain TCP.
+
+use core::io;
+use core::io::{BufReader, ErrorKind, Read, Write};
+use core::net::TcpStream;
+use core::sync::Mutex;
+use core::time::Duration;
+use core::url::Url;
+
+/// A connection that HTTP can go over: a `TcpStream`, or an encrypted stream that wraps
+/// one.
+pub trait Stream: Read + Write + Send {
+    /// Give up on a read or write that takes longer than `limit`.
+    fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error>;
+}
+
+impl Stream for TcpStream {
+    fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error> {
+        self.set_timeout(limit)
+    }
+}
+
+/// What opens the connection for a URL. The client's own connects over TCP and knows
+/// `http` and `ws`; `vendor/tls` gives one that knows `https` and `wss` too.
+pub trait Connector: Send + Sync {
+    /// A connection to the host and port of `url`, made within `limit` when there is one.
+    /// A scheme the connector cannot speak is `ErrorKind::Unsupported`.
+    fn connect(&self, url: &Url, limit: Option<Duration>) -> Result<Box<dyn Stream>, io::Error>;
+}
+
+/// Connects over TCP, without encryption.
+pub struct TcpConnector {}
+
+impl Connector for TcpConnector {
+    fn connect(&self, url: &Url, limit: Option<Duration>) -> Result<Box<dyn Stream>, io::Error> {
+        let scheme = url.scheme();
+        if scheme != "http" && scheme != "ws" {
+            let detail = format("{} needs a connector that speaks TLS, such as `tls::https()` of vendor/tls", scheme);
+            return Err(io::Error::new(ErrorKind::Unsupported, detail.as_str()));
+        }
+        let stream: Box<dyn Stream> = Box::new(connect_tcp(url, limit)?);
+        Ok(stream)
+    }
+}
+
+/// A TCP connection to the host and port of `url`, with Nagle's algorithm off: requests
+/// are written whole.
+pub fn connect_tcp(url: &Url, limit: Option<Duration>) -> Result<TcpStream, io::Error> {
+    let port = match url.port_or_default() {
+        Some(port) => port,
+        None => return Err(io::Error::new(ErrorKind::InvalidInput, format("{}: no port", url).as_str())),
+    };
+    let stream = match limit {
+        Some(limit) => TcpStream::connect_timeout(url.host(), port, limit)?,
+        None => TcpStream::connect(url.host(), port)?,
+    };
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// The connection of a client, whatever is under it.
+pub struct Connection {
+    stream: Box<dyn Stream>,
+}
+
+impl Connection {
+    /// The connection over `stream`, which it takes.
+    pub fn new(stream: Box<dyn Stream>) -> Connection {
+        Connection { stream }
+    }
+
+    /// Give up on a read or write that takes longer than `limit`.
+    pub fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error> {
+        self.stream.set_io_timeout(limit)
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, io::Error> {
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), io::Error> {
+        self.stream.flush()
+    }
+}
+
+/// A connection kept for the next request to the same place.
+struct Idle {
+    key: String,
+    connection: BufReader<Connection>,
+}
+
+/// Sends requests and gives their responses. It follows redirects, and keeps a connection
+/// to each server open for the next request.
+///
+/// ```
+/// let client = Client::new().timeout(Some(Duration::from_secs(10)));
+/// let page = client.get("http://example.com/")?;
+/// println("{} {}", page.status, page.text_body()?);
+/// ```
+pub struct Client {
+    connector: Box<dyn Connector>,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    max_redirects: usize,
+    limits: Limits,
+    user_agent: String,
+    idle: Mutex<Vec<Idle>>,
+}
+
+/// A response whose body is still to be read from the connection: for bodies too large to
+/// hold, or to show as they arrive. It is a `Read` of the body.
+pub struct Streaming {
+    /// The status code: 200, 404, ...
+    pub status: u16,
+    /// The words after the status, such as `Not Found`.
+    pub reason: String,
+    /// The headers of the response.
+    pub headers: Headers,
+    /// The URL that answered, after any redirects.
+    pub url: Url,
+    body: BodyReader<BufReader<Connection>>,
+}
+
+impl Read for Streaming {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        self.body.read(buffer)
+    }
+}
+
+impl Streaming {
+    /// The rest of the body, `limit` bytes at most.
+    pub fn read_all(&mut self, limit: u64) -> Result<Vec<u8>, Error> {
+        read_body(&mut self.body, limit)
+    }
+}
+
+/// What one exchange gives: the head of the response and the body still to read.
+struct Exchange {
+    head: ResponseHead,
+    body: BodyReader<BufReader<Connection>>,
+    /// Whether the connection may carry another request once the body is read.
+    keep: bool,
+}
+
+/// Send one request with the default client and read its response.
+///
+/// ```
+/// let page = http::get("http://example.com/")?;
+/// ```
+pub fn get(url: str) -> Result<Response, Error> {
+    Client::new().get(url)
+}
+
+impl Client {
+    /// A client over TCP, with time limits of 30 seconds for each read and 10 for each
+    /// connection, which follows up to 5 redirects.
+    pub fn new() -> Client {
+        Client {
+            connector: Box::new(TcpConnector {}),
+            timeout: Some(Duration::from_secs(30)),
+            connect_timeout: Some(Duration::from_secs(10)),
+            max_redirects: 5,
+            limits: Limits::standard(),
+            user_agent: String::from("ebe"),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The client, opening connections with `connector`.
+    pub fn connector<C: Connector>(self, connector: C) -> Client {
+        let mut client = self;
+        client.connector = Box::new(connector);
+        client
+    }
+
+    /// The client, with a limit for each read and write; `None` waits for as long as it
+    /// takes.
+    pub fn timeout(self, limit: Option<Duration>) -> Client {
+        let mut client = self;
+        client.timeout = limit;
+        client
+    }
+
+    /// The client, with a limit for making each connection; `None` waits for as long as
+    /// it takes.
+    pub fn connect_timeout(self, limit: Option<Duration>) -> Client {
+        let mut client = self;
+        client.connect_timeout = limit;
+        client
+    }
+
+    /// The client, following `count` redirects at most; zero gives redirects back as they
+    /// are.
+    pub fn max_redirects(self, count: usize) -> Client {
+        let mut client = self;
+        client.max_redirects = count;
+        client
+    }
+
+    /// The client, with other limits on the size of what it reads.
+    pub fn limits(self, limits: Limits) -> Client {
+        let mut client = self;
+        client.limits = limits;
+        client
+    }
+
+    /// The client, sending `name` as its `User-Agent` (`ebe` at first) where a request
+    /// has none.
+    pub fn user_agent(self, name: str) -> Client {
+        let mut client = self;
+        client.user_agent = String::from(name);
+        client
+    }
+
+    /// Send a `GET` request for `url`, follow redirects, and read the whole response.
+    pub fn get(&self, url: str) -> Result<Response, Error> {
+        self.send(Request::get(url)?)
+    }
+
+    /// Send `request`, follow redirects, and read the whole response.
+    pub fn send(&self, request: Request) -> Result<Response, Error> {
+        let (exchange, url) = self.follow(request)?;
+        let Exchange { head, body, keep } = exchange;
+        let mut body = body;
+        let bytes = read_body(&mut body, self.limits.body_bytes)?;
+        if keep && body.is_done() {
+            self.keep(body.into_inner(), key_of(&url));
+        }
+        let ResponseHead { minor_version: _, status, reason, headers } = head;
+        Ok(Response { status, reason, headers, body: bytes })
+    }
+
+    /// Send `request`, follow redirects, and give the response with its body still to read.
+    pub fn open(&self, request: Request) -> Result<Streaming, Error> {
+        let (exchange, url) = self.follow(request)?;
+        let Exchange { head, body, keep: _ } = exchange;
+        let ResponseHead { minor_version: _, status, reason, headers } = head;
+        Ok(Streaming { status, reason, headers, url, body })
+    }
+
+    fn follow(&self, request: Request) -> Result<(Exchange, Url), Error> {
+        let mut request = request;
+        let mut count = 0;
+        loop {
+            let exchange = self.exchange(&request)?;
+            let status = exchange.head.status;
+            let redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+            let location = match exchange.head.headers.get("Location") {
+                Some(location) => String::from(location),
+                None => String::new(),
+            };
+            if !redirect || self.max_redirects == 0 || location.is_empty() {
+                let Request { method: _, url, headers: _, body: _ } = request;
+                return Ok((exchange, url));
+            }
+            if count == self.max_redirects {
+                return Err(Error::TooManyRedirects(count + 1));
+            }
+            count += 1;
+            let next = match request.url.join(location.as_str()) {
+                Ok(next) => next,
+                Err(e) => return Err(bad_url(e)),
+            };
+            let get_now = (status == 301 || status == 302 || status == 303) && match request.method {
+                Method::Get | Method::Head => false,
+                _ => true,
+            };
+            if get_now {
+                request.method = Method::Get;
+                request.body.clear();
+                request.headers.remove("Content-Type");
+                request.headers.remove("Content-Length");
+            }
+            if next.host() != request.url.host() || next.port_or_default() != request.url.port_or_default() {
+                // credentials are for the server they were meant for
+                request.headers.remove("Authorization");
+                request.headers.remove("Cookie");
+            }
+            request.headers.remove("Host");
+            request.url = next;
+        }
+    }
+
+    fn exchange(&self, request: &Request) -> Result<Exchange, Error> {
+        let key = key_of(&request.url);
+        let head_bytes = request_bytes(request, self.user_agent.as_str());
+        // a kept connection may have been closed by the server meanwhile: one more try on
+        // a new one, when the request may be sent twice
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (mut connection, reused) = match self.take(key.as_str()) {
+                Some(connection) => (connection, true),
+                None => (self.open_connection(&request.url)?, false),
+            };
+            let retry = reused && attempt == 1 && request.method.is_idempotent();
+            if let Err(e) = connection.write_all(head_bytes.as_slice()) {
+                if retry {
+                    continue;
+                }
+                return Err(Error::Io(e));
+            }
+            let head = match read_final_head(&mut connection, self.limits) {
+                Ok(head) => head,
+                Err(e) => {
+                    if retry {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            let framing = response_framing(&request.method, head.status, &head.headers)?;
+            let until_close = match framing {
+                Framing::UntilClose => true,
+                _ => false,
+            };
+            let keep = head.minor_version == 1 && !until_close && !head.headers.has_token("Connection", "close") && !request.headers.has_token("Connection", "close");
+            return Ok(Exchange { head, body: BodyReader::new(connection, framing), keep });
+        }
+    }
+
+    fn open_connection(&self, url: &Url) -> Result<BufReader<Connection>, Error> {
+        let stream = match self.connector.connect(url, self.connect_timeout) {
+            Ok(stream) => stream,
+            Err(e) => {
+                if e.kind == ErrorKind::Unsupported {
+                    return Err(Error::Unsupported(e.detail.clone()));
+                }
+                return Err(Error::Io(e));
+            }
+        };
+        let connection = Connection::new(stream);
+        if let Err(e) = connection.set_io_timeout(self.timeout) {
+            return Err(Error::Io(e));
+        }
+        Ok(BufReader::new(connection))
+    }
+
+    fn take(&self, key: str) -> Option<BufReader<Connection>> {
+        let mut idle = self.idle.lock();
+        let mut i = 0;
+        while i < idle.len() {
+            if idle[i].key.as_str() == key {
+                let Idle { key: _, connection } = idle.swap_remove(i);
+                return Some(connection);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn keep(&self, connection: BufReader<Connection>, key: String) {
+        let mut idle = self.idle.lock();
+        // one connection for each server
+        let same = key.clone();
+        idle.retain(|entry| entry.key != same);
+        idle.push(Idle { key, connection });
+    }
+}
+
+/// Where a connection goes: scheme, host and port.
+fn key_of(url: &Url) -> String {
+    format("{}://{}:{}", url.scheme(), url.host(), url.port_or_default().unwrap_or(0))
+}
+
+/// The head and body of `request` as they go on the wire.
+fn request_bytes(request: &Request, user_agent: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(request.method.as_str().bytes());
+    out.push(b' ');
+    out.extend_from_slice(request.url.request_target().as_str().bytes());
+    out.extend_from_slice(" HTTP/1.1\r\n".bytes());
+    if !request.headers.contains("Host") {
+        out.extend_from_slice(format("Host: {}\r\n", request.url.host_header()).as_str().bytes());
+    }
+    if !request.headers.contains("User-Agent") {
+        out.extend_from_slice(format("User-Agent: {}\r\n", user_agent).as_str().bytes());
+    }
+    if !request.headers.contains("Accept") {
+        out.extend_from_slice("Accept: */*\r\n".bytes());
+    }
+    let sends_body = match request.method {
+        Method::Post | Method::Put | Method::Patch => true,
+        _ => !request.body.is_empty(),
+    };
+    if sends_body && !request.headers.contains("Content-Length") && !request.headers.contains("Transfer-Encoding") {
+        out.extend_from_slice(format("Content-Length: {}\r\n", request.body.len()).as_str().bytes());
+    }
+    request.headers.write_to(&mut out);
+    out.extend_from_slice("\r\n".bytes());
+    out.extend_from_slice(request.body.as_slice());
+    out
+}
+
+/// The head of the final response: informational ones (`100 Continue`) are passed over.
+fn read_final_head(connection: &mut BufReader<Connection>, limits: Limits) -> Result<ResponseHead, Error> {
+    loop {
+        let head = read_response_head(connection, limits)?;
+        if head.status >= 200 || head.status == 101 {
+            return Ok(head);
+        }
+    }
+}

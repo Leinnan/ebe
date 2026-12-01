@@ -1,0 +1,79 @@
+// Tests of readers and writers: files, cursors and byte vectors behind the same traits, and
+// the errors they report. (They live here rather than in `core::io` as they need files, and
+// `core::fs` uses `core::io`.)
+
+use core::env;
+use core::io;
+use core::io::{BufRead, BufReader, BufWriter, Cursor, Error, ErrorKind, Read, Write};
+
+/// Works for any reader: a file, a cursor, a socket.
+fn count_lines<R: BufRead>(input: &mut R) -> Result<i32, Error> {
+    let mut n = 0;
+    while let Some(_) = input.read_line()? {
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn greet(out: &mut dyn Write, name: str) -> Result<(), Error> {
+    out.write_str(format("hello {}\n", name).as_str())
+}
+
+#[test]
+fn readers_and_writers_share_traits() -> Result<(), Error> {
+    // the paths in the errors are the relative ones the test gave
+    let scratch = TempDir::new("ebe-rw-")?;
+    env::set_current_dir(scratch.path())?;
+    {
+        let mut out = BufWriter::new(File::create("lines.txt")?);
+        out.write_str("one\n")?;
+        greet(&mut out, "file")?;
+        assert_eq(out.buffered().len(), 15);
+    }
+    let mut file = BufReader::new(File::open("lines.txt")?);
+    assert_eq(count_lines(&mut file)?, 2);
+    assert_eq(count_lines(&mut Cursor::from_str("a\r\nb\n\nc"))?, 4);
+
+    let mut memory: Vec<u8> = Vec::new();
+    greet(&mut memory, "memory")?;
+    let mut source = Cursor::from_str("copied");
+    assert_eq(io::copy(&mut source, &mut memory)?, 6);
+    assert_eq(String::from_utf8(memory.as_slice()).unwrap(), "hello memory\ncopied");
+
+    let mut four: [u8; 4] = [0; 4];
+    let mut short = Cursor::from_str("ab");
+    let failed = short.read_exact(four.as_mut_slice()).err().unwrap();
+    assert(failed.kind == ErrorKind::UnexpectedEof);
+    assert_eq(format("{}", failed), "unexpected end");
+    let mut exact = Cursor::from_str("abcdef");
+    exact.read_exact(four.as_mut_slice())?;
+    assert_eq(four.as_slice(), "abcd".bytes());
+    assert_eq(exact.position(), 4);
+
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut pieces = Cursor::from_str("key=value;next");
+    pieces.read_until(b';', &mut bytes)?;
+    assert_eq(String::from_utf8(bytes.as_slice()).unwrap(), "key=value;");
+
+    let missing = File::open("no/such/file").err().unwrap();
+    assert_eq(format("{}", missing), "no/such/file: not found");
+    assert(missing.is(ErrorKind::NotFound));
+    assert_ne(missing.code, 0);
+    let bad = read_to_string("lines\0.txt").err().unwrap();
+    assert(bad.kind == ErrorKind::InvalidInput);
+    let invalid: [u8; 2] = [0xFF, 0x41];
+    write("binary", invalid.as_slice())?;
+    let wrong = read_to_string("binary").err().unwrap();
+    assert_eq(format("{}", wrong), "binary: not UTF-8 at byte 0: invalid data");
+    assert_eq(format("{}", Error::new(ErrorKind::TimedOut, "example.com:80")), "example.com:80: timed out");
+    assert_eq(format("{}", Error::from_code(9999, "thing")), "thing: failed (error 9999)");
+
+    let file = File::open("lines.txt")?;
+    let raw = file.into_raw();
+    assert(raw > 2);
+    let mut back = BufReader::new(File::open("lines.txt")?);
+    assert_eq(back.read_line()?, Some(String::from("one")));
+    assert_eq(back.buffered().len(), 11);
+    assert_eq(format("{}", back.get_ref().path()), "lines.txt");
+    Ok(())
+}

@@ -1,0 +1,167 @@
+//! docs/language/, "Networking" and "URLs and HTTP", over connections to this machine.
+
+use core::io;
+use core::io::{BufRead, BufReader, ErrorKind, Event, Interest, Poller, Read, Write};
+use core::net::{Shutdown, TcpListener, TcpStream};
+use core::thread;
+use core::thread::Pool;
+use core::http;
+use core::http::{Client, Request, Response, Server};
+use core::http::ws;
+use core::http::ws::Message;
+use core::url::Url;
+
+fn serve(client: TcpStream) -> Result<(), io::Error> {
+    let mut client = BufReader::new(client);
+    while let Some(line) = client.read_line()? {
+        client.write_str(format("you said {}\n", line).as_str())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn documented_networking() -> Result<(), io::Error> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.port();
+    let server = thread::spawn_with(listener, |listener| {
+            let pool = Pool::new(2);
+            for _ in 0..2 {
+                if let Ok(client) = listener.accept() {
+                    pool.run_with(client, |client| {
+                            let _ = serve(client);
+                        });
+                }
+            }
+        });
+    let mut replies: Vec<String> = Vec::new();
+    for word in 0..2 {
+        let mut client = TcpStream::connect("127.0.0.1", port)?;
+        client.write_str(format("hello {}\n", word).as_str())?;
+        client.shutdown(Shutdown::Write)?;
+        replies.push(String::from(client.read_to_string()?.trim()));
+    }
+    server.join();
+    assert_eq(format("{}", replies), "[you said hello 0, you said hello 1]");
+    Ok(())
+}
+
+#[test]
+fn documented_many_connections_on_one_thread() -> Result<(), io::Error> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.port();
+    let asking = thread::spawn(|| {
+            let mut said = String::new();
+            for word in ["one", "two", "three"] {
+                let mut c = TcpStream::connect("127.0.0.1", port).unwrap();
+                c.write_str(word).unwrap();
+                c.shutdown(Shutdown::Write).unwrap();
+                said.push_str(c.read_to_string().unwrap().as_str());
+            }
+            said
+        });
+    listener.set_nonblocking(true)?;
+    let poller = Poller::new()?;
+    poller.add(&listener, 0, Interest::readable())?;
+    let mut clients: Vec<Option<TcpStream>> = Vec::new();
+    clients.push(None);
+    let mut events: Vec<Event> = Vec::new();
+    let mut gone = 0;
+    while gone < 3 {
+        poller.wait(&mut events, None)?;
+        for event in events.iter() {
+            if event.key == 0 {
+                let client = listener.accept()?;
+                client.set_nonblocking(true)?;
+                poller.add(&client, clients.len(), Interest::readable())?;
+                clients.push(Some(client));
+            } else if let Some(client) = &mut clients[event.key] {
+                let mut room: [u8; 1024] = [0; 1024];
+                match client.read(room.as_mut_slice()) {
+                    Ok(0) => {
+                        clients[event.key] = None;
+                        gone += 1;
+                    }
+                    Ok(n) => client.write_all(room.as_slice()[0..n])?,
+                    Err(e) => if e.kind != ErrorKind::WouldBlock {
+                        return Err(e);
+                    },
+                }
+            }
+        }
+    }
+    assert_eq(asking.join(), "onetwothree");
+    Ok(())
+}
+
+#[test]
+fn documented_urls_and_http() -> Result<(), http::Error> {
+    let url = Url::parse("https://example.com/docs/intro?lang=en#start").map_err(|e| http::Error::BadUrl(format("{}", e)))?;
+    assert_eq(url.scheme(), "https");
+    assert_eq(url.host(), "example.com");
+    assert_eq(url.port_or_default(), Some(443));
+    assert_eq(url.path(), "/docs/intro");
+    assert_eq(format("{:?}", url.query_value("lang")), "Some(\"en\")");
+    assert_eq(format("{}", url.join("../faq").unwrap()), "https://example.com/faq");
+
+    let server = Server::bind("127.0.0.1", 0)?;
+    let port = server.port();
+    thread::spawn_with(server, |server| {
+            let _ = server.serve(2, |request| {
+                    if request.path() == "/hello" {
+                        let name = request.url.query_value("name").unwrap_or(String::from("you"));
+                        return Response::text(200, format("hello {}", name).as_str());
+                    }
+                    if request.path() == "/notes" {
+                        return Response::new(201);
+                    }
+                    Response::text(404, "nothing here")
+                });
+        }).detach();
+    let page = http::get(format("http://127.0.0.1:{}/hello?name=docs", port).as_str())?;
+    assert_eq(page.status, 200);
+    assert_eq(page.text_body()?, "hello docs");
+    let client = Client::new();
+    let reply = client.send(Request::post(format("http://127.0.0.1:{}/notes", port).as_str())?
+            .header("Content-Type", "text/plain")
+            .body_str("remember the milk"))?;
+    assert_eq(reply.status, 201);
+    Ok(())
+}
+
+#[test]
+fn documented_websocket() -> Result<(), http::Error> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.port();
+    thread::spawn_with(listener, |listener| {
+            loop {
+                let stream = match listener.accept() {
+                    Ok(stream) => stream,
+                    Err(_) => return,
+                };
+                thread::spawn_with(stream, |stream| {
+                        let mut socket = ws::accept(stream).unwrap();
+                        while let Ok(Some(message)) = socket.recv() {
+                            match message {
+                                Message::Text(text) => {
+                                    let _ = socket.send_text(format("echo {}", text).as_str());
+                                }
+                                Message::Binary(bytes) => {
+                                    let _ = socket.send_binary(bytes.as_slice());
+                                }
+                                Message::Close(_, _) => {}
+                            }
+                        }
+                    }).detach();
+            }
+        }).detach();
+    let mut socket = ws::connect(format("ws://127.0.0.1:{}/", port).as_str())?;
+    socket.send_text("docs")?;
+    let mut echoed = String::new();
+    if let Some(Message::Text(text)) = socket.recv()? {
+        echoed = text;
+    }
+    assert_eq(echoed, "echo docs");
+    socket.close(ws::NORMAL, "")?;
+    assert_eq(core::encoding::hex_encode(core::digest::sha256("".bytes()).as_slice()).len(), 64);
+    Ok(())
+}

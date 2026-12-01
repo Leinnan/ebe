@@ -1,0 +1,488 @@
+//! WebSocket (RFC 6455): messages in both directions over one connection, after an HTTP
+//! handshake.
+//!
+//! A client calls [connect] for a `ws:` URL, or [connect_with] and a connector from the
+//! `tls` package in `vendor/` for `wss:`. A server hands a connection it accepted to
+//! [accept], or, when it has read the request head itself to route it, to [accept_head];
+//! [is_upgrade] tells such a request apart. Either way the result is a [WebSocket]:
+//! [Message]s go out with [WebSocket::send_text] and [WebSocket::send_binary] and come in
+//! from [WebSocket::recv], which answers pings by itself, and [WebSocket::close] ends it
+//! with one of the close codes, such as [NORMAL].
+//!
+//! The handshake and its failures are those of [core::http] (an [core::http::Error]); once
+//! the socket is open, reading and writing fail with a [core::io::Error]. A `WebSocket`
+//! works over any stream that is read through a buffer and written, not only over the
+//! connections [core::http] makes. Messages larger than 16 MiB are refused unless
+//! [WebSocket::set_max_message] allows them.
+
+use core::digest;
+use core::encoding;
+use core::http;
+use core::http::{Client, Connection, Connector, Limits, Request, RequestHead, Response, TcpConnector};
+use core::io;
+use core::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use core::rand;
+use core::rand::Rng;
+use core::time::Duration;
+use core::url::Url;
+
+/// What the handshake adds to a key to prove the server read it.
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const CONTINUATION: u8 = 0;
+const TEXT: u8 = 1;
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+/// A close code from RFC 6455: the work is done, and the socket closes as it should.
+pub const NORMAL: u16 = 1000;
+/// A close code: this side goes away, as a server that stops or a page that is left.
+pub const GOING_AWAY: u16 = 1001;
+/// A close code: the other side broke the protocol.
+pub const PROTOCOL_ERROR: u16 = 1002;
+/// A close code: a kind of message this side does not take, such as binary for text only.
+pub const UNSUPPORTED_DATA: u16 = 1003;
+/// What a close without a code reads as.
+pub const NO_STATUS: u16 = 1005;
+/// A close code: a message whose data is not what it should be, such as text that is not
+/// UTF-8.
+pub const INVALID_DATA: u16 = 1007;
+/// A close code: a message that breaks a rule of this side, when no other code fits.
+pub const POLICY_VIOLATION: u16 = 1008;
+/// A close code: a message too large to take.
+pub const TOO_BIG: u16 = 1009;
+/// A close code: this side ran into something it cannot go on from.
+pub const INTERNAL_ERROR: u16 = 1011;
+
+/// A message of a WebSocket.
+pub enum Message {
+    /// A message of UTF-8 text.
+    Text(String),
+    /// A message of bytes.
+    Binary(Vec<u8>),
+    /// The other side closes, with a code and a reason.
+    Close(u16, String),
+}
+
+/// What the server answers to a client's `Sec-WebSocket-Key` in `Sec-WebSocket-Accept`.
+pub fn accept_key(key: str) -> String {
+    let mut text = String::from(key);
+    text.push_str(GUID);
+    encoding::base64_encode(digest::sha1(text.as_str().bytes()).as_slice())
+}
+
+/// Whether a request asks to become a WebSocket.
+pub fn is_upgrade(headers: &http::Headers) -> bool {
+    headers.has_token("Upgrade", "websocket") && headers.has_token("Connection", "upgrade")
+}
+
+/// A WebSocket over the connection `S`. `recv` gives the messages that arrive, and answers
+/// pings by itself; `send_text` and `send_binary` send.
+///
+/// ```
+/// let mut socket = ws::connect("ws://localhost:8080/chat")?;
+/// socket.send_text("hello")?;
+/// while let Some(message) = socket.recv()? {
+///     match message {
+///         Message::Text(text) => println("{}", text),
+///         _ => {}
+///     }
+/// }
+/// ```
+pub struct WebSocket<S> {
+    stream: S,
+    /// A client masks what it sends; a server does not.
+    client: bool,
+    masks: Rng,
+    max_message: usize,
+    sent_close: bool,
+    received_close: bool,
+}
+
+/// Connect to a WebSocket server at a `ws:` URL, over TCP.
+pub fn connect(url: str) -> Result<WebSocket<BufReader<Connection>>, http::Error> {
+    connect_with(url, &TcpConnector {})
+}
+
+/// Connect to a WebSocket server with `connector`: one from `vendor/tls` for `wss:` URLs.
+pub fn connect_with<C: Connector>(text: str, connector: &C) -> Result<WebSocket<BufReader<Connection>>, http::Error> {
+    let url = match Url::parse(text) {
+        Ok(url) => url,
+        Err(e) => return Err(http::Error::BadUrl(format("{}", e))),
+    };
+    if url.scheme() != "ws" && url.scheme() != "wss" {
+        return Err(http::Error::BadUrl(format("{}: not a ws: or wss: URL", url)));
+    }
+    let stream = match connector.connect(&url, Some(Duration::from_secs(30))) {
+        Ok(stream) => stream,
+        Err(e) => {
+            if e.kind == ErrorKind::Unsupported {
+                return Err(http::Error::Unsupported(e.detail.clone()));
+            }
+            return Err(http::Error::Io(e));
+        }
+    };
+    let mut connection = BufReader::new(Connection::new(stream));
+    handshake(&mut connection, &url)?;
+    Ok(WebSocket::new(connection, true))
+}
+
+/// Send the client's half of the handshake on `connection` and check the server's answer.
+pub fn handshake<S: BufRead + Write>(connection: &mut S, url: &Url) -> Result<(), http::Error> {
+    let mut nonce: [u8; 16] = [0; 16];
+    rand::fill_entropy(nonce.as_mut_slice())?;
+    let key = encoding::base64_encode(nonce.as_slice());
+    let request = format(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ebe\r\n\r\n",
+        url.request_target(),
+        url.host_header(),
+        key
+    );
+    connection.write_str(request.as_str())?;
+    let head = http::read_response_head(connection, Limits::standard())?;
+    if head.status != 101 {
+        return Err(http::Error::Malformed(format("the server answered {} {} instead of switching to WebSocket", head.status, head.reason)));
+    }
+    if !head.headers.has_token("Upgrade", "websocket") || !head.headers.has_token("Connection", "upgrade") {
+        return Err(http::Error::Malformed(String::from("the server switched to something other than WebSocket")));
+    }
+    let expected = accept_key(key.as_str());
+    if head.headers.get("Sec-WebSocket-Accept") != Some(expected.as_str()) {
+        return Err(http::Error::Malformed(String::from("the server's Sec-WebSocket-Accept does not match the key")));
+    }
+    Ok(())
+}
+
+/// Read a handshake from a client on a connection just accepted, and answer it: the
+/// connection becomes a WebSocket. A request that is not a handshake is answered with 400.
+pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<BufReader<S>>, http::Error> {
+    let mut connection = BufReader::new(stream);
+    let head = match http::read_request_head(&mut connection, Limits::standard())? {
+        Some(head) => head,
+        None => return Err(http::Error::Malformed(String::from("the connection closed before a handshake"))),
+    };
+    accept_head(connection, &head)
+}
+
+/// Answer a handshake whose head was read already, as a server with its own routing does.
+pub fn accept_head<S: BufRead + Write>(connection: S, head: &RequestHead) -> Result<WebSocket<S>, http::Error> {
+    let mut connection = connection;
+    let key = match head.headers.get("Sec-WebSocket-Key") {
+        Some(key) => String::from(key),
+        None => String::new(),
+    };
+    let get = match head.method {
+        http::Method::Get => true,
+        _ => false,
+    };
+    let fine = get && is_upgrade(&head.headers) && head.headers.get("Sec-WebSocket-Version") == Some("13") && !key.is_empty();
+    if !fine {
+        let refusal = Response::text(400, "not a WebSocket handshake\n").header("Sec-WebSocket-Version", "13");
+        let _ = http::write_response(&mut connection, &refusal, false, false);
+        return Err(http::Error::Malformed(String::from("not a WebSocket handshake")));
+    }
+    let answer = format(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(key.as_str())
+    );
+    connection.write_str(answer.as_str())?;
+    Ok(WebSocket::new(connection, false))
+}
+
+impl<S> WebSocket<S> {
+    /// A WebSocket over a connection whose handshake is done; `client` says which side
+    /// this is.
+    pub fn new(stream: S, client: bool) -> WebSocket<S> {
+        WebSocket { stream, client, masks: Rng::from_entropy(), max_message: 16777216, sent_close: false, received_close: false }
+    }
+
+    /// The largest message `recv` takes; a larger one closes the socket with `TOO_BIG`.
+    /// 16 MiB at first.
+    pub fn set_max_message(&mut self, bytes: usize) {
+        self.max_message = bytes;
+    }
+
+    /// The connection under the socket.
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    /// The connection under the socket, to change. Reading or writing it directly breaks
+    /// the frames of the protocol.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    /// Whether the closing handshake is done, or the connection gone.
+    pub fn is_closed(&self) -> bool {
+        self.received_close
+    }
+}
+
+/// A protocol error: what the other side did wrong.
+fn violation(what: str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, what)
+}
+
+impl<S: BufRead + Write> WebSocket<S> {
+    /// Send `message`, which it takes. A `Close` closes the socket as `close` does.
+    pub fn send(&mut self, message: Message) -> Result<(), io::Error> {
+        match message {
+            Message::Text(text) => self.send_frame(TEXT, text.as_str().bytes()),
+            Message::Binary(bytes) => self.send_frame(BINARY, bytes.as_slice()),
+            Message::Close(code, reason) => self.close(code, reason.as_str()),
+        }
+    }
+
+    /// Send `text` as a text message.
+    pub fn send_text(&mut self, text: str) -> Result<(), io::Error> {
+        self.send_frame(TEXT, text.bytes())
+    }
+
+    /// Send `bytes` as a binary message.
+    pub fn send_binary(&mut self, bytes: [u8]) -> Result<(), io::Error> {
+        self.send_frame(BINARY, bytes)
+    }
+
+    /// Ask the other side to answer; it answers with a pong, which `recv` passes over.
+    pub fn ping(&mut self, payload: [u8]) -> Result<(), io::Error> {
+        if payload.len() > 125 {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "a ping of more than 125 bytes"));
+        }
+        self.send_frame(PING, payload)
+    }
+
+    /// Start closing: say so with `code` and `reason`, then wait for the other side to say
+    /// so too. Messages that come meanwhile are dropped.
+    pub fn close(&mut self, code: u16, reason: str) -> Result<(), io::Error> {
+        if !self.sent_close {
+            self.send_close(code, reason)?;
+        }
+        while !self.received_close {
+            match self.recv() {
+                Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    // the other side may close the connection without its half
+                    if e.kind == ErrorKind::UnexpectedEof || e.kind == ErrorKind::ConnectionReset || e.kind == ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_close(&mut self, code: u16, reason: str) -> Result<(), io::Error> {
+        let mut payload: Vec<u8> = Vec::new();
+        if code != NO_STATUS {
+            payload.push((code >> 8) as u8);
+            payload.push(code as u8);
+            let bytes = reason.bytes();
+            let room = if bytes.len() > 123 { 123 } else { bytes.len() };
+            payload.extend_from_slice(bytes[0..room]);
+        }
+        self.sent_close = true;
+        self.send_frame(CLOSE, payload.as_slice())
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: [u8]) -> Result<(), io::Error> {
+        if self.sent_close && opcode != CLOSE {
+            return Err(io::Error::new(ErrorKind::NotConnected, "the WebSocket is closing"));
+        }
+        let mut frame: Vec<u8> = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | opcode);
+        let mask_bit: u8 = if self.client { 0x80 } else { 0 };
+        let length = payload.len();
+        if length < 126 {
+            frame.push(mask_bit | length as u8);
+        } else if length < 65536 {
+            frame.push(mask_bit | 126);
+            frame.push((length >> 8) as u8);
+            frame.push(length as u8);
+        } else {
+            frame.push(mask_bit | 127);
+            let mut i = 0;
+            while i < 8 {
+                frame.push(((length as u64) >>(56 - 8 * i)) as u8);
+                i += 1;
+            }
+        }
+        if self.client {
+            let key = self.masks.next_u64() as u32;
+            let mask: [u8; 4] = [(key >> 24) as u8, (key >> 16) as u8, (key >> 8) as u8, key as u8];
+            frame.extend_from_slice(mask.as_slice());
+            let mut i = 0;
+            while i < length {
+                frame.push(payload[i] ^ mask[i % 4]);
+                i += 1;
+            }
+        } else {
+            frame.extend_from_slice(payload);
+        }
+        self.stream.write_all(frame.as_slice())?;
+        self.stream.flush()
+    }
+
+    /// The next message, or `None` once the socket is closed. Pings are answered and pongs
+    /// passed over. When the other side breaks the protocol, the socket is closed with the
+    /// code for it and the result is an error of kind `InvalidData`.
+    pub fn recv(&mut self) -> Result<Option<Message>, io::Error> {
+        if self.received_close {
+            return Ok(None);
+        }
+        let mut message: Vec<u8> = Vec::new();
+        let mut kind: u8 = 0;
+        loop {
+            let frame = match self.read_frame() {
+                Ok(frame) => frame,
+                Err(e) => {
+                    if e.kind == ErrorKind::UnexpectedEof && kind == 0 && !self.received_close {
+                        // the connection ended without a closing handshake
+                        self.received_close = true;
+                        return Ok(Some(Message::Close(1006, String::new())));
+                    }
+                    return Err(e);
+                }
+            };
+            let (fin, opcode, payload) = frame;
+            if opcode >= 8 {
+                if !fin || payload.len() > 125 {
+                    return self.fail(PROTOCOL_ERROR, "a control frame that is fragmented or too long");
+                }
+                if opcode == PING {
+                    if !self.sent_close {
+                        self.send_frame(PONG, payload.as_slice())?;
+                    }
+                    continue;
+                }
+                if opcode == PONG {
+                    continue;
+                }
+                if opcode == CLOSE {
+                    return self.closed_by_peer(payload.as_slice());
+                }
+                return self.fail(PROTOCOL_ERROR, "an unknown control frame");
+            }
+            if opcode == CONTINUATION {
+                if kind == 0 {
+                    return self.fail(PROTOCOL_ERROR, "a continuation without a message to continue");
+                }
+            } else if opcode == TEXT || opcode == BINARY {
+                if kind != 0 {
+                    return self.fail(PROTOCOL_ERROR, "a new message in the middle of another");
+                }
+                kind = opcode;
+            } else {
+                return self.fail(PROTOCOL_ERROR, "an unknown frame");
+            }
+            if message.len() + payload.len() > self.max_message {
+                return self.fail(TOO_BIG, "a message larger than the limit");
+            }
+            message.extend_from_slice(payload.as_slice());
+            if fin {
+                if kind == TEXT {
+                    return match String::from_utf8(message.as_slice()) {
+                        Ok(text) => Ok(Some(Message::Text(text))),
+                        Err(_) => self.fail(INVALID_DATA, "a text message that is not UTF-8"),
+                    };
+                }
+                return Ok(Some(Message::Binary(message)));
+            }
+        }
+    }
+
+    /// The other side closes: answer, unless this side began, and report it.
+    fn closed_by_peer(&mut self, payload: [u8]) -> Result<Option<Message>, io::Error> {
+        self.received_close = true;
+        if payload.len() == 1 {
+            return self.fail(PROTOCOL_ERROR, "a close frame with half a code");
+        }
+        let mut code = NO_STATUS;
+        let mut reason = String::new();
+        if payload.len() >= 2 {
+            code = ((payload[0] as u16) << 8) | (payload[1] as u16);
+            let known = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999);
+            if !known {
+                return self.fail(PROTOCOL_ERROR, "a close code that may not be sent");
+            }
+            reason = match String::from_utf8(payload[2..payload.len()]) {
+                Ok(text) => text,
+                Err(_) => return self.fail(INVALID_DATA, "a close reason that is not UTF-8"),
+            };
+        }
+        if !self.sent_close {
+            self.sent_close = true;
+            let echo = if code == NO_STATUS { NORMAL } else { code };
+            let mut answer: Vec<u8> = Vec::new();
+            answer.push((echo >> 8) as u8);
+            answer.push(echo as u8);
+            let _ = self.send_frame(CLOSE, answer.as_slice());
+        }
+        Ok(Some(Message::Close(code, reason)))
+    }
+
+    /// Close because the other side broke the protocol, and say what it did.
+    fn fail(&mut self, code: u16, what: str) -> Result<Option<Message>, io::Error> {
+        if !self.sent_close {
+            let _ = self.send_close(code, what);
+        }
+        self.received_close = true;
+        Err(violation(what))
+    }
+
+    /// One frame: whether it ends its message, its opcode, and its payload, unmasked.
+    fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>), io::Error> {
+        let mut head: [u8; 2] = [0; 2];
+        self.stream.read_exact(head.as_mut_slice())?;
+        let fin = head[0] & 0x80 != 0;
+        if head[0] & 0x70 != 0 {
+            self.fail(PROTOCOL_ERROR, "a frame with reserved bits set")?;
+        }
+        let opcode = head[0] & 0x0F;
+        let masked = head[1] & 0x80 != 0;
+        // a client masks everything it sends, a server nothing
+        if masked == self.client {
+            let what = if self.client { "a masked frame from the server" } else { "an unmasked frame from a client" };
+            self.fail(PROTOCOL_ERROR, what)?;
+        }
+        let mut length = (head[1] & 0x7F) as u64;
+        if length == 126 {
+            let mut more: [u8; 2] = [0; 2];
+            self.stream.read_exact(more.as_mut_slice())?;
+            length = ((more[0] as u64) << 8) | (more[1] as u64);
+        } else if length == 127 {
+            let mut more: [u8; 8] = [0; 8];
+            self.stream.read_exact(more.as_mut_slice())?;
+            length = 0;
+            for b in &more {
+                length = (length << 8) | (*b as u64);
+            }
+        }
+        if length > self.max_message as u64 {
+            self.fail(TOO_BIG, "a frame larger than the limit")?;
+        }
+        let mut mask: [u8; 4] = [0; 4];
+        if masked {
+            self.stream.read_exact(mask.as_mut_slice())?;
+        }
+        let mut payload: Vec<u8> = Vec::with_capacity(length as usize);
+        let mut i: u64 = 0;
+        while i < length {
+            payload.push(0);
+            i += 1;
+        }
+        self.stream.read_exact(payload.as_mut_slice())?;
+        if masked {
+            let mut j = 0;
+            while j < payload.len() {
+                payload[j] = payload[j] ^ mask[j % 4];
+                j += 1;
+            }
+        }
+        Ok((fin, opcode, payload))
+    }
+}

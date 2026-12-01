@@ -1,0 +1,259 @@
+//! Terminals on Windows: the console, through its modes.
+//!
+//! Colours and keys go through the console's virtual terminal mode, in which it reads and
+//! writes the same escape sequences as a Unix terminal. Raw mode keeps the two modes the
+//! console had (input, then output) where Unix keeps a `struct termios`.
+
+use core::env;
+use core::io;
+use core::io::{Error, ErrorKind, Write};
+use core::os;
+use core::os::Fd;
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetConsoleMode(handle: isize, mode: *u32) -> i32;
+    fn SetConsoleMode(handle: isize, mode: u32) -> i32;
+    fn GetConsoleScreenBufferInfo(handle: isize, info: *u8) -> i32;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+}
+
+#[cfg(os = "windows")]
+const ENABLE_PROCESSED_INPUT: u32 = 1;
+#[cfg(os = "windows")]
+const ENABLE_LINE_INPUT: u32 = 2;
+#[cfg(os = "windows")]
+const ENABLE_ECHO_INPUT: u32 = 4;
+#[cfg(os = "windows")]
+const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+#[cfg(os = "windows")]
+const ENABLE_PROCESSED_OUTPUT: u32 = 1;
+#[cfg(os = "windows")]
+const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
+
+/// The handle behind a stream number: 0, 1 and 2 are the standard streams, anything else
+/// a handle as `AsFd` gives it.
+#[cfg(os = "windows")]
+fn handle_of(fd: i32) -> isize {
+    if fd >= 0 && fd <= 2 { os::std_handle(fd) } else { fd as isize }
+}
+
+/// Whether the stream is a console.
+#[cfg(os = "windows")]
+unchecked fn isatty(fd: i32) -> i32 {
+    if os::is_console(handle_of(fd)) { 1 } else { 0 }
+}
+
+/// The size of the console behind `fd`: the part of its buffer the window shows.
+#[cfg(os = "windows")]
+pub fn size_of_fd(fd: i32) -> Option<Size> {
+    // CONSOLE_SCREEN_BUFFER_INFO: the window is four 16-bit numbers at 10
+    let mut info: [u8; 22] = [0; 22];
+    if unchecked { GetConsoleScreenBufferInfo(handle_of(fd), info.as_mut_slice().ptr()) } == 0 {
+        return None;
+    }
+    let at = |i: usize| (info[i] as i32 | ((info[i + 1] as i32) << 8)) as i16 as i32;
+    let cols = at(14) - at(10) + 1;
+    let rows = at(16) - at(12) + 1;
+    if cols <= 0 || rows <= 0 {
+        return None;
+    }
+    Some(Size { cols: cols as u16, rows: rows as u16 })
+}
+
+/// Turn on the console's handling of escape sequences for a standard stream; whether it
+/// handles them.
+#[cfg(os = "windows")]
+fn enable_escapes(fd: i32) -> bool {
+    let handle = os::std_handle(fd);
+    let mut mode: u32 = 0;
+    if unchecked { GetConsoleMode(handle, &mut mode as *u32) } == 0 {
+        return false;
+    }
+    if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+        return true;
+    }
+    unchecked { SetConsoleMode(handle, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+}
+
+/// Whether text written to `stream` should have colours, as on Unix; a console gets them
+/// once it has been set to handle escape sequences.
+#[cfg(os = "windows")]
+pub fn colors_enabled(stream: Stream) -> bool {
+    if let Some(value) = env::var("NO_COLOR") {
+        if !value.is_empty() {
+            return false;
+        }
+    }
+    if let Some(value) = env::var("CLICOLOR_FORCE") {
+        if !value.is_empty() && value.as_str() != "0" {
+            return true;
+        }
+    }
+    if let Some(term) = env::var("TERM") {
+        if term.as_str() == "dumb" {
+            return false;
+        }
+    }
+    match stream {
+        Stream::Stdout => enable_escapes(1),
+        Stream::Stderr => enable_escapes(2),
+    }
+}
+
+// Raw mode.
+
+/// The modes of the console behind `fd` and of standard output, in the room of a
+/// `struct termios`.
+#[cfg(os = "windows")]
+fn get_settings(fd: i32) -> Result<[u8; TERMIOS_ROOM], Error> {
+    let mut input: u32 = 0;
+    if unchecked { GetConsoleMode(handle_of(fd), &mut input as *u32) } == 0 {
+        return Err(not_a_console(fd));
+    }
+    let mut output: u32 = 0;
+    unchecked {
+        GetConsoleMode(os::std_handle(1), &mut output as *u32);
+    }
+    let mut settings: [u8; TERMIOS_ROOM] = [0; TERMIOS_ROOM];
+    put_mode(settings.as_mut_slice(), 0, input);
+    put_mode(settings.as_mut_slice(), 4, output);
+    Ok(settings)
+}
+
+#[cfg(os = "windows")]
+fn not_a_console(fd: i32) -> Error {
+    let name = match fd {
+        0 => "<stdin>",
+        1 => "<stdout>",
+        2 => "<stderr>",
+        _ => "terminal",
+    };
+    Error::new(ErrorKind::Unsupported, format("{}: not a terminal", name).as_str())
+}
+
+#[cfg(os = "windows")]
+fn put_mode(settings: [mut u8], at: usize, mode: u32) {
+    let mut i = 0;
+    while i < 4 {
+        settings[at + i] = ((mode >>(8 * i as u32)) & 255) as u8;
+        i += 1;
+    }
+}
+
+#[cfg(os = "windows")]
+fn mode_at(settings: [u8], at: usize) -> u32 {
+    settings[at] as u32 | ((settings[at + 1] as u32) << 8) | ((settings[at + 2] as u32) << 16) | ((settings[at + 3] as u32) << 24)
+}
+
+#[cfg(os = "windows")]
+fn set_settings(fd: i32, when: i32, settings: [u8]) -> Result<(), Error> {
+    if unchecked { SetConsoleMode(handle_of(fd), mode_at(settings, 0)) } == 0 {
+        return Err(not_a_console(fd));
+    }
+    let output = mode_at(settings, 4);
+    if output != 0 {
+        unchecked {
+            SetConsoleMode(os::std_handle(1), output);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(os = "windows")]
+impl RawMode {
+    /// Raw mode for the console behind `fd`: keys come as they are pressed, as the escape
+    /// sequences a Unix terminal sends, without being shown, and Ctrl-C is a key.
+    pub fn enable_fd(fd: i32) -> Result<RawMode, Error> {
+        let saved = get_settings(fd)?;
+        let mut raw = saved;
+        let input = mode_at(saved.as_slice(), 0);
+        let quiet = (input & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        put_mode(raw.as_mut_slice(), 0, quiet);
+        let output = mode_at(saved.as_slice(), 4);
+        if output != 0 {
+            put_mode(raw.as_mut_slice(), 4, output | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        core::flush_stdout();
+        set_settings(fd, TCSAFLUSH, raw.as_slice())?;
+        Ok(RawMode { fd, saved })
+    }
+}
+
+#[cfg(os = "windows")]
+impl Keys {
+    /// The keys read from the console behind `fd`, through a handle of its own.
+    pub fn from_fd(fd: i32) -> Keys {
+        let fd = match os::duplicate_handle(handle_of(fd)) {
+            Ok(handle) => Fd::from_handle(handle),
+            Err(_) => Fd::from_raw(-1),
+        };
+        Keys { fd, pending: Vec::new() }
+    }
+
+    /// Read what has arrived, waiting at most `millis` (-1: for ever) for something.
+    fn fill(&mut self, millis: i32) -> Result<bool, Error> {
+        let wait = if millis < 0 { 0xFFFFFFFF } else { millis as u32 };
+        // WAIT_OBJECT_0: the console has input
+        if unchecked { WaitForSingleObject(self.fd.handle(), wait) } != 0 {
+            return Ok(false);
+        }
+        let mut chunk: [u8; 64] = [0; 64];
+        let count = match self.fd.read(chunk.as_mut_slice()) {
+            Ok(count) => count,
+            Err(code) => return Err(Error::from_code(code, "<stdin>")),
+        };
+        if count == 0 {
+            if self.pending.is_empty() {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "<stdin>"));
+            }
+            return Ok(false);
+        }
+        self.pending.extend_from_slice(chunk.as_slice()[0..count]);
+        Ok(true)
+    }
+}
+
+/// Print `question` to standard error and read a line from standard input without showing
+/// what is typed, as for a password.
+#[cfg(os = "windows")]
+pub fn read_password(question: str) -> Result<String, Error> {
+    let mut err = io::stderr();
+    let saved = match get_settings(0) {
+        Ok(settings) => Some(settings),
+        Err(_) => None,
+    };
+    if let Some(settings) = saved {
+        let mut quiet = settings;
+        let input = mode_at(quiet.as_slice(), 0);
+        put_mode(quiet.as_mut_slice(), 0, input & !ENABLE_ECHO_INPUT);
+        put_mode(quiet.as_mut_slice(), 4, 0);
+        set_settings(0, TCSANOW, quiet.as_slice())?;
+    }
+    err.write_str(question)?;
+    let answer = io::read_line();
+    if let Some(settings) = saved {
+        let _ = set_settings(0, TCSANOW, settings.as_slice());
+        err.write_str("\n")?;
+    }
+    match answer? {
+        Some(line) => Ok(line),
+        None => Err(Error::new(ErrorKind::UnexpectedEof, "<stdin>")),
+    }
+}
+
+// Pseudo-terminals.
+
+#[cfg(os = "windows")]
+impl Pty {
+    /// Windows makes pseudo-consoles that a program is started on by the system, not given
+    /// as its streams: not supported yet.
+    pub fn open() -> Result<Pty, Error> {
+        Err(Error::new(ErrorKind::Unsupported, "pseudo-terminals on Windows"))
+    }
+
+    /// Not supported on Windows: always `ErrorKind::Unsupported`.
+    pub fn set_size(&self, size: Size) -> Result<(), Error> {
+        Err(Error::new(ErrorKind::Unsupported, "pseudo-terminals on Windows"))
+    }
+}

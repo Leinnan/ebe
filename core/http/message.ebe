@@ -1,0 +1,481 @@
+//! HTTP/1.1 messages: a [Request] and a [Response], their [Method] and [Headers], and the
+//! [Error] an exchange fails with.
+
+use core::SliceIter;
+use core::io;
+use core::url;
+use core::url::Url;
+
+/// Why an HTTP exchange failed.
+pub enum Error {
+    /// The connection failed: it could not be made, broke, or timed out.
+    Io(io::Error),
+    /// A URL that cannot be asked for.
+    BadUrl(String),
+    /// The other side does not speak HTTP as it should: what is wrong.
+    Malformed(String),
+    /// A message is larger than a limit allows: which limit.
+    TooLarge(String),
+    /// Redirects went on longer than the client follows them: how many there were.
+    TooManyRedirects(usize),
+    /// Something the client cannot do: `https` without a connector for TLS, for one.
+    Unsupported(String),
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Error::Io(e) => fmt_into(e, out),
+            Error::BadUrl(text) => {
+                out.push_str(text.as_str());
+            }
+            Error::Malformed(what) => {
+                out.push_str("malformed HTTP: ");
+                out.push_str(what.as_str());
+            }
+            Error::TooLarge(what) => {
+                out.push_str("too large: ");
+                out.push_str(what.as_str());
+            }
+            Error::TooManyRedirects(count) => {
+                out.push_str("more than ");
+                fmt_into(count, out);
+                out.push_str(" redirects");
+            }
+            Error::Unsupported(what) => {
+                out.push_str("not supported: ");
+                out.push_str(what.as_str());
+            }
+        }
+    }
+}
+
+fn bad_url(e: url::ParseError) -> Error {
+    Error::BadUrl(format("{}", e))
+}
+
+fn malformed(what: str) -> Error {
+    Error::Malformed(String::from(what))
+}
+
+/// What a request asks the server to do.
+pub enum Method {
+    /// `GET`: send the resource.
+    Get,
+    /// `HEAD`: what `GET` would answer, without the body.
+    Head,
+    /// `POST`: take the body and act on it.
+    Post,
+    /// `PUT`: store the body as the resource.
+    Put,
+    /// `DELETE`: remove the resource.
+    Delete,
+    /// `PATCH`: change part of the resource as the body says.
+    Patch,
+    /// `OPTIONS`: say what can be done with the resource.
+    Options,
+    /// `CONNECT`: open a tunnel to another host, through a proxy.
+    Connect,
+    /// `TRACE`: send the request back, to see what reached the server.
+    Trace,
+    /// A method of an extension, as it is written.
+    Other(String),
+}
+
+impl Method {
+    /// The method a request line names. Methods are case-sensitive: `get` is not `GET`.
+    pub fn parse(name: str) -> Method {
+        if name == "GET" {
+            return Method::Get;
+        }
+        if name == "HEAD" {
+            return Method::Head;
+        }
+        if name == "POST" {
+            return Method::Post;
+        }
+        if name == "PUT" {
+            return Method::Put;
+        }
+        if name == "DELETE" {
+            return Method::Delete;
+        }
+        if name == "PATCH" {
+            return Method::Patch;
+        }
+        if name == "OPTIONS" {
+            return Method::Options;
+        }
+        if name == "CONNECT" {
+            return Method::Connect;
+        }
+        if name == "TRACE" {
+            return Method::Trace;
+        }
+        Method::Other(String::from(name))
+    }
+
+    /// Whether asking twice does what asking once does, so that a failed request may be
+    /// sent again.
+    pub fn is_idempotent(&self) -> bool {
+        match self {
+            Method::Post | Method::Patch | Method::Connect | Method::Other(_) => false,
+            _ => true,
+        }
+    }
+}
+
+impl AsStr for Method {
+    fn as_str(&self) -> str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Patch => "PATCH",
+            Method::Options => "OPTIONS",
+            Method::Connect => "CONNECT",
+            Method::Trace => "TRACE",
+            Method::Other(name) => name.as_str(),
+        }
+    }
+}
+
+impl Fmt for Method {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.as_str());
+    }
+}
+
+/// One header: its name as it was written, and its value.
+pub struct Header {
+    /// The name, in the case it was written in.
+    pub name: String,
+    /// The value; one read from a message has no spaces around it.
+    pub value: String,
+}
+
+/// The headers of a message, in order. Names are compared without their case.
+pub struct Headers {
+    entries: Vec<Header>,
+}
+
+impl Headers {
+    /// No headers.
+    pub fn new() -> Headers {
+        Headers { entries: Vec::new() }
+    }
+
+    /// The value of the first header named `name`.
+    pub fn get(&self, name: str) -> Option<str> {
+        for entry in self.entries.iter() {
+            if entry.name.eq_ignore_ascii_case(name) {
+                return Some(entry.value.as_str());
+            }
+        }
+        None
+    }
+
+    /// The values of every header named `name`.
+    pub fn get_all(&self, name: str) -> Vec<str> {
+        let mut values: Vec<str> = Vec::new();
+        for entry in self.entries.iter() {
+            if entry.name.eq_ignore_ascii_case(name) {
+                values.push(entry.value.as_str());
+            }
+        }
+        values
+    }
+
+    /// Whether there is a header named `name`.
+    pub fn contains(&self, name: str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Add a header, after any of the same name.
+    pub fn add(&mut self, name: str, value: str) {
+        self.entries.push(Header { name: String::from(name), value: String::from(value) });
+    }
+
+    /// Set a header, in place of any of the same name.
+    pub fn set(&mut self, name: str, value: str) {
+        self.remove(name);
+        self.add(name, value);
+    }
+
+    /// Remove every header named `name`.
+    pub fn remove(&mut self, name: str) {
+        self.entries.retain(|entry| !entry.name.eq_ignore_ascii_case(name));
+    }
+
+    /// How many headers there are, those of the same name counted each.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether there are no headers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The headers in order.
+    pub fn iter(&self) -> SliceIter<Header> {
+        self.entries.iter()
+    }
+
+    /// Whether a header that holds a list, such as `Connection: keep-alive, Upgrade`, has
+    /// `token` among its items.
+    pub fn has_token(&self, name: str, token: str) -> bool {
+        for value in self.get_all(name).iter() {
+            for item in value.split(",") {
+                if item.trim().eq_ignore_ascii_case(token) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Write the headers as they go on the wire, each ending in CRLF.
+    fn write_to(&self, out: &mut Vec<u8>) {
+        for entry in self.entries.iter() {
+            out.extend_from_slice(entry.name.as_str().bytes());
+            out.extend_from_slice(": ".bytes());
+            out.extend_from_slice(entry.value.as_str().bytes());
+            out.extend_from_slice("\r\n".bytes());
+        }
+    }
+}
+
+impl Fmt for Headers {
+    fn fmt(&self, out: &mut String) {
+        for entry in self.entries.iter() {
+            out.push_str(entry.name.as_str());
+            out.push_str(": ");
+            out.push_str(entry.value.as_str());
+            out.push_byte(b'\n');
+        }
+    }
+}
+
+/// A request: what a client asks for, and what a server's handler receives.
+///
+/// ```
+/// let request = Request::post("https://example.com/notes")?
+///     .header("Content-Type", "text/plain")
+///     .body_str("remember the milk");
+/// ```
+pub struct Request {
+    /// What it asks the server to do.
+    pub method: Method,
+    /// What it asks for. A server's handler gets the path the client named, on `http://`
+    /// and the host of its `Host` header.
+    pub url: Url,
+    /// Its headers. A client sends `Host`, `User-Agent`, `Accept` and `Content-Length`
+    /// itself when they are missing.
+    pub headers: Headers,
+    /// Its body, empty when there is none.
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// A request of `method` for `url`, without headers or a body.
+    pub fn new(method: Method, url: Url) -> Request {
+        Request { method, url, headers: Headers::new(), body: Vec::new() }
+    }
+
+    /// A request of `method` for the URL in `text`.
+    pub fn to(method: Method, text: str) -> Result<Request, Error> {
+        match Url::parse(text) {
+            Ok(url) => Ok(Request::new(method, url)),
+            Err(e) => Err(bad_url(e)),
+        }
+    }
+
+    /// A `GET` request for the URL in `text`; `Error::BadUrl` when it is not one.
+    pub fn get(text: str) -> Result<Request, Error> {
+        Request::to(Method::Get, text)
+    }
+
+    /// A `HEAD` request for the URL in `text`.
+    pub fn head(text: str) -> Result<Request, Error> {
+        Request::to(Method::Head, text)
+    }
+
+    /// A `POST` request for the URL in `text`.
+    pub fn post(text: str) -> Result<Request, Error> {
+        Request::to(Method::Post, text)
+    }
+
+    /// A `PUT` request for the URL in `text`.
+    pub fn put(text: str) -> Result<Request, Error> {
+        Request::to(Method::Put, text)
+    }
+
+    /// A `DELETE` request for the URL in `text`.
+    pub fn delete(text: str) -> Result<Request, Error> {
+        Request::to(Method::Delete, text)
+    }
+
+    /// The request, with a header set.
+    pub fn header(self, name: str, value: str) -> Request {
+        let mut request = self;
+        request.headers.set(name, value);
+        request
+    }
+
+    /// The request, with `bytes` for its body.
+    pub fn body_bytes(self, bytes: [u8]) -> Request {
+        let mut request = self;
+        request.body.clear();
+        request.body.extend_from_slice(bytes);
+        request
+    }
+
+    /// The request, with `text` for its body.
+    pub fn body_str(self, text: str) -> Request {
+        self.body_bytes(text.bytes())
+    }
+
+    /// The request, with a form for its body: `name=value&...`, as HTML forms send them.
+    pub fn form(self, pairs: [(str, str)]) -> Request {
+        let mut text = String::new();
+        for pair in pairs.iter() {
+            if !text.is_empty() {
+                text.push_byte(b'&');
+            }
+            text.push_str(core::encoding::form_encode(pair.0).as_str());
+            text.push_byte(b'=');
+            text.push_str(core::encoding::form_encode(pair.1).as_str());
+        }
+        self.header("Content-Type", "application/x-www-form-urlencoded").body_str(text.as_str())
+    }
+
+    /// The path the request asks for, as written in the URL.
+    pub fn path(&self) -> str {
+        self.url.path()
+    }
+
+    /// The body as UTF-8 text.
+    pub fn text(&self) -> Result<String, Error> {
+        match String::from_utf8(self.body.as_slice()) {
+            Ok(text) => Ok(text),
+            Err(e) => Err(Error::Malformed(format("a body that is not UTF-8 at byte {}", e.offset))),
+        }
+    }
+}
+
+/// A response: what a server answers, and what a client receives.
+///
+/// ```
+/// Response::text(200, "hello").header("Cache-Control", "no-store")
+/// ```
+pub struct Response {
+    /// The status code: 200, 404, ...
+    pub status: u16,
+    /// The words after the status, such as `Not Found`; they mean nothing to a program.
+    pub reason: String,
+    /// Its headers. A server sends `Date` and `Content-Length` itself when they are
+    /// missing.
+    pub headers: Headers,
+    /// Its body, empty when there is none.
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// A response with `status` and the usual reason for it, and no body.
+    pub fn new(status: u16) -> Response {
+        Response { status, reason: String::from(reason_phrase(status)), headers: Headers::new(), body: Vec::new() }
+    }
+
+    /// A response of plain UTF-8 text.
+    pub fn text(status: u16, body: str) -> Response {
+        Response::bytes(status, "text/plain; charset=utf-8", body.bytes())
+    }
+
+    /// A response of HTML.
+    pub fn html(status: u16, body: str) -> Response {
+        Response::bytes(status, "text/html; charset=utf-8", body.bytes())
+    }
+
+    /// A response of JSON text.
+    pub fn json(status: u16, body: str) -> Response {
+        Response::bytes(status, "application/json", body.bytes())
+    }
+
+    /// A response of bytes of the type `content_type`.
+    pub fn bytes(status: u16, content_type: str, body: [u8]) -> Response {
+        let mut response = Response::new(status);
+        response.headers.set("Content-Type", content_type);
+        response.body.extend_from_slice(body);
+        response
+    }
+
+    /// A response that sends the client to `location`.
+    pub fn redirect(status: u16, location: str) -> Response {
+        Response::new(status).header("Location", location)
+    }
+
+    /// The response, with a header set.
+    pub fn header(self, name: str, value: str) -> Response {
+        let mut response = self;
+        response.headers.set(name, value);
+        response
+    }
+
+    /// Whether the status is 2xx.
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    /// The body as UTF-8 text.
+    pub fn text_body(&self) -> Result<String, Error> {
+        match String::from_utf8(self.body.as_slice()) {
+            Ok(text) => Ok(text),
+            Err(e) => Err(Error::Malformed(format("a body that is not UTF-8 at byte {}", e.offset))),
+        }
+    }
+}
+
+/// The reason HTTP gives for a status: `Not Found` for 404.
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}

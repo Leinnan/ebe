@@ -1,0 +1,169 @@
+//! Screen transitions: the screen is covered (a fade to a colour, or an iris closing on a
+//! point), the program swaps what it shows at the moment it is fully covered, and it is
+//! uncovered again.
+
+use raylib;
+use raylib::{Color, Vector2};
+
+/// How a transition covers the screen.
+#[copy]
+#[reflect]
+pub enum TransitionKind {
+    /// The screen fades to the colour.
+    Fade,
+    /// A circle of the colour closes on `center`, and opens from it again.
+    Iris,
+}
+
+/// Where a transition is.
+#[copy]
+#[reflect]
+pub enum Phase {
+    /// Nothing to draw.
+    Idle,
+    /// Covering the screen.
+    Out,
+    /// Uncovering it.
+    In,
+}
+
+/// A transition: `start` it, `update` it each frame (true in the frame the screen is fully
+/// covered, when the program swaps screens) and `draw` it over everything.
+#[reflect]
+pub struct Transition {
+    /// How it covers the screen.
+    pub kind: TransitionKind,
+    /// The colour it covers the screen with.
+    pub color: Color,
+    /// The point an iris closes on, and the one it opens from (they may differ: set
+    /// `center` at the midpoint).
+    pub center: Vector2,
+    /// Whether it is idle, covering the screen or uncovering it.
+    pub phase: Phase,
+    /// Seconds it takes to cover the screen.
+    pub out_time: f32,
+    /// Seconds it takes to uncover the screen.
+    pub in_time: f32,
+    /// Seconds into the phase.
+    pub t: f32,
+}
+
+impl Transition {
+    /// An idle fade to `color`, until [Transition::start] or [Transition::reveal].
+    pub fn new(color: Color) -> Transition {
+        Transition { kind: TransitionKind::Fade, color, center: Vector2::zero(), phase: Phase::Idle, out_time: 0.3, in_time: 0.3, t: 0.0 }
+    }
+
+    /// Cover the screen over `out_time` seconds, then uncover it over `in_time`.
+    pub fn start(&mut self, kind: TransitionKind, center: Vector2, out_time: f32, in_time: f32) {
+        self.kind = kind;
+        self.center = center;
+        self.out_time = out_time;
+        self.in_time = in_time;
+        self.phase = Phase::Out;
+        self.t = 0.0;
+    }
+
+    /// Start covered, and uncover the screen over `in_time` seconds.
+    pub fn reveal(&mut self, kind: TransitionKind, center: Vector2, in_time: f32) {
+        self.kind = kind;
+        self.center = center;
+        self.in_time = in_time;
+        self.phase = Phase::In;
+        self.t = 0.0;
+    }
+
+    /// Whether it is covering or uncovering the screen.
+    pub fn is_active(&self) -> bool {
+        match self.phase {
+            Phase::Idle => false,
+            _ => true,
+        }
+    }
+
+    /// Whether it is still covering the screen, before the swap.
+    pub fn is_closing(&self) -> bool {
+        match self.phase {
+            Phase::Out => true,
+            _ => false,
+        }
+    }
+
+    /// Move on by `dt` seconds; true in the frame the screen became fully covered.
+    pub fn update(&mut self, dt: f32) -> bool {
+        self.t += dt;
+        match self.phase {
+            Phase::Idle => false,
+            Phase::Out => {
+                if self.t >= self.out_time {
+                    self.phase = Phase::In;
+                    self.t = 0.0;
+                    return true;
+                }
+                false
+            }
+            Phase::In => {
+                if self.t >= self.in_time {
+                    self.phase = Phase::Idle;
+                    self.t = 0.0;
+                }
+                false
+            }
+        }
+    }
+
+    /// How much of the screen is covered, from 0 to 1.
+    pub fn coverage(&self) -> f32 {
+        match self.phase {
+            Phase::Idle => 0.0,
+            Phase::Out => Ease::QuadIn.apply((self.t / self.out_time.max(0.001)).min(1.0)),
+            Phase::In => 1.0 - Ease::QuadOut.apply((self.t / self.in_time.max(0.001)).min(1.0)),
+        }
+    }
+
+    /// Draw the cover over the whole screen, after everything else, between `begin_drawing`
+    /// and `end_drawing`. Draws nothing while idle.
+    pub fn draw(&self) {
+        let k = self.coverage();
+        if k <= 0.0 {
+            return;
+        }
+        let w = raylib::screen_width();
+        let h = raylib::screen_height();
+        match self.kind {
+            TransitionKind::Fade => {
+                raylib::draw_rectangle(0, 0, w, h, self.color.with_alpha(k * self.color.a as f32 / 255.0));
+            }
+            TransitionKind::Iris => {
+                // the hole shrinks from past the farthest corner to nothing
+                let c = self.center;
+                let far_x = c.x.max(w as f32 - c.x);
+                let far_y = c.y.max(h as f32 - c.y);
+                let outer = (far_x * far_x + far_y * far_y).sqrt() + 4.0;
+                let hole = outer * (1.0 - k);
+                if hole <= 0.5 {
+                    raylib::draw_rectangle(0, 0, w, h, self.color);
+                    return;
+                }
+                raylib::draw_ring(c, hole, outer + 2.0, 0.0, 360.0, 96, self.color);
+                // the ring only reaches `outer`; fill what is beyond it on a wide window
+                let top = (c.y - outer) as i32;
+                let bottom = (c.y + outer) as i32;
+                let left = (c.x - outer) as i32;
+                let right = (c.x + outer) as i32;
+                if top > 0 {
+                    raylib::draw_rectangle(0, 0, w, top, self.color);
+                }
+                if bottom < h {
+                    raylib::draw_rectangle(0, bottom, w, h - bottom, self.color);
+                }
+                if left > 0 {
+                    raylib::draw_rectangle(0, 0, left, h, self.color);
+                }
+                if right < w {
+                    raylib::draw_rectangle(right, 0, w - right, h, self.color);
+                }
+            }
+        }
+    }
+}

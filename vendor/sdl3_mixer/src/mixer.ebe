@@ -1,0 +1,215 @@
+//! Mixing sounds and music.
+
+use sdl3;
+use sdl3::{AudioSpec, cstr, error};
+use sdl3_mixer::sys;
+
+/// Start SDL_mixer. Needs SDL's audio started first (`sdl3::INIT_AUDIO`) to play on a device.
+pub fn init() -> Result<(), String> {
+    sdl3::check(unchecked { sys::MIX_Init() })
+}
+
+/// Stop SDL_mixer, after destroying the mixers.
+pub fn quit() {
+    unchecked {
+        sys::MIX_Quit();
+    }
+}
+
+/// The version of SDL_mixer: (major, minor, micro).
+pub fn version() -> (i32, i32, i32) {
+    let v = unchecked { sys::MIX_Version() };
+    (v / 1000000, v / 1000 % 1000, v % 1000)
+}
+
+/// What mixes the sounds playing and sends them to the speakers (or into memory). A handle:
+/// destroy it once with `destroy`.
+#[copy]
+pub struct Mixer {
+    raw: *sys::MIX_Mixer,
+}
+
+/// A sound or a piece of music, loaded once and played as often as needed. A handle:
+/// destroy it once with `destroy`.
+#[copy]
+pub struct Audio {
+    raw: *sys::MIX_Audio,
+}
+
+/// A voice of the mixer, playing one `Audio` at a time, with its own volume and loops. A
+/// handle: destroy it once with `destroy`.
+#[copy]
+pub struct Track {
+    raw: *sys::MIX_Track,
+}
+
+fn audio_or_error(raw: *sys::MIX_Audio) -> Result<Audio, String> {
+    if unchecked { raw.is_null() } { Err(error()) } else { Ok(Audio { raw: raw }) }
+}
+
+impl Mixer {
+    /// A mixer playing on the default speakers.
+    pub fn open_default() -> Result<Mixer, String> {
+        let raw = unchecked { sys::MIX_CreateMixerDevice(sdl3::AUDIO_DEVICE_DEFAULT_PLAYBACK, null::<sdl3::sys::SDL_AudioSpec>()) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Mixer { raw: raw }) }
+    }
+
+    /// A mixer that plays into memory, in `spec`, when asked with `generate`: for tests,
+    /// and for writing sound to files.
+    pub fn open_memory(spec: AudioSpec) -> Result<Mixer, String> {
+        let raw = unchecked { sys::MIX_CreateMixer(&spec as *AudioSpec as *sdl3::sys::SDL_AudioSpec) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Mixer { raw: raw }) }
+    }
+
+    /// The `MIX_Mixer *`, for the functions of `sdl3_mixer::sys`.
+    pub fn raw(self) -> *sys::MIX_Mixer {
+        self.raw
+    }
+
+    /// The next `bytes` bytes of what a mixer from `open_memory` plays.
+    pub fn generate(self, bytes: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(bytes);
+        let mut i = 0;
+        while i < bytes {
+            out.push(0);
+            i += 1;
+        }
+        unchecked {
+            sys::MIX_Generate(self.raw, out.as_mut_slice().ptr(), bytes as i32);
+        }
+        out
+    }
+
+    /// A sound or music file (WAV, OGG, MP3, FLAC, AIFF, VOC, AU, MIDI). `predecode` decodes it
+    /// all now, which suits short sounds; music is better decoded as it plays.
+    pub fn load(self, path: str, predecode: bool) -> Result<Audio, String> {
+        audio_or_error(unchecked { sys::MIX_LoadAudio(self.raw, cstr(path), predecode) })
+    }
+
+    /// A sound file's bytes, already in memory, decoded now.
+    pub fn load_bytes(self, bytes: [u8]) -> Result<Audio, String> {
+        unchecked {
+            let io = sdl3::sys::SDL_IOFromConstMem(bytes.ptr(), bytes.len());
+            audio_or_error(sys::MIX_LoadAudio_IO(self.raw, io, true, true))
+        }
+    }
+
+    /// A sine wave of `hz` at `amplitude` (0.0 to 1.0), `ms` milliseconds long (-1 for ever).
+    pub fn sine_wave(self, hz: i32, amplitude: f32, ms: i64) -> Result<Audio, String> {
+        audio_or_error(unchecked { sys::MIX_CreateSineWaveAudio(self.raw, hz, amplitude, ms) })
+    }
+
+    /// Play a sound once, on a track of its own that goes away when it ends.
+    pub fn play(self, audio: Audio) -> bool {
+        unchecked { sys::MIX_PlayAudio(self.raw, audio.raw) }
+    }
+
+    /// Stop every track, fading out over `fade_ms` milliseconds.
+    pub fn stop_all(self, fade_ms: i64) -> bool {
+        unchecked { sys::MIX_StopAllTracks(self.raw, fade_ms) }
+    }
+
+    /// The volume of everything, 1.0 as the sounds are.
+    pub fn set_gain(self, gain: f32) -> bool {
+        unchecked { sys::MIX_SetMixerGain(self.raw, gain) }
+    }
+
+    /// Destroy the mixer and the tracks made on it, and close the audio device of one from
+    /// [Mixer::open_default]. The [Audio] it loaded stays until it is destroyed itself.
+    pub fn destroy(self) {
+        unchecked {
+            sys::MIX_DestroyMixer(self.raw);
+        }
+    }
+}
+
+impl Audio {
+    /// The `MIX_Audio *`, for the functions of `sdl3_mixer::sys`.
+    pub fn raw(self) -> *sys::MIX_Audio {
+        self.raw
+    }
+
+    /// The length in sample frames; `DURATION_UNKNOWN` or `DURATION_INFINITE` when there is none.
+    pub fn frames(self) -> i64 {
+        unchecked { sys::MIX_GetAudioDuration(self.raw) }
+    }
+
+    /// The length in milliseconds, if it has one.
+    pub fn duration_ms(self) -> Option<i64> {
+        let frames = self.frames();
+        if frames < 0 {
+            return None;
+        }
+        Some(unchecked { sys::MIX_AudioFramesToMS(self.raw, frames) })
+    }
+
+    /// Destroy the audio. A track that is playing it keeps it until it stops.
+    pub fn destroy(self) {
+        unchecked {
+            sys::MIX_DestroyAudio(self.raw);
+        }
+    }
+}
+
+impl Track {
+    /// A new track of `mixer`, with nothing to play until [Track::set_audio]. A track belongs
+    /// to one mixer.
+    pub fn new(mixer: Mixer) -> Result<Track, String> {
+        let raw = unchecked { sys::MIX_CreateTrack(mixer.raw) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Track { raw: raw }) }
+    }
+
+    /// The `MIX_Track *`, for the functions of `sdl3_mixer::sys`.
+    pub fn raw(self) -> *sys::MIX_Track {
+        self.raw
+    }
+
+    /// What the track plays next.
+    pub fn set_audio(self, audio: Audio) -> bool {
+        unchecked { sys::MIX_SetTrackAudio(self.raw, audio.raw) }
+    }
+
+    /// Play from the start, then `loops` more times (-1 for ever).
+    pub fn play(self, loops: i32) -> bool {
+        unchecked {
+            let props = sdl3::sys::SDL_CreateProperties();
+            sdl3::sys::SDL_SetNumberProperty(props, cstr(PROP_PLAY_LOOPS_NUMBER), loops as i64);
+            let ok = sys::MIX_PlayTrack(self.raw, props);
+            sdl3::sys::SDL_DestroyProperties(props);
+            ok
+        }
+    }
+
+    /// Stop, fading out over `fade_ms` milliseconds.
+    pub fn stop(self, fade_ms: i64) -> bool {
+        unchecked { sys::MIX_StopTrack(self.raw, sys::MIX_TrackMSToFrames(self.raw, fade_ms)) }
+    }
+
+    /// Pause the track if it is playing; [Track::resume] carries on from there. False only
+    /// on an error.
+    pub fn pause(self) -> bool {
+        unchecked { sys::MIX_PauseTrack(self.raw) }
+    }
+
+    /// Carry on playing a paused track. False only on an error.
+    pub fn resume(self) -> bool {
+        unchecked { sys::MIX_ResumeTrack(self.raw) }
+    }
+
+    /// Whether the track is playing now: neither stopped nor paused.
+    pub fn is_playing(self) -> bool {
+        unchecked { sys::MIX_TrackPlaying(self.raw) }
+    }
+
+    /// The track's volume, 1.0 as the sound is.
+    pub fn set_gain(self, gain: f32) -> bool {
+        unchecked { sys::MIX_SetTrackGain(self.raw, gain) }
+    }
+
+    /// Destroy the track, stopping it at once, without a fade.
+    pub fn destroy(self) {
+        unchecked {
+            sys::MIX_DestroyTrack(self.raw);
+        }
+    }
+}

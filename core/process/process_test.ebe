@@ -1,0 +1,96 @@
+// Tests of running programs: how they end, what they print, what they read, and where and
+// with what environment they run. `sh` and its friends are programs on Unix.
+
+use core::io::{Error, ErrorKind, Write};
+use core::time::Duration;
+
+#[cfg(family = "unix")]
+#[test]
+fn a_status_says_how_a_program_ended() -> Result<(), Error> {
+    let failed = Command::new("sh").args(["-c", "exit 3"].as_slice()).status()?;
+    assert(!failed.success());
+    assert_eq(failed.code(), Some(3));
+    assert(failed.check().is_err());
+    assert(Command::new("true").status()?.success());
+    let killed = Command::new("sh").args(["-c", "kill -9 $$"].as_slice()).status()?;
+    assert_eq(killed.code(), None);
+    assert(killed.signal().is_some());
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn output_keeps_the_two_streams_apart() -> Result<(), Error> {
+    let out = Command::new("sh").args(["-c", "echo out; echo err >&2; exit 1"].as_slice()).output()?;
+    assert_eq(out.stdout_text(), "out\n");
+    assert_eq(out.stderr_text(), "err\n");
+    assert_eq(out.status.code(), Some(1));
+    // `read` trims the end of a line, and fails when the program does
+    assert_eq(Command::new("echo").arg("hello").read()?, "hello");
+    assert(Command::new("false").read().is_err());
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_child_reads_what_is_written_to_its_pipe() -> Result<(), Error> {
+    let mut child = Command::new("tr").args(["a-z", "A-Z"].as_slice()).stdin(Stdio::Pipe).stdout(Stdio::Pipe).spawn()?;
+    match &mut child.stdin {
+        Some(input) => input.write_str("shout this\n")?,
+        None => unreachable(),
+    }
+    // the end of its input is when the pipe is closed
+    child.stdin = None;
+    let out = child.wait_with_output()?;
+    assert_eq(out.stdout_text(), "SHOUT THIS\n");
+    assert(out.status.success());
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_program_runs_where_and_with_what_it_is_told() -> Result<(), Error> {
+    let shown = Command::new("sh")
+        .args(["-c", "echo $EBE_PROCESS_TEST:$HOME"].as_slice())
+        .env("EBE_PROCESS_TEST", "set")
+        .env_remove("HOME")
+        .read()?;
+    assert_eq(shown, "set:");
+    let bare = Command::new("/usr/bin/env").env_clear().env("ONLY", "this").read()?;
+    assert_eq(bare, "ONLY=this");
+    assert_eq(Command::new("pwd").dir("/").read()?, "/");
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_program_that_is_not_there_is_not_found() {
+    let error = Command::new("ebe-no-such-program-anywhere").status().err().unwrap();
+    assert(error.is(ErrorKind::NotFound));
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_pipeline_passes_output_along() -> Result<(), Error> {
+    let out = Pipeline::new()
+        .then(Command::new("printf").arg("b\na\nc\n"))
+        .then(Command::new("sort"))
+        .then(Command::new("head").args(["-n", "2"].as_slice()))
+        .output()?;
+    assert_eq(out.stdout_text(), "a\nb\n");
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn a_program_that_runs_out_of_time_is_stopped() -> Result<(), Error> {
+    let status = Command::new("sleep").arg("10").timeout(Duration::from_millis(100)).status();
+    assert(status.is_err());
+    assert(status.err().unwrap().is(ErrorKind::TimedOut));
+    let mut child = Command::new("sleep").arg("10").spawn()?;
+    assert(child.try_wait()?.is_none());
+    assert(child.wait_timeout(Duration::from_millis(50))?.is_none());
+    child.kill()?;
+    assert(!child.wait()?.success());
+    Ok(())
+}

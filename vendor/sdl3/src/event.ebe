@@ -1,0 +1,192 @@
+//! Events: what the user and the system did, one at a time.
+
+use sdl3::sys;
+
+/// An event, with what programs most often need of it. `Other` stands for the rest; read
+/// those through `poll_raw` and the C structs in `sys`.
+pub enum Event {
+    /// The user asked to quit: closed the last window, pressed Cmd-Q, or the system asked.
+    Quit,
+    /// Something happened to a window: `kind` is the `EVENT_WINDOW_..` event, such as
+    /// `EVENT_WINDOW_RESIZED` (`data1` and `data2` the new size), `EVENT_WINDOW_MOVED`,
+    /// `EVENT_WINDOW_CLOSE_REQUESTED`, `EVENT_WINDOW_FOCUS_GAINED`.
+    Window { kind: i32, window_id: u32, data1: i32, data2: i32 },
+    /// A key went down. `key` is what it types under the keyboard layout (`KEY_A`,
+    /// `KEY_ESCAPE`), `scancode` where it is (`SCANCODE_W`, whatever the layout), `mods` the
+    /// modifiers held (`KMOD_SHIFT`, `KMOD_CTRL`, ..), `repeat` whether the key is held.
+    KeyDown { key: u32, scancode: i32, mods: u16, repeat: bool, window_id: u32 },
+    /// A key came up; the fields are those of `KeyDown`.
+    KeyUp { key: u32, scancode: i32, mods: u16, window_id: u32 },
+    /// Text the user typed, after `Window::start_text_input`.
+    TextInput { text: String, window_id: u32 },
+    /// The mouse moved to `x`, `y` by `xrel`, `yrel`; `buttons` holds a `BUTTON_..MASK` for
+    /// each button down.
+    MouseMotion { x: f32, y: f32, xrel: f32, yrel: f32, buttons: u32, window_id: u32 },
+    /// `BUTTON_LEFT`, `BUTTON_RIGHT`, `BUTTON_MIDDLE`, ..; `clicks` is 2 for a double-click.
+    MouseButtonDown { button: u8, x: f32, y: f32, clicks: u8, window_id: u32 },
+    /// A mouse button came up; the fields are those of `MouseButtonDown`.
+    MouseButtonUp { button: u8, x: f32, y: f32, window_id: u32 },
+    /// The wheel turned: `y` up, `x` right, in notches (or less, with a touchpad).
+    MouseWheel { x: f32, y: f32, mouse_x: f32, mouse_y: f32, window_id: u32 },
+    /// A gamepad was connected: open it with `Gamepad::open(which)`.
+    GamepadAdded { which: u32 },
+    /// A gamepad was disconnected: close it if it is open.
+    GamepadRemoved { which: u32 },
+    /// `GAMEPAD_BUTTON_SOUTH` (A on an Xbox pad), `GAMEPAD_BUTTON_START`, ...
+    GamepadButtonDown { which: u32, button: u8 },
+    /// A gamepad button came up.
+    GamepadButtonUp { which: u32, button: u8 },
+    /// `GAMEPAD_AXIS_LEFTX`, .., from -32768 to 32767; the triggers from 0.
+    GamepadAxis { which: u32, axis: u8, value: i16 },
+    /// A file was dropped on a window.
+    DropFile { path: String, window_id: u32 },
+    /// An event the program pushed with `push_user_event`.
+    User { kind: u32, code: i32 },
+    /// Any other event, by its `EVENT_..` kind. Read events with `poll_raw` instead to get at
+    /// their fields.
+    Other { kind: u32 },
+}
+
+/// The kind of an event, its first field.
+fn kind_of(event: &sys::SDL_Event) -> u32 {
+    unchecked { *(event as *sys::SDL_Event as *u32) }
+}
+
+impl Event {
+    /// What a C event says.
+    pub fn from_raw(event: &sys::SDL_Event) -> Event {
+        let kind = kind_of(event);
+        let k = kind as i32;
+        let p = event as *sys::SDL_Event;
+        unchecked {
+            if k == EVENT_QUIT {
+                return Event::Quit;
+            }
+            if k >= EVENT_WINDOW_FIRST && k <= EVENT_WINDOW_LAST {
+                let e = *(p as *sys::SDL_WindowEvent);
+                return Event::Window { kind: k, window_id: e.windowID, data1: e.data1, data2: e.data2 };
+            }
+            if k == EVENT_KEY_DOWN {
+                let e = *(p as *sys::SDL_KeyboardEvent);
+                return Event::KeyDown { key: e.key, scancode: e.scancode, mods: e.mod_, repeat: e.repeat, window_id: e.windowID };
+            }
+            if k == EVENT_KEY_UP {
+                let e = *(p as *sys::SDL_KeyboardEvent);
+                return Event::KeyUp { key: e.key, scancode: e.scancode, mods: e.mod_, window_id: e.windowID };
+            }
+            if k == EVENT_TEXT_INPUT {
+                let e = *(p as *sys::SDL_TextInputEvent);
+                return Event::TextInput { text: from_c(e.text), window_id: e.windowID };
+            }
+            if k == EVENT_MOUSE_MOTION {
+                let e = *(p as *sys::SDL_MouseMotionEvent);
+                return Event::MouseMotion { x: e.x, y: e.y, xrel: e.xrel, yrel: e.yrel, buttons: e.state, window_id: e.windowID };
+            }
+            if k == EVENT_MOUSE_BUTTON_DOWN {
+                let e = *(p as *sys::SDL_MouseButtonEvent);
+                return Event::MouseButtonDown { button: e.button, x: e.x, y: e.y, clicks: e.clicks, window_id: e.windowID };
+            }
+            if k == EVENT_MOUSE_BUTTON_UP {
+                let e = *(p as *sys::SDL_MouseButtonEvent);
+                return Event::MouseButtonUp { button: e.button, x: e.x, y: e.y, window_id: e.windowID };
+            }
+            if k == EVENT_MOUSE_WHEEL {
+                let e = *(p as *sys::SDL_MouseWheelEvent);
+                return Event::MouseWheel { x: e.x, y: e.y, mouse_x: e.mouse_x, mouse_y: e.mouse_y, window_id: e.windowID };
+            }
+            if k == EVENT_GAMEPAD_ADDED {
+                return Event::GamepadAdded { which: (*(p as *sys::SDL_GamepadDeviceEvent)).which };
+            }
+            if k == EVENT_GAMEPAD_REMOVED {
+                return Event::GamepadRemoved { which: (*(p as *sys::SDL_GamepadDeviceEvent)).which };
+            }
+            if k == EVENT_GAMEPAD_BUTTON_DOWN {
+                let e = *(p as *sys::SDL_GamepadButtonEvent);
+                return Event::GamepadButtonDown { which: e.which, button: e.button };
+            }
+            if k == EVENT_GAMEPAD_BUTTON_UP {
+                let e = *(p as *sys::SDL_GamepadButtonEvent);
+                return Event::GamepadButtonUp { which: e.which, button: e.button };
+            }
+            if k == EVENT_GAMEPAD_AXIS_MOTION {
+                let e = *(p as *sys::SDL_GamepadAxisEvent);
+                return Event::GamepadAxis { which: e.which, axis: e.axis, value: e.value };
+            }
+            if k == EVENT_DROP_FILE {
+                let e = *(p as *sys::SDL_DropEvent);
+                return Event::DropFile { path: from_c(e.data), window_id: e.windowID };
+            }
+            if kind >= EVENT_USER as u32 && kind <= EVENT_LAST as u32 {
+                let e = *(p as *sys::SDL_UserEvent);
+                return Event::User { kind: kind, code: e.code };
+            }
+        }
+        Event::Other { kind: kind }
+    }
+}
+
+fn empty_event() -> sys::SDL_Event {
+    sys::SDL_Event { data: [0; 16] }
+}
+
+/// The next event, if one is waiting. Call it until it gives `None` once a frame: it also
+/// keeps the window responsive.
+pub fn poll_event() -> Option<Event> {
+    let mut raw = empty_event();
+    if unchecked { sys::SDL_PollEvent(&mut raw as *sys::SDL_Event) } { Some(Event::from_raw(&raw)) } else { None }
+}
+
+/// The next event, waiting for it as long as it takes.
+pub fn wait_event() -> Option<Event> {
+    let mut raw = empty_event();
+    if unchecked { sys::SDL_WaitEvent(&mut raw as *sys::SDL_Event) } { Some(Event::from_raw(&raw)) } else { None }
+}
+
+/// The next event, waiting at most `ms` milliseconds for it.
+pub fn wait_event_timeout(ms: i32) -> Option<Event> {
+    let mut raw = empty_event();
+    if unchecked { sys::SDL_WaitEventTimeout(&mut raw as *sys::SDL_Event, ms) } { Some(Event::from_raw(&raw)) } else { None }
+}
+
+/// The next event as C has it, for the events `Event` does not describe: whether there was one.
+pub fn poll_raw(event: &mut sys::SDL_Event) -> bool {
+    unchecked { sys::SDL_PollEvent(event as *sys::SDL_Event) }
+}
+
+/// The kind of a C event (`EVENT_..`).
+pub fn raw_kind(event: &sys::SDL_Event) -> u32 {
+    kind_of(event)
+}
+
+/// Read the system's events into the queue, as `poll_event` does, without taking one.
+pub fn pump_events() {
+    unchecked {
+        sys::SDL_PumpEvents();
+    }
+}
+
+/// Add an `Event::Quit` to the queue.
+pub fn push_quit() -> bool {
+    let mut raw = empty_event();
+    unchecked {
+        let e = &mut raw as *sys::SDL_Event as *sys::SDL_CommonEvent;
+        (*e).type_ = EVENT_QUIT as u32;
+        sys::SDL_PushEvent(&mut raw as *sys::SDL_Event)
+    }
+}
+
+/// Reserve a kind of event for the program; push them with `push_user_event`. 0 when no more are left.
+pub fn register_event() -> u32 {
+    unchecked { sys::SDL_RegisterEvents(1) }
+}
+
+/// Add an `Event::User` of a kind from `register_event` to the queue. Threads may push events.
+pub fn push_user_event(kind: u32, code: i32) -> bool {
+    let mut raw = empty_event();
+    unchecked {
+        let e = &mut raw as *sys::SDL_Event as *sys::SDL_UserEvent;
+        (*e).type_ = kind;
+        (*e).code = code;
+        sys::SDL_PushEvent(&mut raw as *sys::SDL_Event)
+    }
+}

@@ -1,0 +1,303 @@
+//! Worlds: making one, the threads it steps on, the callbacks it calls, and destroying it.
+//!
+//! Each world keeps a little state of the package's on the heap, behind Box3D's user data
+//! pointer: the pool of threads its steps run on, the closures given as callbacks, and the
+//! meshes, height fields and compounds its shapes refer to. [World::destroy] releases it.
+
+use core::{alloc, dealloc};
+use core::thread::{Pool, Task};
+use box3d::sys;
+
+/// How a world is made. [WorldDef::new] gives Box3D's defaults; change the fields, then hand
+/// it to [World::new].
+pub struct WorldDef {
+    /// The acceleration of gravity, usually in meters per second squared.
+    pub gravity: Vec3,
+    /// Below this approach speed collisions do not bounce, usually in meters per second.
+    pub restitution_threshold: f32,
+    /// The approach speed above which a contact reports a hit event, usually in meters per
+    /// second.
+    pub hit_event_threshold: f32,
+    /// The contact stiffness, in cycles per second.
+    pub contact_hertz: f32,
+    /// The contact bounciness, non-dimensional.
+    pub contact_damping_ratio: f32,
+    /// How fast overlapping shapes are pushed apart, usually in meters per second.
+    pub contact_speed: f32,
+    /// The highest speed a body may move at, usually in meters per second.
+    pub maximum_linear_speed: f32,
+    /// Whether bodies that come to rest fall asleep, which saves their work.
+    pub enable_sleep: bool,
+    /// Whether fast bodies are kept from tunneling through static ones.
+    pub enable_continuous: bool,
+    /// How many threads steps run on, the calling thread among them: at most
+    /// [MAX_WORKERS]. With more than one the world makes a pool of threads for itself. In the
+    /// browser it is always one.
+    pub workers: u32,
+}
+
+impl WorldDef {
+    /// Box3D's defaults: gravity of -10 along y, one thread.
+    pub fn new() -> WorldDef {
+        let c = unchecked { sys::b3DefaultWorldDef() };
+        WorldDef {
+            gravity: Vec3::from_c(c.gravity),
+            restitution_threshold: c.restitutionThreshold,
+            hit_event_threshold: c.hitEventThreshold,
+            contact_hertz: c.contactHertz,
+            contact_damping_ratio: c.contactDampingRatio,
+            contact_speed: c.contactSpeed,
+            maximum_linear_speed: c.maximumLinearSpeed,
+            enable_sleep: c.enableSleep,
+            enable_continuous: c.enableContinuous,
+            workers: 1,
+        }
+    }
+}
+
+/// What the package keeps for a world.
+struct WorldState {
+    pool: Option<Pool>,
+    custom_filter: Option<sync |Shape, Shape| -> bool>,
+    pre_solve: Option<sync |Shape, Shape, Vec3, Vec3| -> bool>,
+    meshes: Vec<Mesh>,
+    height_fields: Vec<HeightField>,
+    compounds: Vec<Compound>,
+    user_data: usize,
+}
+
+// Threads are not there in the browser.
+
+#[cfg(arch = "aarch64")]
+fn pool_of(workers: u32) -> Option<Pool> {
+    if workers > 1 { Some(Pool::new(workers as usize)) } else { None }
+}
+
+#[cfg(arch = "x86_64")]
+fn pool_of(workers: u32) -> Option<Pool> {
+    if workers > 1 { Some(Pool::new(workers as usize)) } else { None }
+}
+
+#[cfg(arch = "wasm32")]
+fn pool_of(_workers: u32) -> Option<Pool> {
+    None
+}
+
+/// Box3D's `enqueueTask`: run `task` on the world's pool, or here when there is none (the
+/// null result says it has run).
+fn enqueue_task(task: fn(*u8), task_context: *u8, user_context: *u8, _task_type: i32) -> *u8 {
+    unchecked {
+        let state = user_context as *WorldState;
+        match &(*state).pool {
+            Some(pool) => {
+                let context = task_context as usize;
+                let job = pool.submit(|| {
+                        unchecked {
+                            task(context as *u8);
+                        }
+                    });
+                let handle = alloc::<Task<()>>(1);
+                handle.write(job);
+                handle as *u8
+            }
+            None => {
+                task(task_context);
+                null::<u8>()
+            }
+        }
+    }
+}
+
+/// Box3D's `finishTask`: wait until a task `enqueue_task` started has run.
+fn finish_task(user_task: *u8, _user_context: *u8) {
+    unchecked {
+        let handle = user_task as *Task<()>;
+        let job = handle.read();
+        dealloc(handle);
+        job.wait();
+    }
+}
+
+fn call_custom_filter(a: sys::b3ShapeId, b: sys::b3ShapeId, context: *u8) -> bool {
+    unchecked {
+        let state = context as *WorldState;
+        match &(*state).custom_filter {
+            Some(f) => f(Shape { id: a }, Shape { id: b }),
+            None => true,
+        }
+    }
+}
+
+fn call_pre_solve(a: sys::b3ShapeId, b: sys::b3ShapeId, point: sys::b3Vec3, normal: sys::b3Vec3, context: *u8) -> bool {
+    unchecked {
+        let state = context as *WorldState;
+        match &(*state).pre_solve {
+            Some(f) => f(Shape { id: a }, Shape { id: b }, Vec3::from_c(point), Vec3::from_c(normal)),
+            None => true,
+        }
+    }
+}
+
+impl World {
+    /// Make a world. Fails when [MAX_WORLDS] worlds exist already.
+    pub fn new(def: &WorldDef) -> Result<World, String> {
+        let mut c = unchecked { sys::b3DefaultWorldDef() };
+        c.gravity = def.gravity.to_c();
+        c.restitutionThreshold = def.restitution_threshold;
+        c.hitEventThreshold = def.hit_event_threshold;
+        c.contactHertz = def.contact_hertz;
+        c.contactDampingRatio = def.contact_damping_ratio;
+        c.contactSpeed = def.contact_speed;
+        c.maximumLinearSpeed = def.maximum_linear_speed;
+        c.enableSleep = def.enable_sleep;
+        c.enableContinuous = def.enable_continuous;
+        let workers = if def.workers > MAX_WORKERS as u32 { MAX_WORKERS as u32 } else { def.workers };
+        let pool = pool_of(workers);
+        let threaded = pool.is_some();
+        let state = WorldState {
+            pool,
+            custom_filter: None,
+            pre_solve: None,
+            meshes: Vec::new(),
+            height_fields: Vec::new(),
+            compounds: Vec::new(),
+            user_data: 0,
+        };
+        let held = unchecked { alloc::<WorldState>(1) };
+        unchecked {
+            held.write(state);
+        }
+        if threaded {
+            c.workerCount = workers;
+            c.enqueueTask = enqueue_task;
+            c.finishTask = finish_task;
+            c.userTaskContext = held as *u8;
+        }
+        c.userData = held as *u8;
+        // what World::draw draws a shape by
+        c.createDebugShape = create_debug_shape;
+        c.destroyDebugShape = destroy_debug_shape;
+        let id = unchecked { sys::b3CreateWorld(&c as *sys::b3WorldDef) };
+        let world = World { id };
+        if !world.is_valid() {
+            unchecked {
+                dealloc(held);
+            }
+            return Err(format("no room for another world: at most {} exist at once", MAX_WORLDS));
+        }
+        Ok(world)
+    }
+
+    /// The package's state of the world; a world [World::new] did not make (a [Player]'s)
+    /// has none.
+    fn state(self) -> *WorldState {
+        let state = unchecked { sys::b3World_GetUserData(self.id) as *WorldState };
+        if unchecked { state.is_null() } {
+            panic("this world was not made by World::new (it is a recording player's)");
+        }
+        state
+    }
+
+    /// Destroy the world, with its bodies, shapes and joints, and release the threads and
+    /// callbacks it had. The world and everything in it must not be used afterwards.
+    pub fn destroy(self) {
+        let state = self.state();
+        unchecked {
+            sys::b3DestroyWorld(self.id);
+            // the pool's threads stop, the closures and meshes are dropped
+            let _ = state.read();
+            dealloc(state);
+        }
+    }
+
+    /// How many threads the world's steps run on.
+    pub fn workers(self) -> i32 {
+        unchecked { sys::b3World_GetWorkerCount(self.id) }
+    }
+
+    /// A number of your own for the world, such as an index into your data.
+    pub fn user_data(self) -> usize {
+        unchecked { (*self.state()).user_data }
+    }
+
+    /// Set the world's number of your own.
+    pub fn set_user_data(self, value: usize) {
+        unchecked {
+            (*self.state()).user_data = value;
+        }
+    }
+
+    /// Decide whether two shapes collide, for the shapes made with
+    /// [ShapeDef::enable_custom_filtering]: `filter` returns false to keep them apart. It runs
+    /// on the world's threads, during [World::step], so it must not change the world.
+    pub fn set_custom_filter(self, filter: sync |Shape, Shape| -> bool) {
+        unchecked {
+            let state = self.state();
+            (*state).custom_filter = Some(filter);
+            sys::b3World_SetCustomFilterCallback(self.id, call_custom_filter, state as *u8);
+        }
+    }
+
+    /// Look at each contact point before it is solved, for the shapes made with
+    /// [ShapeDef::enable_pre_solve_events]: `pre_solve` is handed the two shapes, the point
+    /// and the normal, and returns false to ignore the contact for this step (a one-way
+    /// platform). It runs on the world's threads, during [World::step].
+    pub fn set_pre_solve(self, pre_solve: sync |Shape, Shape, Vec3, Vec3| -> bool) {
+        unchecked {
+            let state = self.state();
+            (*state).pre_solve = Some(pre_solve);
+            sys::b3World_SetPreSolveCallback(self.id, call_pre_solve, state as *u8);
+        }
+    }
+
+    /// How the friction of two touching surfaces combines: `mix` is handed each one's
+    /// friction and user material id. Box3D's default is the geometric mean.
+    pub fn set_friction_mixing(self, mix: fn(f32, u64, f32, u64) -> f32) {
+        unchecked {
+            sys::b3World_SetFrictionCallback(self.id, mix);
+        }
+    }
+
+    /// How the restitution of two touching surfaces combines: `mix` is handed each one's
+    /// restitution and user material id. Box3D's default is the larger one.
+    pub fn set_restitution_mixing(self, mix: fn(f32, u64, f32, u64) -> f32) {
+        unchecked {
+            sys::b3World_SetRestitutionCallback(self.id, mix);
+        }
+    }
+
+    /// Push the bodies within `radius` of `position` away, with `impulse_per_area` at the
+    /// center falling to nothing over `falloff` beyond the radius. Only shapes whose category
+    /// is in `mask_bits` are pushed.
+    pub fn explode(self, position: Vec3, radius: f32, falloff: f32, impulse_per_area: f32, mask_bits: u64) {
+        let def = sys::b3ExplosionDef {
+            maskBits: mask_bits,
+            position: position.to_c(),
+            radius,
+            falloff,
+            impulsePerArea: impulse_per_area,
+        };
+        unchecked {
+            sys::b3World_Explode(self.id, &def as *sys::b3ExplosionDef);
+        }
+    }
+
+    /// Keep `mesh` until the world is destroyed: a shape refers to it.
+    fn keep_mesh(self, mesh: &Mesh) {
+        unchecked {
+            (*self.state()).meshes.push(mesh.clone());
+        }
+    }
+
+    fn keep_height_field(self, field: &HeightField) {
+        unchecked {
+            (*self.state()).height_fields.push(field.clone());
+        }
+    }
+
+    fn keep_compound(self, compound: &Compound) {
+        unchecked {
+            (*self.state()).compounds.push(compound.clone());
+        }
+    }
+}

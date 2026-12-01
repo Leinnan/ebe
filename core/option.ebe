@@ -1,0 +1,225 @@
+//! `Option<T>`, a value that may be absent, which the compiler knows: `Some` and `None` are
+//! in scope everywhere, and `x?` in a function that returns an `Option` hands back `None`
+//! at once. Methods such as `map`, `and_then`, `unwrap_or` and `ok_or` work with the value
+//! without a `match`.
+
+/// A value that may be absent.
+#[copy]
+#[reflect]
+pub enum Option<T> {
+    /// There is a value.
+    Some(T),
+    /// There is no value.
+    None,
+}
+
+impl<T> Option<T> {
+    /// Whether there is a value.
+    pub fn is_some(&self) -> bool {
+        match self {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether there is no value.
+    pub fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    /// The contained value; panics on `None`.
+    #[track_caller]
+    pub fn unwrap(self) -> T {
+        match self {
+            Some(v) => v,
+            None => panic("called `Option::unwrap()` on a `None` value"),
+        }
+    }
+
+    /// The contained value; on `None`, a panic that says `message`.
+    #[track_caller]
+    pub fn expect(self, message: str) -> T {
+        match self {
+            Some(v) => v,
+            None => panic("{}", message),
+        }
+    }
+
+    /// The value, or `default` when there is none. `default` is made even when it is not
+    /// needed; `unwrap_or_else` makes it only then.
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(v) => v,
+            None => default,
+        }
+    }
+
+    /// Take the value out, leaving `None` behind.
+    pub fn take(&mut self) -> Option<T> {
+        unchecked {
+            let slot = self as *Option<T>;
+            let value = slot.read();
+            slot.write(None);
+            value
+        }
+    }
+
+    /// A reference to the value inside.
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            Some(v) => Some(v),
+            None => None,
+        }
+    }
+
+    /// Apply `f` to the value, if there is one.
+    pub fn map<U>(self, f: |T| -> U) -> Option<U> {
+        match self {
+            Some(v) => Some(f(v)),
+            None => None,
+        }
+    }
+
+    /// Apply `f`, which may itself come up empty, to the value.
+    pub fn and_then<U>(self, f: |T| -> Option<U>) -> Option<U> {
+        match self {
+            Some(v) => f(v),
+            None => None,
+        }
+    }
+
+    /// The value, or one made on the spot when there is none.
+    pub fn unwrap_or_else(self, f: || -> T) -> T {
+        match self {
+            Some(v) => v,
+            None => f(),
+        }
+    }
+
+    /// Whether there is a value and it satisfies `test`.
+    pub fn is_some_and(&self, test: |&T| -> bool) -> bool {
+        match self {
+            Some(v) => test(v),
+            None => false,
+        }
+    }
+
+    /// Turn `None` into the given error.
+    pub fn ok_or<E>(self, error: E) -> Result<T, E> {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(error),
+        }
+    }
+
+    /// `Ok` with the value, or `Err` with what `error` makes.
+    pub fn ok_or_else<E>(self, error: || -> E) -> Result<T, E> {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(error()),
+        }
+    }
+
+    /// This, or `other` when this is `None`.
+    pub fn or(self, other: Option<T>) -> Option<T> {
+        match self {
+            Some(v) => Some(v),
+            None => other,
+        }
+    }
+
+    /// This, or what `other` makes when this is `None`.
+    pub fn or_else(self, other: || -> Option<T>) -> Option<T> {
+        match self {
+            Some(v) => Some(v),
+            None => other(),
+        }
+    }
+
+    /// The one of the two that is `Some`, when just one is.
+    pub fn xor(self, other: Option<T>) -> Option<T> {
+        match (self, other) {
+            (Some(v), None) => Some(v),
+            (None, Some(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The value when `keep` says yes to it, otherwise `None`.
+    pub fn filter(self, keep: |&T| -> bool) -> Option<T> {
+        match self {
+            Some(v) => {
+                if keep(&v) { Some(v) } else { None }
+            }
+            None => None,
+        }
+    }
+
+    /// What `f` makes of the value, or `default` when there is none.
+    pub fn map_or<U>(self, default: U, f: |T| -> U) -> U {
+        match self {
+            Some(v) => f(v),
+            None => default,
+        }
+    }
+
+    /// What `f` makes of the value, or what `default` makes when there is none.
+    pub fn map_or_else<U>(self, default: || -> U, f: |T| -> U) -> U {
+        match self {
+            Some(v) => f(v),
+            None => default(),
+        }
+    }
+
+    /// The value, or the default of its type when there is none.
+    pub fn unwrap_or_default(self) -> T
+        where
+        T: Default,
+    {
+        match self {
+            Some(v) => v,
+            None => T::default(),
+        }
+    }
+
+    /// A reference to the value, through which it can be changed.
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Some(v) => Some(v),
+            None => None,
+        }
+    }
+
+    /// The value, put there first from what `make` makes when there is none.
+    pub fn get_or_insert_with(&mut self, make: || -> T) -> &mut T {
+        if self.is_none() {
+            *self = Some(make());
+        }
+        match self {
+            Some(v) => v,
+            None => unreachable(),
+        }
+    }
+
+    /// Both values, when both are there.
+    pub fn zip<U>(self, other: Option<U>) -> Option<(T, U)> {
+        match (self, other) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// Whether there is no value or `test` says yes to it.
+    pub fn is_none_or(&self, test: |&T| -> bool) -> bool {
+        match self {
+            Some(v) => test(v),
+            None => true,
+        }
+    }
+}
+
+impl<T> Default for Option<T> {
+    fn default() -> Option<T> {
+        None
+    }
+}

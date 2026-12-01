@@ -1,0 +1,61 @@
+// Tests of channels on one thread; `core/thread/channel_test.ebe` hands values between threads.
+
+use core::time::Duration;
+
+static CHANNEL_DROPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// The ids of what was dropped so far, in order.
+fn channel_drops() -> String {
+    format("{}", CHANNEL_DROPS.lock())
+}
+
+fn channel_release<T>(_value: T) {}
+
+struct ChannelNoisy {
+    id: i32,
+}
+
+impl Drop for ChannelNoisy {
+    fn drop(&mut self) {
+        CHANNEL_DROPS.lock().push(self.id);
+    }
+}
+
+#[test]
+fn the_ends_know_when_the_other_is_gone() {
+    let (sender, receiver) = channel::<String>();
+    assert_eq(receiver.try_recv(), None);
+    assert_eq(receiver.recv_timeout(Duration::from_millis(20)), None);
+    assert(!receiver.is_closed());
+    sender.send(String::from("one")).unwrap();
+    sender.send(String::from("two")).unwrap();
+    assert_eq(receiver.try_recv(), Some(String::from("one")));
+    channel_release(sender);
+    // what was sent is still there to take
+    assert(!receiver.is_closed());
+    assert_eq(receiver.recv(), Some(String::from("two")));
+    assert_eq(receiver.recv(), None);
+    assert(receiver.is_closed());
+}
+
+#[test]
+fn what_nobody_can_receive_comes_back() {
+    let (sender, receiver) = channel::<ChannelNoisy>();
+    channel_release(receiver);
+    match sender.send(ChannelNoisy { id: 1 }) {
+        Ok(_) => panic("sent to nobody"),
+        Err(back) => assert_eq(back.id, 1),
+    }
+    assert_eq(channel_drops(), "[1]");
+}
+
+#[test]
+fn what_was_never_taken_is_dropped_with_the_channel() {
+    let (sender, receiver) = channel::<ChannelNoisy>();
+    sender.send(ChannelNoisy { id: 2 }).unwrap();
+    sender.send(ChannelNoisy { id: 3 }).unwrap();
+    channel_release(sender);
+    assert_eq(channel_drops(), "[]");
+    channel_release(receiver);
+    assert_eq(channel_drops(), "[2, 3]");
+}

@@ -1,0 +1,69 @@
+//! A test that takes a `&mut Test`.
+
+use core::fs;
+use core::testing::Test;
+
+#[test]
+fn a_test_knows_its_name(t: &mut Test) {
+    assert_eq(t.name(), "test_context::a_test_knows_its_name");
+    assert(!t.failed());
+}
+
+#[test]
+fn subtests_run_in_order_and_report(t: &mut Test) {
+    let mut seen: Vec<String> = Vec::new();
+    let log = &mut seen;
+    for word in ["one", "two"] {
+        let passed = t.run(word, |sub: &mut Test| {
+                log.push(String::from(sub.name()));
+            });
+        assert(passed);
+    }
+    assert_eq(seen.len(), 2);
+    assert_eq(seen[1], "test_context::subtests_run_in_order_and_report/two");
+}
+
+#[test]
+fn cleanups_run_when_a_subtest_ends_last_first(t: &mut Test) {
+    let mut order: Vec<i32> = Vec::new();
+    let log = &mut order;
+    t.run("inner", |sub: &mut Test| {
+            let first = &mut *log;
+            sub.cleanup(|| first.push(1));
+            let second = &mut *log;
+            sub.cleanup(|| second.push(2));
+            log.push(0);
+        });
+    assert_eq(order.as_slice(), [0, 2, 1].as_slice());
+}
+
+#[test]
+fn scratch_directories_are_new_and_empty(t: &mut Test) {
+    let a = t.temp_dir();
+    let b = t.temp_dir();
+    assert_ne(a, b);
+    assert(fs::exists(a.as_path()));
+    fs::write(a.join("note.txt").as_path(), "kept".bytes()).unwrap();
+    assert_eq(fs::read_to_string(a.join("note.txt").as_path()).unwrap(), "kept");
+    assert(fs::read_dir(b.as_path()).unwrap().next().is_none());
+}
+
+#[test]
+fn logging_does_not_fail(t: &mut Test) {
+    t.log("a line of output");
+    t.log(format("{} lines", 2));
+    assert(!t.failed());
+}
+
+#[test]
+fn results_compare_with_golden_files(t: &mut Test) {
+    t.golden("greeting.txt", "Hello, golden file!\nSecond line.\n");
+    assert(!t.failed());
+}
+
+#[test]
+fn a_test_with_a_context_may_return_a_result(t: &mut Test) -> Result<(), str> {
+    let n = "7".parse_int().map_err(|_e| "not a number")?;
+    t.log(format("parsed {}", n));
+    Ok(())
+}

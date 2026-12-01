@@ -1,0 +1,347 @@
+//! Controls that hold other controls and lay them out. A control added to a container
+//! belongs to it from then on.
+
+/// How a control sits in a grid cell that is larger than it: `Grid::append`.
+pub const ALIGN_FILL: u32 = 0;
+/// Against the cell's start: its left or top edge.
+pub const ALIGN_START: u32 = 1;
+/// In the middle of the cell.
+pub const ALIGN_CENTER: u32 = 2;
+/// Against the cell's end: its right or bottom edge.
+pub const ALIGN_END: u32 = 3;
+
+/// The side of an existing control a new one goes on: `Grid::insert_at`.
+pub const AT_LEADING: u32 = 0;
+/// Above the existing control.
+pub const AT_TOP: u32 = 1;
+/// After the existing control: to its right in left-to-right text.
+pub const AT_TRAILING: u32 = 2;
+/// Below the existing control.
+pub const AT_BOTTOM: u32 = 3;
+
+/// A row or a column of controls.
+#[copy]
+pub struct Box {
+    raw: *u8,
+}
+
+impl Box {
+    /// A box that lays its controls out left to right.
+    pub fn horizontal() -> Box {
+        Box { raw: unchecked { uiNewHorizontalBox() } }
+    }
+
+    /// A box that lays its controls out top to bottom.
+    pub fn vertical() -> Box {
+        Box { raw: unchecked { uiNewVerticalBox() } }
+    }
+
+    /// The general view of the box, as a [Control] to put in a window or another container.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Add a control at the end. A stretchy control shares the room the others leave.
+    pub fn append(self, child: Control, stretchy: bool) {
+        unchecked {
+            uiBoxAppend(self.raw, child.raw, c_bool(stretchy));
+        }
+    }
+
+    /// Take the control at `index` out of the box. It is not destroyed.
+    pub fn delete(self, index: i32) {
+        unchecked {
+            uiBoxDelete(self.raw, index);
+        }
+    }
+
+    /// Whether there is space between the controls.
+    pub fn padded(self) -> bool {
+        unchecked { uiBoxPadded(self.raw) != 0 }
+    }
+
+    /// Put space between the controls, or take it away.
+    pub fn set_padded(self, padded: bool) {
+        unchecked {
+            uiBoxSetPadded(self.raw, c_bool(padded));
+        }
+    }
+}
+
+/// A titled frame around one control.
+#[copy]
+pub struct Group {
+    raw: *u8,
+}
+
+impl Group {
+    /// A group with `title` on its frame and nothing in it yet.
+    pub fn new(title: str) -> Group {
+        let title = c_string(title);
+        Group { raw: unchecked { uiNewGroup(title.as_str().ptr()) } }
+    }
+
+    /// The general view of the group, as a [Control] to put in a window or another container.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// The title on the group's frame.
+    pub fn title(self) -> String {
+        unchecked { take_text(uiGroupTitle(self.raw)) }
+    }
+
+    /// Change the title on the group's frame.
+    pub fn set_title(self, title: str) {
+        let title = c_string(title);
+        unchecked {
+            uiGroupSetTitle(self.raw, title.as_str().ptr());
+        }
+    }
+
+    /// Put `child` in the group, which then owns it.
+    pub fn set_child(self, child: Control) {
+        unchecked {
+            uiGroupSetChild(self.raw, child.raw);
+        }
+    }
+
+    /// Whether there is a margin between the frame and the child.
+    pub fn margined(self) -> bool {
+        unchecked { uiGroupMargined(self.raw) != 0 }
+    }
+
+    /// Put a margin between the frame and the child, or take it away.
+    pub fn set_margined(self, margined: bool) {
+        unchecked {
+            uiGroupSetMargined(self.raw, c_bool(margined));
+        }
+    }
+}
+
+/// Pages of controls, one shown at a time, chosen by named tabs.
+#[copy]
+pub struct Tab {
+    raw: *u8,
+}
+
+impl Tab {
+    /// A tab control without pages.
+    pub fn new() -> Tab {
+        Tab { raw: unchecked { uiNewTab() } }
+    }
+
+    /// The general view of the tab control, as a [Control] to put in a window or another container.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Add a page at the end.
+    pub fn append(self, name: str, child: Control) {
+        let name = c_string(name);
+        unchecked {
+            uiTabAppend(self.raw, name.as_str().ptr(), child.raw);
+        }
+    }
+
+    /// Add a page in front of the page at `before`.
+    pub fn insert_at(self, name: str, before: i32, child: Control) {
+        let name = c_string(name);
+        unchecked {
+            uiTabInsertAt(self.raw, name.as_str().ptr(), before, child.raw);
+        }
+    }
+
+    /// Take the page at `index` out. Its control is not destroyed.
+    pub fn delete(self, index: i32) {
+        unchecked {
+            uiTabDelete(self.raw, index);
+        }
+    }
+
+    /// The number of pages.
+    pub fn num_pages(self) -> i32 {
+        unchecked { uiTabNumPages(self.raw) }
+    }
+
+    /// Whether the page at `page` has a margin around its control.
+    pub fn margined(self, page: i32) -> bool {
+        unchecked { uiTabMargined(self.raw, page) != 0 }
+    }
+
+    /// Put a margin around the control of the page at `page`, or take it away.
+    pub fn set_margined(self, page: i32, margined: bool) {
+        unchecked {
+            uiTabSetMargined(self.raw, page, c_bool(margined));
+        }
+    }
+}
+
+/// Controls in a column, each with a label in front of it.
+#[copy]
+pub struct Form {
+    raw: *u8,
+}
+
+impl Form {
+    /// An empty form.
+    pub fn new() -> Form {
+        Form { raw: unchecked { uiNewForm() } }
+    }
+
+    /// The general view of the form, as a [Control] to put in a window or another container.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Add a row at the end: `label` and then `child`. A stretchy control shares the height the
+    /// other rows leave.
+    pub fn append(self, label: str, child: Control, stretchy: bool) {
+        let label = c_string(label);
+        unchecked {
+            uiFormAppend(self.raw, label.as_str().ptr(), child.raw, c_bool(stretchy));
+        }
+    }
+
+    /// Take the row at `index` out. Its control is not destroyed.
+    pub fn delete(self, index: i32) {
+        unchecked {
+            uiFormDelete(self.raw, index);
+        }
+    }
+
+    /// Whether there is space between the rows, and between the labels and the controls.
+    pub fn padded(self) -> bool {
+        unchecked { uiFormPadded(self.raw) != 0 }
+    }
+
+    /// Put space between the rows and between the labels and the controls, or take it away.
+    pub fn set_padded(self, padded: bool) {
+        unchecked {
+            uiFormSetPadded(self.raw, c_bool(padded));
+        }
+    }
+}
+
+/// Where a control goes in a `Grid` and how it uses its cells.
+#[copy]
+pub struct GridCell {
+    /// How many columns and rows the control covers.
+    pub xspan: i32,
+    /// How many rows the control covers.
+    pub yspan: i32,
+    /// Whether the control's column and row take a share of the grid's spare room.
+    pub hexpand: bool,
+    /// Whether the control's row takes a share of the grid's spare height.
+    pub vexpand: bool,
+    /// How the control sits in its cells: one of the `ALIGN_` constants.
+    pub halign: u32,
+    /// How the control sits in its cells vertically: one of the `ALIGN_` constants.
+    pub valign: u32,
+}
+
+impl GridCell {
+    /// One cell, filled by the control, that does not grow.
+    pub fn new() -> GridCell {
+        GridCell {
+            xspan: 1,
+            yspan: 1,
+            hexpand: false,
+            vexpand: false,
+            halign: ALIGN_FILL,
+            valign: ALIGN_FILL,
+        }
+    }
+
+    /// The same cell covering `xspan` columns and `yspan` rows.
+    pub fn span(self, xspan: i32, yspan: i32) -> GridCell {
+        let mut cell = self;
+        cell.xspan = xspan;
+        cell.yspan = yspan;
+        cell
+    }
+
+    /// The same cell, with its column and row taking a share of the spare room or not.
+    pub fn expand(self, horizontal: bool, vertical: bool) -> GridCell {
+        let mut cell = self;
+        cell.hexpand = horizontal;
+        cell.vexpand = vertical;
+        cell
+    }
+
+    /// The same cell, with the control placed by `horizontal` and `vertical`, two of the
+    /// `ALIGN_` constants.
+    pub fn align(self, horizontal: u32, vertical: u32) -> GridCell {
+        let mut cell = self;
+        cell.halign = horizontal;
+        cell.valign = vertical;
+        cell
+    }
+}
+
+/// Controls in rows and columns.
+#[copy]
+pub struct Grid {
+    raw: *u8,
+}
+
+impl Grid {
+    /// An empty grid.
+    pub fn new() -> Grid {
+        Grid { raw: unchecked { uiNewGrid() } }
+    }
+
+    /// The general view of the grid, as a [Control] to put in a window or another container.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Put a control at column `left`, row `top`.
+    pub fn append(self, child: Control, left: i32, top: i32, cell: GridCell) {
+        unchecked {
+            uiGridAppend(
+                self.raw,
+                child.raw,
+                left,
+                top,
+                cell.xspan,
+                cell.yspan,
+                c_bool(cell.hexpand),
+                cell.halign,
+                c_bool(cell.vexpand),
+                cell.valign,
+            );
+        }
+    }
+
+    /// Put a control next to one that is already in the grid, on the side `at` names (one of
+    /// the `AT_` constants).
+    pub fn insert_at(self, child: Control, existing: Control, at: u32, cell: GridCell) {
+        unchecked {
+            uiGridInsertAt(
+                self.raw,
+                child.raw,
+                existing.raw,
+                at,
+                cell.xspan,
+                cell.yspan,
+                c_bool(cell.hexpand),
+                cell.halign,
+                c_bool(cell.vexpand),
+                cell.valign,
+            );
+        }
+    }
+
+    /// Whether there is space between the rows and the columns.
+    pub fn padded(self) -> bool {
+        unchecked { uiGridPadded(self.raw) != 0 }
+    }
+
+    /// Put space between the rows and the columns, or take it away.
+    pub fn set_padded(self, padded: bool) {
+        unchecked {
+            uiGridSetPadded(self.raw, c_bool(padded));
+        }
+    }
+}

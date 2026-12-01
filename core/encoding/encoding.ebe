@@ -1,0 +1,226 @@
+//! Bytes written as text and back: base64 ([base64_encode], [base64url_encode],
+//! [base64_decode]), hex ([hex_encode], [hex_decode]), and the percent-encoding of URLs
+//! ([percent_encode], [percent_decode], and [form_encode] and [form_decode] for HTML forms
+//! and queries, where a space is `+`).
+//!
+//! Decoding gives `None` for text that is not in the encoding, without saying why.
+//! [core::url::Url] keeps the `%XX` escapes in its parts and decodes a query with
+//! [form_decode]; [core::digest] makes the bytes most often written as hex.
+
+const BASE64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const HEX: str = "0123456789abcdef";
+
+/// `bytes` in base64, with `=` at the end to make whole groups of four: `"aGk="`.
+pub fn base64_encode(bytes: [u8]) -> String {
+    encode_with(bytes, BASE64.bytes(), true)
+}
+
+/// `bytes` in the base64 of URLs and file names, with `-` and `_`, and without `=`.
+pub fn base64url_encode(bytes: [u8]) -> String {
+    encode_with(bytes, BASE64_URL.bytes(), false)
+}
+
+fn encode_with(bytes: [u8], alphabet: [u8], pad: bool) -> String {
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let group = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push_byte(alphabet[(group >> 18) as usize & 63]);
+        out.push_byte(alphabet[(group >> 12) as usize & 63]);
+        out.push_byte(alphabet[(group >> 6) as usize & 63]);
+        out.push_byte(alphabet[group as usize & 63]);
+        i += 3;
+    }
+    let left = bytes.len() - i;
+    if left > 0 {
+        let second = if left == 2 { bytes[i + 1] as u32 } else { 0 };
+        let group = ((bytes[i] as u32) << 16) | (second << 8);
+        out.push_byte(alphabet[(group >> 18) as usize & 63]);
+        out.push_byte(alphabet[(group >> 12) as usize & 63]);
+        if left == 2 {
+            out.push_byte(alphabet[(group >> 6) as usize & 63]);
+        } else if pad {
+            out.push_byte(b'=');
+        }
+        if pad {
+            out.push_byte(b'=');
+        }
+    }
+    out
+}
+
+/// The bytes that base64 `text` stands for, with or without `=` at the end, in either
+/// alphabet. `None` when it is anything else.
+pub fn base64_decode(text: str) -> Option<Vec<u8>> {
+    let mut bytes = text.bytes();
+    // the padding says nothing the length does not
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'=' {
+        end -= 1;
+    }
+    if bytes.len() - end > 2 || (end < bytes.len() && bytes.len() % 4 != 0) {
+        return None;
+    }
+    bytes = bytes[0..end];
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 4 * 3 + 2);
+    let mut group: u32 = 0;
+    let mut count = 0;
+    for b in bytes {
+        let value = base64_value(b)?;
+        group = (group << 6) | value;
+        count += 1;
+        if count == 4 {
+            out.push((group >> 16) as u8);
+            out.push((group >> 8) as u8);
+            out.push(group as u8);
+            group = 0;
+            count = 0;
+        }
+    }
+    if count == 2 {
+        out.push((group >> 4) as u8);
+    } else if count == 3 {
+        out.push((group >> 10) as u8);
+        out.push((group >> 2) as u8);
+    }
+    Some(out)
+}
+
+fn base64_value(b: u8) -> Option<u32> {
+    if b >= b'A' && b <= b'Z' {
+        return Some((b - b'A') as u32);
+    }
+    if b >= b'a' && b <= b'z' {
+        return Some((b - b'a') as u32 + 26);
+    }
+    if b >= b'0' && b <= b'9' {
+        return Some((b - b'0') as u32 + 52);
+    }
+    if b == b'+' || b == b'-' {
+        return Some(62);
+    }
+    if b == b'/' || b == b'_' {
+        return Some(63);
+    }
+    None
+}
+
+/// `bytes` as two lowercase hex digits each: `"00ff10"`.
+pub fn hex_encode(bytes: [u8]) -> String {
+    let digits = HEX.bytes();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_byte(digits[(b >> 4) as usize]);
+        out.push_byte(digits[(b & 15) as usize]);
+    }
+    out
+}
+
+/// The bytes that hex `text` stands for, in either case. `None` for an odd length or a
+/// character that is not a hex digit.
+pub fn hex_decode(text: str) -> Option<Vec<u8>> {
+    let bytes = text.bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let high = hex_value(bytes[i])?;
+        let low = hex_value(bytes[i + 1])?;
+        out.push((high << 4) | low);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0');
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10);
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some(b - b'A' + 10);
+    }
+    None
+}
+
+/// Whether a byte stands for itself anywhere in a URL: a letter, a digit, `-`, `.`, `_`
+/// or `~`.
+pub fn is_unreserved(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'.' || b == b'_' || b == b'~'
+}
+
+/// `text` with every byte but the unreserved ones written `%XX`: for a value inside a
+/// path segment or a query.
+pub fn percent_encode(text: str) -> String {
+    percent_encode_except(text, "")
+}
+
+/// `percent_encode`, leaving the bytes of `keep` as they are too: `"/"` for a whole path.
+pub fn percent_encode_except(text: str, keep: str) -> String {
+    let digits = "0123456789ABCDEF".bytes();
+    let kept = keep.bytes();
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        let mut stays = is_unreserved(b);
+        for k in kept {
+            if k == b {
+                stays = true;
+            }
+        }
+        if stays {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'%');
+            out.push_byte(digits[(b >> 4) as usize]);
+            out.push_byte(digits[(b & 15) as usize]);
+        }
+    }
+    out
+}
+
+/// The text that `%XX` escapes stand for. `None` for a `%` without two hex digits after
+/// it, or for bytes that are not UTF-8.
+pub fn percent_decode(text: str) -> Option<String> {
+    percent_decode_with(text, false)
+}
+
+/// `percent_decode` for HTML forms and queries, where `+` stands for a space.
+pub fn form_decode(text: str) -> Option<String> {
+    percent_decode_with(text, true)
+}
+
+fn percent_decode_with(text: str, plus_is_space: bool) -> Option<String> {
+    let bytes = text.bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[i + 1])?;
+            let low = hex_value(bytes[i + 2])?;
+            out.push((high << 4) | low);
+            i += 3;
+        } else {
+            out.push(if plus_is_space && b == b'+' { b' ' } else { b });
+            i += 1;
+        }
+    }
+    String::from_utf8(out.as_slice()).ok()
+}
+
+/// `text` for an HTML form or a query: `percent_encode`, with a space as `+`.
+pub fn form_encode(text: str) -> String {
+    let encoded = percent_encode_except(text, " ");
+    encoded.replace(" ", "+")
+}

@@ -1,0 +1,228 @@
+// Search files for lines that contain a text, in the manner of grep -rn:
+//
+//     ebe run -- fn src
+//     ebe run -- -i -g '*.ebe' todo ../../core
+//     ebe run -- -c -x '**/target/**' unwrap ../..
+//
+// Directories are walked in order, skipping hidden files and `.git` and `target`, files
+// are searched on every processor at once, and the output is coloured when it goes to a
+// terminal. The program ends with status 0 when something was found, 1 when nothing was,
+// and 2 when the arguments are wrong.
+
+use core::cli;
+use core::fs;
+use core::glob::Pattern;
+use core::io;
+use core::path::{Path, PathBuf};
+use core::process::ExitCode;
+use core::term;
+use core::term::{Color, Style};
+use core::thread;
+
+/// Search files for lines that contain a text.
+#[reflect]
+#[version("0.1.0")]
+struct Args {
+    /// Match without regard to case
+    #[short("i")]
+    ignore_case: bool,
+    /// Print only how many lines match in each file
+    #[short("c")]
+    count: bool,
+    /// Print only the names of the files that match
+    #[short("l")]
+    files_with_matches: bool,
+    /// Search only files whose name (or path, with a `/`) matches this pattern
+    #[short("g")]
+    #[value_name("GLOB")]
+    glob: Vec<String>,
+    /// Skip files and directories that match this pattern
+    #[short("x")]
+    #[value_name("GLOB")]
+    exclude: Vec<String>,
+    /// Search hidden files and directories too
+    #[short("H")]
+    hidden: bool,
+    /// When to colour the output
+    #[default("auto")]
+    color: When,
+    /// What to look for
+    #[positional]
+    pattern: String,
+    /// Files and directories to search; the current directory when there are none
+    #[positional]
+    paths: Vec<PathBuf>,
+}
+
+#[reflect]
+enum When {
+    Auto,
+    Always,
+    Never,
+}
+
+/// The lines of one file that match: their numbers and their text.
+struct Found {
+    path: PathBuf,
+    lines: Vec<(usize, String)>,
+}
+
+/// Whether `path` matches one of `patterns`: by its name, or by its whole path for a
+/// pattern with a `/` in it.
+fn matches_any(patterns: &Vec<Pattern>, path: Path) -> bool {
+    let name = path.file_name().unwrap_or("");
+    let mut i = 0;
+    while i < patterns.len() {
+        let pattern = &patterns[i];
+        i += 1;
+        let target = if pattern.as_str().contains("/") { path.as_str() } else { name };
+        if pattern.matches(target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compile(texts: [String]) -> Result<Vec<Pattern>, io::Error> {
+    let mut out: Vec<Pattern> = Vec::new();
+    for text in &texts {
+        out.push(Pattern::new(text.as_str())?);
+    }
+    Ok(out)
+}
+
+/// The files to search under each of `roots`, in order.
+fn files(args: &Args, include: &Vec<Pattern>, exclude: &Vec<Pattern>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in &args.paths {
+        roots.push(root.clone());
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from("."));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        let mut walk = fs::walk(root.as_path()).sorted().prune(|entry| {
+                let name = entry.file_name();
+                entry.depth() > 0 && entry.file_type().is_dir() && (name == ".git" || name == "target")
+            });
+        if !args.hidden {
+            walk = walk.skip_hidden();
+        }
+        for entry in walk {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    eprintln("seek: {}", e);
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !exclude.is_empty() && matches_any(exclude, path) {
+                continue;
+            }
+            if !include.is_empty() && !matches_any(include, path) {
+                continue;
+            }
+            out.push(entry.into_path());
+        }
+    }
+    out
+}
+
+/// The lines of `path` that contain `needle`. A file that is not text has none.
+fn search(path: &PathBuf, needle: str, ignore_case: bool) -> Found {
+    let mut found = Found { path: path.clone(), lines: Vec::new() };
+    let text = match fs::read_to_string(path.as_path()) {
+        Ok(text) => text,
+        Err(_) => return found,
+    };
+    if text.contains("\0") {
+        return found;
+    }
+    let mut number = 0;
+    for line in text.as_str().lines() {
+        number += 1;
+        let hit = if ignore_case { line.to_lower().contains(needle) } else { line.contains(needle) };
+        if hit {
+            found.lines.push((number, String::from(line)));
+        }
+    }
+    found
+}
+
+/// `line` with every place `needle` occurs in it painted.
+fn highlight(line: str, needle: str, ignore_case: bool, style: Style) -> String {
+    let haystack = if ignore_case { line.to_lower() } else { String::from(line) };
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(offset) = haystack.as_str().slice(at, haystack.len()).find(needle) {
+        let start = at + offset;
+        let end = start + needle.len();
+        out.push_str(line.slice(at, start));
+        out.push_str(style.prefix().as_str());
+        out.push_str(line.slice(start, end));
+        out.push_str(term::RESET);
+        at = end;
+        if needle.is_empty() {
+            break;
+        }
+    }
+    out.push_str(line.slice(at, line.len()));
+    out
+}
+
+fn run(args: Args) -> Result<ExitCode, io::Error> {
+    let include = compile(args.glob.as_slice())?;
+    let exclude = compile(args.exclude.as_slice())?;
+    let colors = match args.color {
+        When::Always => true,
+        When::Never => false,
+        When::Auto => term::colors_enabled(term::Stream::Stdout),
+    };
+    let needle = if args.ignore_case { args.pattern.to_lower() } else { args.pattern.clone() };
+    let paths = files(&args, &include, &exclude);
+    let ignore_case = args.ignore_case;
+    let needle_text = needle.clone();
+    let results = thread::par_map(paths.as_slice(), |path| search(path, needle_text.as_str(), ignore_case));
+
+    let file_style = Style::new().fg(Color::Magenta);
+    let number_style = Style::new().fg(Color::Green);
+    let match_style = Style::new().bold().fg(Color::Red);
+    let mut any = false;
+    for found in &results {
+        if found.lines.is_empty() {
+            continue;
+        }
+        any = true;
+        let name = if colors { format("{}{}{}", file_style.prefix(), found.path, term::RESET) } else { format("{}", found.path) };
+        if args.files_with_matches {
+            println("{}", name);
+        } else if args.count {
+            println("{}:{}", name, found.lines.len());
+        } else {
+            for (number, line) in &found.lines {
+                if colors {
+                    println("{}:{}{}{}:{}", name, number_style.prefix(), number, term::RESET, highlight(line.as_str(), needle.as_str(), ignore_case, match_style));
+                } else {
+                    println("{}:{}:{}", name, number, line);
+                }
+            }
+        }
+    }
+    Ok(if any { ExitCode::success() } else { ExitCode::failure() })
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let args: Args = cli::parse_or_exit(args.as_slice());
+    match run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln("seek: {}", e);
+            ExitCode::new(2)
+        }
+    }
+}

@@ -1,0 +1,342 @@
+//! Quick fixes: edits an editor offers for a diagnostic, from its code and data.
+
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+
+use ebe_engine::{FileDiagnostic, Session};
+use ebe_sema::ty::{Code, Span};
+use ebe_syntax::{SyntaxKind, SyntaxNode};
+
+pub(crate) struct FixCx<'a, 'e>(pub &'a mut Session<'e>);
+
+impl<'e> Deref for FixCx<'_, 'e> {
+    type Target = Session<'e>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl DerefMut for FixCx<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+/// A fix: what an editor shows, and the edits it makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub title: String,
+    /// Replacements of byte ranges, by file.
+    pub edits: Vec<(PathBuf, Vec<(Span, String)>)>,
+    /// The fix to choose without asking, when there is one.
+    pub preferred: bool,
+    /// The diagnostic it fixes, as the editor knows it: its range and message.
+    pub diagnostic: Option<(Span, String)>,
+    /// A command for the editor to run instead of edits: `ebe.fetch`.
+    pub command: Option<String>,
+}
+
+impl Fix {
+    fn edit(title: impl Into<String>, path: &Path, edits: Vec<(Span, String)>, d: &FileDiagnostic) -> Fix {
+        Fix {
+            title: title.into(),
+            edits: vec![(path.to_path_buf(), edits)],
+            preferred: false,
+            diagnostic: Some((d.span, d.message.clone())),
+            command: None,
+        }
+    }
+}
+
+/// Whether two byte ranges touch.
+fn touches(a: Span, b: Span) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// The innermost node of `root` that holds `span`.
+fn node_at(root: &SyntaxNode, span: Span) -> Option<SyntaxNode> {
+    let range = ebe_syntax::TextRange::new(span.0.into(), span.1.into());
+    let mut node = root.clone();
+    loop {
+        let child = node.children().find(|c| c.text_range().contains_range(range));
+        match child {
+            Some(c) => node = c,
+            None => return Some(node),
+        }
+    }
+}
+
+/// Where a new `use` goes: after the last `use` at the top of the file, else after the
+/// leading `//!` comments.
+fn import_place(text: &str, root: &SyntaxNode) -> (u32, bool) {
+    let last_use = root.children().filter(|n| n.kind() == SyntaxKind::USE).last();
+    if let Some(node) = last_use {
+        let end = u32::from(node.text_range().end());
+        let line_end = text[end as usize..].find('\n').map_or(text.len(), |i| end as usize + i + 1);
+        return (line_end as u32, false);
+    }
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("//!") {
+            at += line.len();
+        } else {
+            break;
+        }
+    }
+    // a blank line after the inner doc comments, and before what follows
+    (at as u32, at > 0)
+}
+
+impl FixCx<'_, '_> {
+    /// The fixes for the diagnostics of `path` that touch `span`.
+    pub fn code_actions(&mut self, path: &Path, span: Span) -> Vec<Fix> {
+        // Check only the requested file (or its manifest diagnostics) instead of warming
+        // diagnostics across the entire workspace on every cursor move.
+        let (diags, text, root) = if let Some(logical) = self.logical(path) {
+            let mut diags = self.file_diagnostics(&logical);
+            if let Some(mut manifest) = self.manifest_diagnostics().remove(path) {
+                diags.append(&mut manifest);
+            }
+            if diags.is_empty() {
+                return Vec::new();
+            }
+            let text = self.text(&logical).map(|(t, _)| t).unwrap_or_else(|| "".into());
+            let root = self
+                .parse(&logical)
+                .map(|p| p.parse.syntax())
+                .unwrap_or_else(|| ebe_syntax::parse(&text).syntax());
+            (diags, text, root)
+        } else {
+            let Some(diags) = self.manifest_diagnostics().remove(path) else { return Vec::new() };
+            let text: std::sync::Arc<str> = self.source(path).unwrap_or_else(|| "".into());
+            let root = ebe_syntax::parse(&text).syntax();
+            (diags, text, root)
+        };
+        let mut out = Vec::new();
+        for d in diags.iter().filter(|d| touches(d.span, span)) {
+            if d.message.contains("run `ebe fetch`") {
+                out.push(Fix {
+                    title: "Fetch the git dependencies".to_string(),
+                    edits: Vec::new(),
+                    preferred: true,
+                    diagnostic: Some((d.span, d.message.clone())),
+                    command: Some("ebe.fetch".to_string()),
+                });
+                continue;
+            }
+            let Some(code) = d.code else { continue };
+            let data = d.data.as_deref().cloned().unwrap_or_default();
+            let name = data.name.clone().unwrap_or_default();
+            match code {
+                Code::UnknownName | Code::NoMethod => {
+                    let candidates = if code == Code::UnknownName {
+                        self.importable(path, &name)
+                    } else {
+                        self.traits_with(path, &name)
+                    };
+                    let (at, blank) = import_place(&text, &root);
+                    let only = candidates.len() == 1;
+                    for candidate in candidates {
+                        let line = if blank { format!("\nuse {candidate};\n") } else { format!("use {candidate};\n") };
+                        let what = if code == Code::NoMethod { "the trait " } else { "" };
+                        let mut fix = Fix::edit(format!("Import {what}`{candidate}`"), path, vec![((at, at), line)], d);
+                        fix.preferred = only;
+                        out.push(fix);
+                    }
+                }
+                Code::NotMut => {
+                    if let Some(at) = data.span {
+                        let mut fix = Fix::edit(format!("Make `{name}` mutable"), path, vec![((at.0, at.0), "mut ".to_string())], d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
+                Code::UnneededMut => {
+                    if let Some(at) = data.span
+                        && let Some(start) = mut_before(&text, at.0)
+                    {
+                        let mut fix = Fix::edit("Remove `mut`", path, vec![((start, at.0), String::new())], d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
+                Code::UnusedVariable => {
+                    if let Some(at) = data.span {
+                        // a field pattern written short, `Point { x }`, keeps the field's name
+                        let shorthand = node_at(&root, at).is_some_and(|node| {
+                            node.ancestors().any(|a| a.kind() == SyntaxKind::RECORD_PAT_FIELD)
+                                && !node
+                                    .ancestors()
+                                    .find(|a| a.kind() == SyntaxKind::RECORD_PAT_FIELD)
+                                    .is_some_and(|f| f.text().to_string().contains(':'))
+                        });
+                        let edit = if shorthand {
+                            (at, format!("{name}: _{name}"))
+                        } else {
+                            ((at.0, at.0), "_".to_string())
+                        };
+                        let mut fix = Fix::edit(format!("Name it `_{name}`"), path, vec![edit], d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
+                Code::UnusedImport => {
+                    if let Some(at) = data.span
+                        && let Some(edit) = remove_import(&text, &root, at)
+                    {
+                        let mut fix = Fix::edit("Remove the unused import", path, vec![edit], d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
+                Code::NonExhaustive => {
+                    if let Some(at) = data.span
+                        && let Some(edits) = missing_arms(&text, at, &data.items)
+                    {
+                        let mut fix = Fix::edit("Add the missing arms", path, edits, d);
+                        fix.preferred = true;
+                        out.push(fix);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The paths a `use` in `path` could bring `name` in by: public items of that name in
+    /// other packages.
+    fn importable(&mut self, path: &Path, name: &str) -> Vec<String> {
+        let here = self.package_of(path);
+        let env = self.packages().env.clone();
+        let mut out = Vec::new();
+        for scope in env.scopes() {
+            // the project's root package is the program, which nothing imports
+            if scope.path == here || scope.path.is_empty() {
+                continue;
+            }
+            for id in scope.types.get(name).into_iter().chain(scope.values.get(name)) {
+                let public = env.adt(*id).is_some_and(|a| a.is_pub)
+                    || env.fn_sig(*id).is_some_and(|f| f.is_pub && f.self_ty.is_none())
+                    || env.const_sig(*id).is_some_and(|c| c.is_pub)
+                    || env.static_sig(*id).is_some_and(|s| s.is_pub)
+                    || env.trait_def(*id).is_some_and(|t| t.is_pub);
+                if public {
+                    out.push(format!("{}::{name}", import_path(&scope.path)));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The public traits of other packages with a method `name`, as paths to import.
+    fn traits_with(&mut self, path: &Path, name: &str) -> Vec<String> {
+        let here = self.package_of(path);
+        let env = self.packages().env.clone();
+        let mut out = Vec::new();
+        for scope in env.scopes() {
+            // the project's root package is the program, which nothing imports
+            if scope.path == here || scope.path.is_empty() {
+                continue;
+            }
+            for (trait_name, id) in &scope.types {
+                if env.trait_def(*id).is_some_and(|t| t.is_pub && t.methods.contains_key(name)) {
+                    out.push(format!("{}::{trait_name}", import_path(&scope.path)));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The package a file is part of, as `Env` names packages: the project's own by their
+    /// directory under `src` (the root package is ``), the others by their logical directory
+    /// (`core/sync`, `geo`).
+    fn package_of(&mut self, path: &Path) -> String {
+        let dir = self.logical(path).and_then(|l| l.rsplit_once('/').map(|(dir, _)| dir.to_string())).unwrap_or_default();
+        if dir == "src" { String::new() } else { dir.strip_prefix("src/").map(str::to_string).unwrap_or(dir) }
+    }
+}
+
+/// How a `use` names a package: `core/sync` is `core::sync`.
+fn import_path(package: &str) -> String {
+    package.replace('/', "::")
+}
+
+/// The start of the `mut ` just before `at`, if there is one.
+fn mut_before(text: &str, at: u32) -> Option<u32> {
+    let before = text[..at as usize].trim_end();
+    let start = before.strip_suffix("mut")?;
+    // a whole word
+    if start.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(start.len() as u32)
+}
+
+/// The edit that removes the import at `at`: its whole `use` line when it is the only name
+/// there, else the name and the comma beside it.
+fn remove_import(text: &str, root: &SyntaxNode, at: Span) -> Option<(Span, String)> {
+    let node = node_at(root, at)?;
+    let item = node.ancestors().find(|n| n.kind() == SyntaxKind::USE)?;
+    let range = item.text_range();
+    let (start, end) = (u32::from(range.start()) as usize, u32::from(range.end()) as usize);
+    let whole = &text[start..end];
+    if !whole.contains('{') || whole.matches(',').count() == 0 {
+        // the line with its line break
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
+        let only_this = text[line_start..start].trim().is_empty() && text[end..line_end].trim().is_empty();
+        return Some(if only_this { ((line_start as u32, line_end as u32), String::new()) } else { ((start as u32, end as u32), String::new()) });
+    }
+    // one name of a group: it and the comma after it, or the one before it at the end
+    let tree = node.ancestors().find(|n| n.kind() == SyntaxKind::USE_TREE && n.parent().is_some_and(|p| p.kind() == SyntaxKind::USE_TREE_LIST))?;
+    let r = tree.text_range();
+    let (s, e) = (u32::from(r.start()) as usize, u32::from(r.end()) as usize);
+    let after = &text[e..];
+    let comma_after = after.trim_start().starts_with(',');
+    if comma_after {
+        let skip = after.find(',').unwrap() + 1;
+        let spaces = after[skip..].len() - after[skip..].trim_start_matches(' ').len();
+        return Some(((s as u32, (e + skip + spaces) as u32), String::new()));
+    }
+    let before = text[..s].trim_end();
+    let comma = before.strip_suffix(',')?;
+    Some(((comma.len() as u32, e as u32), String::new()))
+}
+
+/// Edits that add an arm `pattern => todo(),` for each of `patterns` before the `}` that ends
+/// the `match` at `at`.
+fn missing_arms(text: &str, at: Span, patterns: &[String]) -> Option<Vec<(Span, String)>> {
+    let end = at.1 as usize;
+    if end == 0 || text.as_bytes().get(end - 1) != Some(&b'}') {
+        return None;
+    }
+    let close = end - 1;
+    let line_start = text[..close].rfind('\n').map_or(0, |i| i + 1);
+    let indent: String = text[line_start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+    let arm_indent = format!("{indent}    ");
+    let before = text[..close].trim_end();
+    let mut edits = Vec::new();
+    // the last arm needs a comma unless it is a block
+    if !before.ends_with(',') && !before.ends_with('{') && !before.ends_with('}') {
+        let at = before.len() as u32;
+        edits.push(((at, at), ",".to_string()));
+    }
+    let mut arms = String::new();
+    let on_own_line = text[line_start..close].trim().is_empty();
+    if !on_own_line {
+        arms.push('\n');
+    }
+    for p in patterns {
+        arms.push_str(&format!("{arm_indent}{p} => todo(),\n"));
+    }
+    if !on_own_line {
+        arms.push_str(&indent);
+    }
+    let insert = if on_own_line { line_start as u32 } else { close as u32 };
+    edits.push(((insert, insert), arms));
+    Some(edits)
+}

@@ -1,0 +1,227 @@
+//! The poller on Windows: `WSAPoll` over the sockets it was given. Only sockets can be
+//! waited on, and a source added while another thread waits is watched from the next wait.
+
+// Windows has no queue of the system's to register sources with, so the poller keeps the
+// list itself and hands it to `WSAPoll` at every wait; a source added while another thread
+// waits is watched from the next wait on. Only sockets can be waited on. The waker is a
+// pair of connected sockets: waking writes a byte to one end, and the poller watches the
+// other.
+
+use core::os;
+use core::os::Fd;
+use core::sync::{Arc, Atomic, Mutex};
+use core::time::Duration;
+
+#[cfg(os = "windows")]
+#[link(name = "ws2_32")]
+extern "C" {
+    fn WSAPoll(fds: *PollEntry, count: u32, timeout: i32) -> i32;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn Sleep(milliseconds: u32);
+}
+
+/// `WSAPOLLFD`.
+#[cfg(os = "windows")]
+#[copy]
+struct PollEntry {
+    fd: isize,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(os = "windows")]
+const POLLERR: i16 = 1;
+#[cfg(os = "windows")]
+const POLLHUP: i16 = 2;
+#[cfg(os = "windows")]
+const POLLNVAL: i16 = 4;
+#[cfg(os = "windows")]
+const POLLWRNORM: i16 = 16;
+/// `POLLRDNORM | POLLRDBAND`.
+#[cfg(os = "windows")]
+const POLLIN: i16 = 768;
+
+#[cfg(os = "windows")]
+#[copy]
+struct Watch {
+    fd: i32,
+    key: usize,
+    interest: Interest,
+}
+
+#[cfg(os = "windows")]
+struct Shared {
+    watched: Mutex<Vec<Watch>>,
+    /// One more than the key of the `Waker`, once one is made; zero before.
+    waker: Atomic<u64>,
+    /// The two ends of the waker's sockets, once made: the poller reads the first.
+    wake: Mutex<Vec<Fd>>,
+}
+
+#[cfg(os = "windows")]
+fn new_shared() -> Result<Shared, Error> {
+    // `WSAPoll` needs Winsock started, even before any socket of this program was made
+    os::winsock_startup();
+    Ok(Shared { watched: Mutex::new(Vec::new()), waker: Atomic::new(0), wake: Mutex::new(Vec::new()) })
+}
+
+#[cfg(os = "windows")]
+fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: bool) -> Result<(), Error> {
+    let mut watched = shared.watched.lock();
+    let mut i = 0;
+    while i < watched.len() {
+        if watched[i].fd == fd {
+            // a socket that was dropped without `delete` leaves its handle here, and the
+            // system may give the number to a new one: that one takes its place
+            watched.as_mut_slice()[i] = Watch { fd, key, interest };
+            return Ok(());
+        }
+        i += 1;
+    }
+    if again {
+        return Err(Error::new(ErrorKind::NotFound, "a socket the poller does not watch"));
+    }
+    watched.push(Watch { fd, key, interest });
+    Ok(())
+}
+
+#[cfg(os = "windows")]
+fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
+    let mut watched = shared.watched.lock();
+    let mut i = 0;
+    while i < watched.len() {
+        if watched[i].fd == fd {
+            watched.remove(i);
+            return Ok(());
+        }
+        i += 1;
+    }
+    Err(Error::new(ErrorKind::NotFound, "a socket the poller does not watch"))
+}
+
+#[cfg(os = "windows")]
+fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>, waker: Option<usize>) -> Result<(), Error> {
+    let mut entries: Vec<PollEntry> = Vec::new();
+    let mut keys: Vec<Watch> = Vec::new();
+    {
+        let watched = shared.watched.lock();
+        for watch in watched.iter() {
+            let mut wanted: i16 = 0;
+            if watch.interest.readable {
+                wanted = wanted | POLLIN;
+            }
+            if watch.interest.writable {
+                wanted = wanted | POLLWRNORM;
+            }
+            entries.push(PollEntry { fd: watch.fd as isize, events: wanted, revents: 0 });
+            keys.push(*watch);
+        }
+    }
+    let mut wake_at = entries.len();
+    if waker.is_some() {
+        let wake = shared.wake.lock();
+        if wake.len() == 2 {
+            wake_at = entries.len();
+            entries.push(PollEntry { fd: wake[0].handle(), events: POLLIN, revents: 0 });
+        }
+    }
+    if entries.is_empty() {
+        // nothing to wait on: wait out the time, as a wait with nothing ready would
+        let millis = millis_of(limit);
+        if millis >= 0 {
+            unchecked {
+                Sleep(millis as u32);
+            }
+        }
+        return Ok(());
+    }
+    let n = unchecked { WSAPoll(entries.as_ptr(), entries.len() as u32, millis_of(limit)) };
+    if n < 0 {
+        return Err(Error::from_code(os::last_socket_error(), "waiting for events"));
+    }
+    let mut i = 0;
+    while i < entries.len() {
+        let got = entries[i].revents;
+        if got & POLLNVAL != 0 && i < keys.len() {
+            // a socket that was closed: it leaves the poller, as it does on other systems
+            let _ = unregister(shared, keys[i].fd);
+        } else if got != 0 {
+            if i == wake_at && i >= keys.len() {
+                drain_waker(shared);
+                events.push(Event { key: waker.unwrap_or(0), readable: true, writable: false, hangup: false, error: false });
+            } else {
+                let watch = keys[i];
+                let hangup = got & POLLHUP != 0;
+                events.push(Event {
+                        key: watch.key,
+                        readable: got & POLLIN != 0 || (hangup && watch.interest.readable),
+                        writable: got & POLLWRNORM != 0,
+                        hangup,
+                        error: got & (POLLERR | POLLNVAL) != 0,
+                    });
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Read what wakes left, so that the next wait waits again.
+#[cfg(os = "windows")]
+fn drain_waker(shared: &Shared) {
+    let mut wake = shared.wake.lock();
+    if wake.len() != 2 {
+        return;
+    }
+    let mut room: [u8; 64] = [0; 64];
+    loop {
+        match wake[0].read(room.as_mut_slice()) {
+            Ok(n) => {
+                if n < room.len() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error> {
+    let (reader, writer) = match os::socket_pair() {
+        Ok(pair) => pair,
+        Err(code) => return Err(Error::from_code(code, "making a waker")),
+    };
+    for end in [&reader, &writer] {
+        if let Err(code) = end.set_nonblocking(true) {
+            return Err(Error::from_code(code, "making a waker"));
+        }
+    }
+    let mut wake = shared.wake.lock();
+    wake.push(reader);
+    wake.push(writer);
+    Ok(shared.clone())
+}
+
+#[cfg(os = "windows")]
+fn wake_queue(shared: &Shared) -> Result<(), Error> {
+    let mut wake = shared.wake.lock();
+    if wake.len() != 2 {
+        return Err(Error::new(ErrorKind::NotFound, "the poller's waker"));
+    }
+    let one: [u8; 1] = [1];
+    match wake[1].write(one.as_slice()) {
+        Ok(_) => Ok(()),
+        // a full pair wakes the poller as well
+        Err(code) => {
+            if code == os::EAGAIN {
+                Ok(())
+            } else {
+                Err(Error::from_code(code, "waking a poller"))
+            }
+        }
+    }
+}

@@ -1,0 +1,1454 @@
+use super::*;
+use super::consts::{AggCx, ConstCx};
+use super::extern_abi::{extern_ty_problem, number_variants, reflect_blocker, stores_inline};
+
+/// Longest prefix of `path` that names an existing package.
+fn package_prefix_len(path: &[String], packages: &BTreeSet<String>) -> usize {
+    (1..=path.len()).rev().find(|k| packages.contains(&path[..*k].join("/"))).unwrap_or(0)
+}
+
+/// Packages a package depends on, derived from its `use` declarations. Every package other
+/// than `core` implicitly depends on `core`.
+pub fn package_deps(
+    pkg: &str,
+    trees: &[&ItemTree],
+    packages: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    if pkg != CORE && packages.contains(CORE) {
+        deps.insert(CORE.to_string());
+    }
+    for tree in trees {
+        for u in &tree.uses {
+            let k = package_prefix_len(&u.path, packages);
+            if k > 0 {
+                let dep = u.path[..k].join("/");
+                if dep != pkg {
+                    deps.insert(dep);
+                }
+            }
+        }
+    }
+    deps
+}
+
+pub struct PackageInput<'a> {
+    pub path: String,
+    pub files: Vec<(FileId, &'a ItemTree)>,
+    /// The dependency this package belongs to; empty for the project's own packages.
+    pub owner: String,
+    /// First path segments this package may import: its own packages, `core` and the
+    /// dependencies its manifest declares. `None` allows every package.
+    pub visible_roots: Option<BTreeSet<String>>,
+    /// The files of the package that hold tests only (`*_test.ebe`).
+    pub test_files: BTreeSet<FileId>,
+    /// Packages of the project that are programs of their own (`[bin]` in `ebe.toml`), with
+    /// the name of each: no other package may import them.
+    pub binaries: BTreeMap<String, String>,
+}
+
+pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
+    let mut diags: Vec<(FileId, Diagnostic)> = Vec::new();
+    let mut types = BTreeMap::new();
+    let mut values = BTreeMap::new();
+    let mut own_arity = HashMap::new();
+    let mut own_traits: BTreeMap<DefId, usize> = BTreeMap::new();
+    // `struct Box<T: ?Sized>`: the type parameters a `dyn` type can stand in for
+    let mut own_unsized: HashMap<DefId, Vec<u32>> = HashMap::new();
+    let mut def_info = BTreeMap::new();
+
+    // 1. names
+    for (file, tree) in &input.files {
+        for d in &tree.diagnostics {
+            diags.push((*file, d.clone()));
+        }
+        for (index, def) in tree.defs.iter().enumerate() {
+            let id = DefId { file: *file, index: index as u32 };
+            def_info.insert(id, DefInfo { name_span: def.name_span, doc: def.doc.clone() });
+            if def.parent_impl.is_some() || def.parent_trait.is_some() {
+                continue;
+            }
+            let table = match def.kind {
+                DefKind::Struct(_) | DefKind::Enum(_) => {
+                    own_arity.insert(id, def.generics.len());
+                    let unsized_params = maybe_unsized(&def.bounds, &def.generics);
+                    if !unsized_params.is_empty() {
+                        own_unsized.insert(id, unsized_params);
+                    }
+                    &mut types
+                }
+                DefKind::Trait(_) => &mut types,
+                DefKind::Fn(_) | DefKind::Const(_) | DefKind::Static(_) => &mut values,
+            };
+            if table.contains_key(&def.name) {
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        def.name_span,
+                        format!("`{}` is defined more than once in this package", def.name),
+                    ),
+                ));
+            } else {
+                table.insert(def.name.clone(), id);
+                if matches!(def.kind, DefKind::Trait(_)) {
+                    own_traits.insert(id, def.generics.len());
+                }
+            }
+        }
+    }
+
+    // 2. imports
+    let mut imports: BTreeMap<FileId, BTreeMap<String, Import>> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        let table = imports.entry(*file).or_default();
+        for u in &tree.uses {
+            let k = package_prefix_len(&u.path, &env.packages);
+            let mut import = Import { span: u.span, ..Import::default() };
+            if k == 0 {
+                diags.push((
+                    *file,
+                    Diagnostic::error(u.span, format!("unknown package `{}`", u.path[0])),
+                ));
+                continue;
+            }
+            let pkg = u.path[..k].join("/");
+            if let Some(visible) = &input.visible_roots
+                && !visible.contains(&u.path[0])
+            {
+                let (whose, manifest) = if input.owner.is_empty() {
+                    ("this project".to_string(), "ebe.toml".to_string())
+                } else {
+                    (format!("`{}`", input.owner), "its ebe.toml".to_string())
+                };
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "package `{}` is not a dependency of {whose}; add it to \
+                             `[dependencies]` in {manifest}",
+                            u.path[0]
+                        ),
+                    ),
+                ));
+                continue;
+            }
+            if pkg == input.path {
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        "a package cannot import itself; its items are already in scope",
+                    ),
+                ));
+                continue;
+            }
+            if let Some(program) = input.binaries.get(&pkg) {
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "package `{}` is the program `{program}` (`[bin.{program}]` in ebe.toml), \
+                             and a program cannot be imported; move what is shared to another package",
+                            pkg.replace('/', "::")
+                        ),
+                    ),
+                ));
+                continue;
+            }
+            match env.cycle_through(&input.path, &pkg) {
+                // a test's import that closes a cycle is reported there alone
+                Some((cycle, true)) if input.test_files.contains(file) => diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "import cycle: {cycle}; a test of `{}` cannot use a package that uses \
+                             `{}`; test it from that package, or from a program",
+                            input.path.replace('/', "::"),
+                            input.path.replace('/', "::")
+                        ),
+                    ),
+                )),
+                Some((cycle, false)) => diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "import cycle: {cycle}; packages cannot import each other, so move \
+                             what they share into a package of its own"
+                        ),
+                    ),
+                )),
+                _ => {}
+            }
+            let Some(scope) = env.scopes.get(&pkg) else {
+                // the import that closes a cycle: the package has no scope yet, and what is
+                // reached through it fails without a word (see `CUT_BY_CYCLE`)
+                if k == u.path.len() {
+                    import.package = Some(pkg);
+                    table.insert(u.path[k - 1].clone(), import);
+                } else if !env.in_cycle(&pkg) {
+                    diags.push((
+                        *file,
+                        Diagnostic::error(u.span, format!("package `{}` is not available here", pkg.replace('/', "::"))),
+                    ));
+                }
+                continue;
+            };
+            if k == u.path.len() {
+                import.package = Some(pkg);
+            } else if k + 1 == u.path.len() {
+                let name = &u.path[k];
+                let ty = scope.types.get(name).copied();
+                let value = scope.values.get(name).copied();
+                let visible = |id: DefId| {
+                    scope.adts.get(&id).map(|a| a.is_pub).unwrap_or(false)
+                        || scope.fns.get(&id).map(|f| f.is_pub).unwrap_or(false)
+                        || scope.consts.get(&id).map(|c| c.is_pub).unwrap_or(false)
+                        || scope.statics.get(&id).map(|s| s.is_pub).unwrap_or(false)
+                        || scope.traits.get(&id).map(|t| t.is_pub).unwrap_or(false)
+                };
+                if ty.is_none() && value.is_none() {
+                    diags.push((
+                        *file,
+                        Diagnostic::error(
+                            u.span,
+                            format!("cannot find `{name}` in package `{}`", pkg.replace('/', "::")),
+                        ),
+                    ));
+                    continue;
+                }
+                import.ty = ty.filter(|id| visible(*id));
+                import.value = value.filter(|id| visible(*id));
+                if import.ty.is_none() && import.value.is_none() {
+                    diags.push((
+                        *file,
+                        Diagnostic::error(
+                            u.span,
+                            format!("`{name}` is private to package `{}`", pkg.replace('/', "::")),
+                        ),
+                    ));
+                    continue;
+                }
+            } else {
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!("cannot resolve `{}`", u.path.join("::")),
+                    ),
+                ));
+                continue;
+            }
+            // An imported trait is used by every method called through it, which the
+            // item tree cannot see: it only looked for the name.
+            if import.ty.is_some_and(|id| scope.traits.contains_key(&id)) {
+                diags.retain(|(f, d)| {
+                    !(f == file
+                        && d.span == u.span
+                        && d.severity == crate::ty::Severity::Warning
+                        && d.message.starts_with("unused import"))
+                });
+            }
+            let local = u.local_name().to_string();
+            match table.entry(local) {
+                std::collections::btree_map::Entry::Occupied(e) => diags.push((
+                    *file,
+                    Diagnostic::error(u.span, format!("`{}` is imported more than once", e.key())),
+                )),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(import);
+                }
+            }
+        }
+    }
+
+    // 3. type definitions
+    // Constants come before types: an array length may be one.
+    let consts = {
+        let mut cx = ConstCx {
+            input,
+            env,
+            types: &types,
+            values: &values,
+            imports: &imports,
+            own_arity: &own_arity,
+            own_traits: &own_traits,
+            done: BTreeMap::new(),
+            visiting: Vec::new(),
+            diags: Vec::new(),
+            pending: Vec::new(),
+        };
+        for (file, tree) in &input.files {
+            for (index, def) in tree.defs.iter().enumerate() {
+                if matches!(def.kind, DefKind::Const(_)) {
+                    cx.define(DefId { file: *file, index: index as u32 });
+                }
+            }
+        }
+        diags.append(&mut cx.diags);
+        (cx.done, cx.pending)
+    };
+    let (mut consts, pending_consts) = consts;
+
+    let mut adts: BTreeMap<DefId, AdtDef> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        let resolver = Resolver {
+            env,
+            pkg: &input.path,
+            file: None,
+            types: &types,
+            values: &values,
+            imports: imports.get(file),
+            own_arity: Some(&own_arity),
+            own_consts: Some(&consts),
+            own_traits: Some(&own_traits),
+            own_trait_defs: None,
+            own_unsized: Some(&own_unsized),
+        };
+        for (index, def) in tree.defs.iter().enumerate() {
+            let id = DefId { file: *file, index: index as u32 };
+            let mut local = Vec::new();
+            let cx = TyCx::new(&def.generics, None);
+            let resolve_fields = |fields: &[crate::item_tree::FieldDecl],
+                                      local: &mut Vec<Diagnostic>| {
+                let mut seen = BTreeSet::new();
+                fields
+                    .iter()
+                    .map(|f| {
+                        if !seen.insert(f.name.clone()) {
+                            local.push(Diagnostic::error(
+                                f.span,
+                                format!("field `{}` is declared more than once", f.name),
+                            ));
+                        }
+                        FieldDef {
+                            name: f.name.clone(),
+                            ty: resolver.resolve_type(&f.ty, &cx, local),
+                            is_pub: f.is_pub,
+                            doc: f.doc.clone(),
+                            attrs: f.attrs.clone(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if matches!(def.kind, DefKind::Struct(_) | DefKind::Enum(_))
+                && let Some(pred) =
+                    def.bounds.iter().find(|p| p.bounds.iter().any(|b| !is_maybe_sized(b)))
+            {
+                local.push(Diagnostic::error(
+                    pred.span,
+                    "a struct or an enum cannot ask anything of its type parameters; put the \
+                     bound on the functions and impls that need it",
+                ));
+            }
+            let (kind, copy, reflect, type_attrs) = match &def.kind {
+                DefKind::Struct(s) => (
+                    AdtKind::Struct(resolve_fields(&s.fields, &mut local)),
+                    s.copy,
+                    s.reflect,
+                    s.attrs.clone(),
+                ),
+                DefKind::Enum(e) => {
+                    let mut seen = BTreeSet::new();
+                    let variants = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            if !seen.insert(v.name.clone()) {
+                                local.push(Diagnostic::error(
+                                    v.span,
+                                    format!("variant `{}` is declared more than once", v.name),
+                                ));
+                            }
+                            VariantDef {
+                                name: v.name.clone(),
+                                kind: v.kind,
+                                fields: resolve_fields(&v.fields, &mut local),
+                                value: 0,
+                                doc: v.doc.clone(),
+                                attrs: v.attrs.clone(),
+                            }
+                        })
+                        .collect();
+                    let variants = number_variants(variants, &e.variants, &resolver, &mut local);
+                    (AdtKind::Enum(variants), e.copy, e.reflect, e.attrs.clone())
+                }
+                _ => continue,
+            };
+            // a field of a type that may be a `dyn` type would have no size
+            let unsized_params = own_unsized.get(&id);
+            let decls: Vec<&crate::item_tree::FieldDecl> = match &def.kind {
+                DefKind::Struct(s) => s.fields.iter().collect(),
+                DefKind::Enum(e) => e.variants.iter().flat_map(|v| v.fields.iter()).collect(),
+                _ => Vec::new(),
+            };
+            let resolved: Vec<&FieldDef> = match &kind {
+                AdtKind::Struct(fields) => fields.iter().collect(),
+                AdtKind::Enum(variants) => variants.iter().flat_map(|v| v.fields.iter()).collect(),
+            };
+            for (decl, field) in decls.iter().zip(resolved) {
+                let mut held = &field.ty;
+                while let Ty::Array(elem, _) = held {
+                    held = elem;
+                }
+                if let Ty::Param(i) = held
+                    && unsized_params.is_some_and(|u| u.contains(i))
+                {
+                    local.push(Diagnostic::error(
+                        decl.span,
+                        format!(
+                            "`{}` may be a `dyn` type, which has no size of its own: a field holds \
+                             it behind a pointer, as in `*{0}`",
+                            def.generics[*i as usize]
+                        ),
+                    ));
+                }
+            }
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+            if types.get(&def.name) != Some(&id) {
+                continue; // duplicate definition, already reported
+            }
+            adts.insert(
+                id,
+                AdtDef {
+                    id,
+                    name: def.name.clone(),
+                    generics: def.generics.clone(),
+                    kind,
+                    copy,
+                    reflect,
+                    is_pub: def.is_pub,
+                    drop_fn: None,
+                    hooks: Hooks::default(),
+                    maybe_unsized: own_unsized.get(&id).cloned().unwrap_or_default(),
+                    package: input.path.clone(),
+                    doc: def.doc.clone(),
+                    attrs: type_attrs,
+                },
+            );
+        }
+    }
+
+    // 3b. traits; their methods are added with the other functions
+    let mut traits: BTreeMap<DefId, TraitDef> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        for (index, def) in tree.defs.iter().enumerate() {
+            let DefKind::Trait(decl) = &def.kind else { continue };
+            let id = DefId { file: *file, index: index as u32 };
+            if types.get(&def.name) != Some(&id) {
+                continue; // duplicate definition, already reported
+            }
+            let mut later = |span: Span, what: &str| {
+                diags.push((*file, Diagnostic::error(span, format!("{what} are not supported yet"))));
+            };
+            if let Some(pred) = def.bounds.first() {
+                later(pred.span, "bounds on the type parameters of a trait");
+            }
+            let mut generics = vec!["Self".to_string()];
+            generics.extend(def.generics.iter().cloned());
+            let resolver = Resolver {
+                env,
+                pkg: &input.path,
+                file: None,
+                types: &types,
+                values: &values,
+                imports: imports.get(file),
+                own_arity: Some(&own_arity),
+                own_consts: Some(&consts),
+                own_traits: Some(&own_traits),
+                own_trait_defs: None,
+                own_unsized: Some(&own_unsized),
+            };
+            let cx = TyCx::new(&generics, Some(&Ty::Param(0)));
+            let mut local = Vec::new();
+            let mut supertraits = Vec::new();
+            for sup in &decl.supertraits {
+                if sup.maybe || !sup.assoc.is_empty() {
+                    local.push(Diagnostic::error(sup.span, "expected the name of a trait"));
+                    continue;
+                }
+                if let Some(tr) = resolver.resolve_trait_ref(sup, &cx, &mut local)
+                    && !supertraits.contains(&tr)
+                {
+                    supertraits.push(tr);
+                }
+            }
+            let mut assoc_types: Vec<String> = Vec::new();
+            for (name, span) in &decl.assoc_types {
+                if assoc_types.contains(name) || generics.contains(name) {
+                    local.push(Diagnostic::error(*span, format!("`{name}` is declared more than once")));
+                } else {
+                    assoc_types.push(name.clone());
+                }
+            }
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+            traits.insert(
+                id,
+                TraitDef {
+                    id,
+                    name: def.name.clone(),
+                    package: input.path.clone(),
+                    is_pub: def.is_pub,
+                    generics,
+                    supertraits,
+                    assoc_unsized: assoc_types
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| decl.assoc_unsized.contains(name))
+                        .map(|(i, _)| i as u32)
+                        .collect(),
+                    assoc_types,
+                    methods: BTreeMap::new(),
+                    method_order: Vec::new(),
+                    doc: def.doc.clone(),
+                },
+            );
+        }
+    }
+    // A trait that is its own supertrait, directly or through others, asks for itself. Only
+    // traits of this package can form such a ring: the others were finished before it.
+    let ring: Vec<DefId> = traits
+        .keys()
+        .copied()
+        .filter(|start| {
+            let mut seen = BTreeSet::new();
+            let mut todo: Vec<DefId> =
+                traits[start].supertraits.iter().map(|s| s.trait_id).collect();
+            while let Some(id) = todo.pop() {
+                if id == *start {
+                    return true;
+                }
+                if seen.insert(id)
+                    && let Some(tr) = traits.get(&id)
+                {
+                    todo.extend(tr.supertraits.iter().map(|s| s.trait_id));
+                }
+            }
+            false
+        })
+        .collect();
+    for id in ring {
+        let span = def_info.get(&id).map_or((0, 0), |d| d.name_span);
+        let name = traits[&id].name.clone();
+        diags.push((id.file, Diagnostic::error(span, format!("trait `{name}` is its own supertrait"))));
+        if let Some(tr) = traits.get_mut(&id) {
+            tr.supertraits.clear();
+        }
+    }
+
+    // constants of struct, enum, tuple and array types, now that the types are known
+    {
+        let mut agg = AggCx {
+            input,
+            env,
+            types: &types,
+            values: &values,
+            imports: &imports,
+            own_arity: &own_arity,
+            own_traits: &own_traits,
+            adts: &adts,
+            consts: &mut consts,
+            visiting: Vec::new(),
+            diags: Vec::new(),
+        };
+        for id in &pending_consts {
+            agg.define(*id);
+        }
+        diags.append(&mut agg.diags);
+    }
+
+    // 4. functions, methods and constants
+    let mut impls: BTreeMap<ImplId, ImplDef> = BTreeMap::new();
+    let mut impl_spans: BTreeMap<ImplId, Span> = BTreeMap::new();
+    // Impls of the traits the compiler turns to, with the type each is for.
+    let mut lang_impls: Vec<(ImplId, DefId, LangTrait)> = Vec::new();
+    // The methods each trait declares. They are put into the traits afterwards: signatures
+    // are resolved while the traits are looked at.
+    let mut trait_methods: BTreeMap<DefId, (BTreeMap<String, DefId>, Vec<DefId>)> = BTreeMap::new();
+    let mut fns: BTreeMap<DefId, FnSig> = BTreeMap::new();
+    let mut statics: BTreeMap<DefId, StaticSig> = BTreeMap::new();
+    let mut methods: BTreeMap<DefId, BTreeMap<String, DefId>> = BTreeMap::new();
+    let mut prim_methods: BTreeMap<String, BTreeMap<String, DefId>> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        let resolver = Resolver {
+            env,
+            pkg: &input.path,
+            file: None,
+            types: &types,
+            values: &values,
+            imports: imports.get(file),
+            own_arity: Some(&own_arity),
+            own_consts: Some(&consts),
+            own_traits: Some(&own_traits),
+            own_trait_defs: Some(&traits),
+            own_unsized: Some(&own_unsized),
+        };
+        // impl targets
+        let mut impl_targets: Vec<Option<ImplTarget>> = Vec::new();
+        let mut all_impl_bounds: Vec<Vec<Bound>> = Vec::new();
+        // what each impl of a trait says the trait's associated types are, by name
+        let mut all_impl_assoc: Vec<Vec<(String, Ty)>> = Vec::new();
+        for (impl_index, imp) in tree.impls.iter().enumerate() {
+            let mut local = Vec::new();
+            let plain = TyCx::new(&imp.generics, None);
+            let impl_bounds = resolver.resolve_bounds(&imp.bounds, &plain, &[], &mut local);
+            let known = resolver.elaborate(&impl_bounds);
+            let cx = TyCx { bounds: &known, ..plain };
+            let ty = resolver.resolve_type(&imp.target, &cx, &mut local);
+            all_impl_bounds.push(impl_bounds.clone());
+            all_impl_assoc.push(Vec::new());
+            if let Some(bound) = &imp.trait_ref {
+                // `impl Trait for Type`: any package may write one, for any type with a head
+                let cx = TyCx { self_ty: Some(&ty), ..cx };
+                if !bound.assoc.is_empty() {
+                    local.push(Diagnostic::error(
+                        bound.span,
+                        "an impl says what an associated type is in its body: `type Item = ..;`",
+                    ));
+                }
+                let trait_ref = resolver.resolve_trait_ref(bound, &cx, &mut local);
+                let head_ok = match &ty {
+                    Ty::Error => false,
+                    Ty::Param(_) => {
+                        local.push(Diagnostic::error(
+                            imp.header_span,
+                            "a trait is implemented for one type at a time; an impl for every \
+                             `T` at once is not supported",
+                        ));
+                        false
+                    }
+                    other if head_key(other).is_none() => {
+                        local.push(Diagnostic::error(
+                            imp.header_span,
+                            "a trait can be implemented for a struct, an enum, a built-in type \
+                             such as `i32` or `str`, or a `[T]`",
+                        ));
+                        false
+                    }
+                    _ => true,
+                };
+                let mut target = None;
+                if let (Some(trait_ref), true) = (trait_ref, head_ok) {
+                    let mut used = vec![false; imp.generics.len()];
+                    let mut mark = |t: &Ty| {
+                        if let Ty::Param(i) = t
+                            && let Some(slot) = used.get_mut(*i as usize)
+                        {
+                            *slot = true;
+                        }
+                    };
+                    ty.walk(&mut mark);
+                    trait_ref.args.iter().for_each(|a| a.walk(&mut mark));
+                    if let Some(unused) = used.iter().position(|u| !u) {
+                        local.push(Diagnostic::error(
+                            imp.header_span,
+                            format!(
+                                "type parameter `{}` does not appear in the type the impl is for",
+                                imp.generics[unused]
+                            ),
+                        ));
+                    } else if let Some(problem) = marker_impl_problem(
+                        Marker::ALL.into_iter().find(|m| resolver.core_type(m.name()) == Some(trait_ref.trait_id)),
+                        imp,
+                        whole_type(&ty, &adts, imp.generics.len()),
+                    ) {
+                        local.push(Diagnostic::error(imp.header_span, problem));
+                    } else if let Some(lang) = lang_trait(&resolver, trait_ref.trait_id).filter(|lang| {
+                        !whole_type(&ty, &adts, imp.generics.len())
+                            || (*lang == LangTrait::Drop && !impl_bounds.is_empty())
+                    }) {
+                        let name = lang.name();
+                        let msg = if lang == LangTrait::Drop && !impl_bounds.is_empty() {
+                            "`Drop` is implemented where the type is declared, for the type as a \
+                             whole and without bounds, as in `impl<T> Drop for Pair<T>`: every \
+                             value of the type must be droppable"
+                                .to_string()
+                        } else {
+                            format!(
+                                "`{name}` is implemented where the type is declared, for the type as \
+                                 a whole, as in `impl<T> {name} for Pair<T>`: it changes what the \
+                                 language itself does with the type"
+                            )
+                        };
+                        local.push(Diagnostic::error(imp.header_span, msg));
+                    } else {
+                        let id = ImplId { file: *file, index: impl_index as u32 };
+                        impl_spans.insert(id, imp.header_span);
+                        if let (Some(lang), Ty::Adt(adt, _)) = (lang_trait(&resolver, trait_ref.trait_id), &ty) {
+                            lang_impls.push((id, *adt, lang));
+                        }
+                        // the associated types the trait declares, each given once
+                        let (trait_name, names, may_be_unsized) = resolver
+                            .trait_info(trait_ref.trait_id)
+                            .map(|t| (t.name.clone(), t.assoc_types.clone(), t.assoc_unsized.clone()))
+                            .unwrap_or_default();
+                        let unsized_params = maybe_unsized(&imp.bounds, &imp.generics);
+                        let mut given: Vec<(String, Ty)> = Vec::new();
+                        for (name, value, span) in &imp.assoc_types {
+                            if !names.contains(name) {
+                                let hint = crate::ty::did_you_mean(name, names.iter().map(String::as_str));
+                                local.push(Diagnostic::error(
+                                    *span,
+                                    format!("`{name}` is not an associated type of trait `{trait_name}`{hint}"),
+                                ));
+                            } else if given.iter().any(|(n, _)| n == name) {
+                                local.push(Diagnostic::error(*span, format!("`{name}` is given more than once")));
+                            } else {
+                                // a value of the type is held unless the trait says it may not be
+                                let index = names.iter().position(|n| n == name).unwrap_or(0) as u32;
+                                let value = match value {
+                                    TypeRef::Dyn(bound) if may_be_unsized.contains(&index) => {
+                                        resolver.resolve_dyn(bound, &cx, &mut local)
+                                    }
+                                    _ => resolver.resolve_type(value, &cx, &mut local),
+                                };
+                                let sizeless = matches!(&value, Ty::Dyn(_))
+                                    || matches!(&value, Ty::Param(i) if unsized_params.contains(i));
+                                if sizeless && !may_be_unsized.contains(&index) {
+                                    local.push(Diagnostic::error(
+                                        *span,
+                                        format!(
+                                            "`{name}` cannot be a type without a size of its own: \
+                                             trait `{trait_name}` does not declare it `?Sized`"
+                                        ),
+                                    ));
+                                }
+                                given.push((name.clone(), value));
+                            }
+                        }
+                        let missing: Vec<String> = names
+                            .iter()
+                            .filter(|n| !given.iter().any(|(g, _)| g == *n))
+                            .map(|n| format!("`type {n} = ..;`"))
+                            .collect();
+                        if !missing.is_empty() {
+                            local.push(Diagnostic::error(
+                                imp.header_span,
+                                format!("the impl of `{trait_name}` is missing {}", missing.join(", ")),
+                            ));
+                        }
+                        let assoc: Vec<(String, Ty)> = names
+                            .iter()
+                            .map(|n| {
+                                let ty = given.iter().find(|(g, _)| g == n).map_or(Ty::Error, |(_, t)| t.clone());
+                                (n.clone(), ty)
+                            })
+                            .collect();
+                        impls.insert(
+                            id,
+                            ImplDef {
+                                id,
+                                package: input.path.clone(),
+                                owner: input.owner.clone(),
+                                generics: imp.generics.clone(),
+                                bounds: impl_bounds,
+                                trait_ref,
+                                self_ty: ty.clone(),
+                                assoc_types: assoc.iter().map(|(_, t)| t.clone()).collect(),
+                                methods: BTreeMap::new(),
+                                negative: imp.negative,
+                            },
+                        );
+                        if let Some(slot) = all_impl_assoc.last_mut() {
+                            *slot = assoc;
+                        }
+                        target = Some(ImplTarget::Trait(id, ty.clone()));
+                    }
+                }
+                impl_targets.push(target);
+                diags.extend(local.into_iter().map(|d| (*file, d)));
+                continue;
+            }
+            let target = match &ty {
+                Ty::Adt(id, args) if adts.contains_key(id) => {
+                    let in_order =
+                        args.iter().enumerate().all(|(i, a)| *a == Ty::Param(i as u32));
+                    if !in_order || args.len() != imp.generics.len() {
+                        local.push(Diagnostic::error(
+                            imp.span,
+                            "an impl must use exactly the type's own generic parameters, in order \
+                             (for example `impl<T> Vec<T>`)",
+                        ));
+                        None
+                    } else {
+                        Some(ImplTarget::Inherent(Some(*id), ty.clone()))
+                    }
+                }
+                // the standard library gives built-in types their methods
+                _ if input.path == CORE && prim_key(&ty).is_some() && imp.generics.is_empty() => {
+                    Some(ImplTarget::Inherent(None, ty.clone()))
+                }
+                // and views their methods, for every element type: `impl<T> [T]`
+                Ty::Slice(elem, _) if input.path == CORE && imp.generics.len() == 1 && **elem == Ty::Param(0) => {
+                    Some(ImplTarget::Inherent(None, ty.clone()))
+                }
+                Ty::Error => None,
+                _ => {
+                    local.push(Diagnostic::error(
+                        imp.span,
+                        "impl blocks are only allowed for structs and enums defined in the same \
+                         package; to give another type methods, write a trait and implement it \
+                         for the type",
+                    ));
+                    None
+                }
+            };
+            impl_targets.push(target);
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+        }
+
+        for (index, def) in tree.defs.iter().enumerate() {
+            let id = DefId { file: *file, index: index as u32 };
+            let mut local = Vec::new();
+            if let DefKind::Fn(f) = &def.kind {
+                let target = def.parent_impl.and_then(|i| impl_targets[i as usize].clone());
+                if def.parent_impl.is_some() && target.is_none() {
+                    continue; // broken impl, already reported
+                }
+                let trait_decl = def.parent_trait.map(|i| DefId { file: *file, index: i });
+                if trait_decl.is_some_and(|t| !traits.contains_key(&t)) {
+                    continue; // a second trait of the same name, already reported
+                }
+                let mut generics: Vec<String> = match (def.parent_impl, trait_decl) {
+                    (Some(i), _) => tree.impls[i as usize].generics.clone(),
+                    (None, Some(t)) => traits[&t].generics.clone(),
+                    (None, None) => Vec::new(),
+                };
+                let impl_arity = generics.len() as u32;
+                let outer = if trait_decl.is_some() { "trait" } else { "impl" };
+                for g in &def.generics {
+                    if generics.contains(g) {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("generic parameter `{g}` is already declared by the {outer}"),
+                        ));
+                    }
+                    generics.push(g.clone());
+                }
+                let self_ty = match (&target, trait_decl) {
+                    (Some(ImplTarget::Inherent(_, ty) | ImplTarget::Trait(_, ty)), _) => Some(ty.clone()),
+                    (None, Some(_)) => Some(Ty::Param(0)),
+                    (None, None) => None,
+                };
+                // the associated types that can be named as they are: what the impl says they
+                // are, or in a trait, whatever the impl for `Self` will say
+                let assoc: Vec<(String, Ty)> = match (def.parent_impl, trait_decl) {
+                    (Some(i), _) => all_impl_assoc[i as usize].clone(),
+                    (None, Some(t)) => traits[&t]
+                        .assoc_types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            let proj = Proj {
+                                self_ty: Ty::Param(0),
+                                trait_ref: TraitRef { trait_id: t, args: (1..impl_arity).map(Ty::Param).collect() },
+                                assoc: i as u32,
+                            };
+                            (name.clone(), Ty::Proj(Box::new(proj)))
+                        })
+                        .collect(),
+                    (None, None) => Vec::new(),
+                };
+                let mut bounds: Vec<Bound> =
+                    def.parent_impl.map(|i| all_impl_bounds[i as usize].clone()).unwrap_or_default();
+                let own_bounds = bounds.len() as u32;
+                // in a trait, `Self` implements the trait: that is what gives `Self::Item`
+                // of a supertrait its meaning
+                let mut in_scope = bounds.clone();
+                if let Some(t) = trait_decl {
+                    let args = (1..impl_arity).map(Ty::Param).collect();
+                    let trait_ref = TraitRef { trait_id: t, args };
+                    in_scope.insert(0, Bound { ty: Ty::Param(0), trait_ref, assoc_eq: Vec::new() });
+                }
+                let plain = TyCx { generics: &generics, self_ty: self_ty.as_ref(), bounds: &[], assoc: &assoc, holes: false };
+                for bound in resolver.resolve_bounds(&def.bounds, &plain, &in_scope, &mut local) {
+                    if !bounds.contains(&bound) {
+                        in_scope.push(bound.clone());
+                        bounds.push(bound);
+                    }
+                }
+                let known = resolver.elaborate(&in_scope);
+                let cx = TyCx { bounds: &known, ..plain };
+                let mut params = Vec::new();
+                let mut param_mut = Vec::new();
+                if let (Some(kind), Some(self_ty)) = (f.self_param, &self_ty) {
+                    let ty = match kind {
+                        SelfKind::Value => self_ty.clone(),
+                        SelfKind::Ref => Ty::reference(self_ty.clone(), false),
+                        SelfKind::RefMut => Ty::reference(self_ty.clone(), true),
+                    };
+                    params.push(("self".to_string(), ty));
+                    param_mut.push(false);
+                }
+                for p in &f.params {
+                    params.push((p.name.clone(), resolver.resolve_type(&p.ty, &cx, &mut local)));
+                    param_mut.push(p.mutable);
+                }
+                let ret = resolver.resolve_type(&f.ret, &cx, &mut local);
+                let is_extern = f.extern_abi.is_some();
+                if is_extern {
+                    if !generics.is_empty() {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            "extern functions cannot be generic",
+                        ));
+                    }
+                    let reason = |problem: String| {
+                        if problem.is_empty() { problem } else { format!(": {problem}") }
+                    };
+                    for (name, ty) in &params {
+                        if let Some(problem) =
+                            extern_ty_problem(ty, true, &adts, env, &mut BTreeSet::new())
+                        {
+                            local.push(Diagnostic::error(
+                                def.name_span,
+                                format!(
+                                    "parameter `{name}` of extern function `{}` must be a number, \
+                                     `bool`, pointer, reference or `#[copy]` struct of such types{}",
+                                    def.name,
+                                    reason(problem)
+                                ),
+                            ));
+                        }
+                    }
+                    if !matches!(ret, Ty::Unit | Ty::Never)
+                        && let Some(problem) =
+                            extern_ty_problem(&ret, true, &adts, env, &mut BTreeSet::new())
+                    {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!(
+                                "extern function `{}` must return a number, `bool`, pointer, \
+                                 `#[copy]` struct of such types or nothing{}",
+                                def.name,
+                                reason(problem)
+                            ),
+                        ));
+                    }
+                } else if !f.has_body && trait_decl.is_none() {
+                    local.push(Diagnostic::error(
+                        def.name_span,
+                        format!("function `{}` has no body", def.name),
+                    ));
+                }
+                if f.test.is_some() {
+                    let result = env.core_type("Result").or_else(|| types.get("Result").copied());
+                    let ret_ok = match &ret {
+                        Ty::Unit => true,
+                        Ty::Adt(adt, args) => Some(*adt) == result && args.first() == Some(&Ty::Unit),
+                        _ => false,
+                    };
+                    // nothing, or the test's own `&mut Test`
+                    let test = env.core_package_type(TESTING, "Test");
+                    let params_ok = match params.as_slice() {
+                        [] => true,
+                        [(_, Ty::Ref(inner, true))] => matches!(&**inner, Ty::Adt(id, _) if Some(*id) == test),
+                        _ => false,
+                    };
+                    if !params_ok || !generics.is_empty() || !ret_ok {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            "a test must take nothing or `t: &mut testing::Test`, and return `()` \
+                             or `Result<(), E>`",
+                        ));
+                    }
+                    if f.track_caller {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            "a test is not called from code, so it cannot be `#[track_caller]`",
+                        ));
+                    }
+                }
+                if let Some(export) = &f.export {
+                    let param_tys: Vec<Ty> = params.iter().map(|p| p.1.clone()).collect();
+                    if !generics.is_empty() {
+                        local.push(Diagnostic::error(def.name_span, "an `#[export]` function cannot be generic"));
+                    } else if !super::extern_abi::exportable(&param_tys, &ret, &adts, env) {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("`{export}` is exported for C, and {}", super::extern_abi::EXPORTED_LOWER),
+                        ));
+                    } else if f.track_caller {
+                        local.push(Diagnostic::error(def.name_span, "an `#[export]` function is called from C, so it cannot be `#[track_caller]`"));
+                    } else if export.is_empty() || !export.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || export.as_bytes()[0].is_ascii_digit() {
+                        local.push(Diagnostic::error(def.name_span, format!("`{export}` is not a name C can have")));
+                    }
+                }
+                // `?Sized` type parameters, of the impl and of the function itself
+                let mut unsized_params: Vec<u32> = def
+                    .parent_impl
+                    .map(|i| maybe_unsized(&tree.impls[i as usize].bounds, &generics))
+                    .unwrap_or_default();
+                unsized_params.extend(maybe_unsized(&def.bounds, &generics));
+                // the `Self` of a trait can be the trait's own `dyn` type
+                if trait_decl.is_some() {
+                    unsized_params.push(0);
+                }
+                unsized_params.sort_unstable();
+                unsized_params.dedup();
+                for (name, ty) in params.iter().map(|p| (p.0.as_str(), &p.1)).chain([("the result", &ret)]) {
+                    // a method of a trait that takes or gives `Self` is simply not one a
+                    // `dyn` value has
+                    if let Ty::Param(i) = ty
+                        && unsized_params.contains(i)
+                        && trait_decl.is_none()
+                    {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!(
+                                "`{}` may be a `dyn` type, which has no size of its own: {} has to \
+                                 be behind a pointer, as in `&{0}`",
+                                generics[*i as usize],
+                                if name == "the result" { name.to_string() } else { format!("`{name}`") },
+                            ),
+                        ));
+                    }
+                }
+                let has_proj = params.iter().map(|p| &p.1).chain([&ret]).any(Ty::has_proj)
+                    || bounds.iter().any(|b| {
+                        b.ty.has_proj()
+                            || b.trait_ref.args.iter().any(Ty::has_proj)
+                            || !b.assoc_eq.is_empty()
+                    });
+                let sig = FnSig {
+                    id,
+                    name: def.name.clone(),
+                    generics,
+                    params,
+                    param_mut,
+                    ret,
+                    self_kind: if self_ty.is_some() { f.self_param } else { None },
+                    unchecked: f.unchecked,
+                    is_extern,
+                    variadic: f.variadic,
+                    link_lib: f.link_lib.clone(),
+                    link_name: f.link_name.clone(),
+                    export: f.export.clone(),
+                    has_body: f.has_body,
+                    is_pub: def.is_pub,
+                    parent: match &target {
+                        Some(ImplTarget::Inherent(adt, _)) => *adt,
+                        _ => None,
+                    },
+                    prim_self: match &target {
+                        Some(ImplTarget::Inherent(None, prim)) => Some(prim.clone()),
+                        _ => None,
+                    },
+                    test: f.test.clone(),
+                    track_caller: f.track_caller,
+                    package: input.path.clone(),
+                    impl_arity,
+                    self_ty,
+                    trait_decl,
+                    trait_impl: match &target {
+                        Some(ImplTarget::Trait(id, _)) => Some(*id),
+                        _ => None,
+                    },
+                    has_proj,
+                    maybe_unsized: unsized_params,
+                    bounds,
+                    own_bounds,
+                };
+                if let Some(t) = trait_decl {
+                    let (table, order) = trait_methods.entry(t).or_default();
+                    if table.insert(def.name.clone(), id).is_some() {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("method `{}` is declared more than once", def.name),
+                        ));
+                    } else {
+                        order.push(id);
+                    }
+                }
+                if let Some(ImplTarget::Trait(impl_id, _)) = &target
+                    && let Some(imp) = impls.get_mut(impl_id)
+                    && imp.methods.insert(def.name.clone(), id).is_some()
+                {
+                    local.push(Diagnostic::error(
+                        def.name_span,
+                        format!("method `{}` is defined more than once", def.name),
+                    ));
+                }
+                if let Some(ImplTarget::Inherent(None, prim)) = &target {
+                    let table = prim_methods.entry(inherent_key(prim).unwrap_or("").to_string()).or_default();
+                    if table.insert(def.name.clone(), id).is_some() {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("method `{}` is defined more than once", def.name),
+                        ));
+                    }
+                }
+                if let Some(ImplTarget::Inherent(Some(adt_id), _)) = &target {
+                    let table = methods.entry(*adt_id).or_default();
+                    if table.contains_key(&def.name) {
+                        local.push(Diagnostic::error(
+                            def.name_span,
+                            format!("method `{}` is defined more than once", def.name),
+                        ));
+                    } else {
+                        table.insert(def.name.clone(), id);
+                        // What used to be asked of a type by the name of a method is now
+                        // an impl of a trait. A method that looks like the old form is
+                        // most likely meant as one.
+                        let adt = adts.get(adt_id);
+                        let name = adt.map_or("Type", |a| a.name.as_str());
+                        let own = adt.map_or(0, |a| a.generics.len());
+                        let whole = if own == 0 {
+                            name.to_string()
+                        } else {
+                            let params = adt.map_or(String::new(), |a| a.generics.join(", "));
+                            format!("<{params}> .. for {name}<{params}>")
+                        };
+                        let whole = if own == 0 { format!("for {whole}") } else { whole };
+                        let plain = sig.params.len() == 1 && sig.generics.len() == own;
+                        let old = match (def.name.as_str(), sig.self_kind) {
+                            ("drop", _) => Some(("a destructor", "Drop", "fn drop(&mut self) { .. }")),
+                            ("clone", Some(SelfKind::Ref))
+                                if plain && sig.self_ty.as_ref() == Some(&sig.ret) =>
+                            {
+                                Some(("what `.clone()` does", "Clone", "fn clone(&self) -> Self { .. }"))
+                            }
+                            ("as_str", Some(SelfKind::Ref)) if plain && sig.ret == Ty::Str => {
+                                Some(("the `str` a type can be seen as", "AsStr", "fn as_str(&self) -> str { .. }"))
+                            }
+                            ("as_slice", Some(SelfKind::Ref))
+                                if plain && matches!(sig.ret, Ty::Slice(_, false)) =>
+                            {
+                                Some((
+                                    "the view a type can be indexed and looped over as",
+                                    "AsSlice",
+                                    "type Item = ..; fn as_slice(&self) -> [Item] { .. }",
+                                ))
+                            }
+                            ("as_mut_slice", Some(SelfKind::RefMut))
+                                if plain && matches!(sig.ret, Ty::Slice(_, true)) =>
+                            {
+                                Some((
+                                    "the view a type can be changed in place through",
+                                    "AsMutSlice",
+                                    "type Item = ..; fn as_mut_slice(&mut self) -> [mut Item] { .. }",
+                                ))
+                            }
+                            _ => None,
+                        };
+                        if let Some((what, tr, body)) = old {
+                            let head = if own == 0 { format!("impl {tr} {whole}") } else { format!("impl{}", whole.replacen(" .. for", &format!(" {tr} for"), 1)) };
+                            local.push(Diagnostic::error(
+                                def.name_span,
+                                format!("{what} is given by an impl of `{tr}`: `{head} {{ {body} }}`"),
+                            ));
+                        }
+                    }
+                }
+                fns.insert(id, sig);
+            }
+            if let DefKind::Static(decl) = &def.kind {
+                let ty = resolver.resolve_type(&decl.ty, &TyCx::new(&[], None), &mut local);
+                // the value is what a function without parameters returns
+                let init = FnSig {
+                    id,
+                    name: def.name.clone(),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    param_mut: Vec::new(),
+                    ret: ty.clone(),
+                    self_kind: None,
+                    unchecked: false,
+                    is_extern: false,
+                    variadic: false,
+                    link_lib: None,
+                    link_name: None,
+                    export: None,
+                    has_body: true,
+                    is_pub: def.is_pub,
+                    parent: None,
+                    prim_self: None,
+                    test: None,
+                    track_caller: false,
+                    package: input.path.clone(),
+                    impl_arity: 0,
+                    self_ty: None,
+                    trait_decl: None,
+                    trait_impl: None,
+                    has_proj: false,
+                    maybe_unsized: Vec::new(),
+                    bounds: Vec::new(),
+                    own_bounds: 0,
+                };
+                statics.insert(
+                    id,
+                    StaticSig {
+                        id,
+                        name: def.name.clone(),
+                        ty,
+                        is_pub: def.is_pub,
+                        thread_local: decl.thread_local,
+                        ty_span: decl.ty_span,
+                        init,
+                    },
+                );
+            }
+            diags.extend(local.into_iter().map(|d| (*file, d)));
+        }
+    }
+
+    for (id, (methods, order)) in trait_methods {
+        if let Some(tr) = traits.get_mut(&id) {
+            tr.methods = methods;
+            tr.method_order = order;
+        }
+    }
+    // What a type gives the compiler in place of what it would do by itself.
+    for (impl_id, adt_id, lang) in lang_impls {
+        let method = impls.get(&impl_id).and_then(|imp| imp.methods.get(lang.method())).copied();
+        let Some(adt) = adts.get_mut(&adt_id) else { continue };
+        if adt.copy && matches!(lang, LangTrait::Clone | LangTrait::Drop) {
+            let span = impl_spans.get(&impl_id).copied().unwrap_or((0, 0));
+            let message = match lang {
+                LangTrait::Drop => format!("`#[copy]` type `{}` cannot have a destructor", adt.name),
+                _ => format!(
+                    "`#[copy]` type `{}` is cloned by copying it and cannot implement `Clone`",
+                    adt.name
+                ),
+            };
+            diags.push((impl_id.file, Diagnostic::error(span, message)));
+            continue;
+        }
+        let slot = match lang {
+            LangTrait::Eq => &mut adt.hooks.eq,
+            LangTrait::Ord => &mut adt.hooks.cmp,
+            LangTrait::Hash => &mut adt.hooks.hash,
+            LangTrait::Fmt => &mut adt.hooks.fmt,
+            LangTrait::Clone => &mut adt.hooks.clone,
+            LangTrait::Drop => &mut adt.drop_fn,
+            LangTrait::AsStr => &mut adt.hooks.as_str,
+            LangTrait::AsSlice => &mut adt.hooks.as_slice,
+            LangTrait::AsMutSlice => &mut adt.hooks.as_mut_slice,
+        };
+        if slot.is_none() {
+            *slot = method;
+        }
+    }
+
+    // 5. `#[copy]` validation and infinitely sized types
+    let is_copy_field = |ty: &Ty, adts: &BTreeMap<DefId, AdtDef>| -> bool {
+        fn go(ty: &Ty, adts: &BTreeMap<DefId, AdtDef>, env: &Env) -> bool {
+            match ty {
+                Ty::Adt(id, args) => {
+                    let declared = adts.get(id).map(|a| a.copy).or(env.adt(*id).map(|a| a.copy));
+                    declared.unwrap_or(false) && args.iter().all(|a| go(a, adts, env))
+                }
+                Ty::Array(t, _) => go(t, adts, env),
+                // A generic copy type is copy when its arguments are.
+                Ty::Param(_) => true,
+                _ => true,
+            }
+        }
+        go(ty, adts, env)
+    };
+    for adt in adts.values() {
+        let span = def_info.get(&adt.id).map_or((0, 0), |d| d.name_span);
+        if adt.copy {
+            let all_fields: Vec<&FieldDef> = match &adt.kind {
+                AdtKind::Struct(f) => f.iter().collect(),
+                AdtKind::Enum(v) => v.iter().flat_map(|v| v.fields.iter()).collect(),
+            };
+            for f in all_fields {
+                if !is_copy_field(&f.ty, &adts) {
+                    diags.push((
+                        adt.id.file,
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "`#[copy]` type `{}` has a field that is not copy: `{}`",
+                                adt.name, f.name
+                            ),
+                        ),
+                    ));
+                }
+            }
+        }
+        if adt.reflect {
+            let is_reflect =
+                |id: DefId| adts.get(&id).map(|a| a.reflect).or(env.adt(id).map(|a| a.reflect));
+            for f in adt.all_fields() {
+                let Some(blocker) = reflect_blocker(&f.ty, &is_reflect) else { continue };
+                let name = adts.get(&blocker).or(env.adt(blocker)).map_or("?", |a| a.name.as_str());
+                diags.push((
+                    adt.id.file,
+                    Diagnostic::error(
+                        span,
+                        format!(
+                            "`#[reflect]` type `{}` has a field that cannot be described: `{}` \
+                             holds a `{name}`, which is not marked `#[reflect]`",
+                            adt.name, f.name
+                        ),
+                    ),
+                ));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        if adt.all_fields().any(|f| stores_inline(&f.ty, adt.id, &adts, env, &mut seen, 0)) {
+            diags.push((
+                adt.id.file,
+                Diagnostic::error(
+                    span,
+                    format!(
+                        "type `{}` contains itself by value and would have infinite size; \
+                         use a pointer or `Vec`",
+                        adt.name
+                    ),
+                ),
+            ));
+        }
+    }
+
+    let mut scope = PackageScope {
+        path: input.path.clone(),
+        files: input.files.iter().map(|f| f.0).collect(),
+        types,
+        values,
+        adts,
+        fns,
+        consts,
+        statics,
+        methods,
+        prim_methods,
+        imports,
+        owner: input.owner.clone(),
+        traits,
+        impls,
+        impl_spans,
+        def_info,
+        test_files: input.test_files.clone(),
+        diagnostics: diags.into_iter().filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE).collect(),
+        interface_hash: [0; 32],
+    };
+    scope.interface_hash = interface_hash(&scope);
+    scope
+}
+
+/// `?Sized`: not a bound but the lifting of one, the rule that a type parameter stands for a
+/// type with a size of its own.
+pub(super) fn is_maybe_sized(bound: &TraitBoundRef) -> bool {
+    bound.maybe && bound.path.len() == 1 && bound.path[0] == "Sized"
+}
+
+/// The type parameters that a generic parameter list or a `where` clause marks `?Sized`.
+pub(super) fn maybe_unsized(preds: &[WherePred], generics: &[String]) -> Vec<u32> {
+    let mut out: Vec<u32> = preds
+        .iter()
+        .filter(|pred| pred.bounds.iter().any(is_maybe_sized))
+        .filter_map(|pred| match &pred.subject {
+            TypeRef::Path { segments, args, .. } if segments.len() == 1 && args.is_empty() => {
+                generics.iter().position(|g| *g == segments[0]).map(|i| i as u32)
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Which of the traits the compiler turns to a trait is, also while the core library that
+/// declares them is the package being built.
+fn lang_trait(resolver: &Resolver, trait_id: DefId) -> Option<LangTrait> {
+    LangTrait::ALL.into_iter().find(|t| resolver.core_type(t.name()) == Some(trait_id))
+}
+
+/// What is wrong with the way an impl is written, as far as `Send` and `Sync` go: the two
+/// are promises about a type as a whole that the compiler cannot check, and the only traits
+/// a type can be said not to implement.
+fn marker_impl_problem(marker: Option<Marker>, imp: &ImplBlock, whole: bool) -> Option<String> {
+    let Some(marker) = marker else {
+        if imp.negative {
+            return Some(
+                "only `Send` and `Sync` can be said not to hold for a type, as in \
+                 `impl !Sync for Cell<T> {}`"
+                    .to_string(),
+            );
+        }
+        if imp.unchecked {
+            return Some(
+                "`unchecked impl` is for `Send` and `Sync`, which the compiler takes on trust; \
+                 this impl is checked like any other, so remove `unchecked`"
+                    .to_string(),
+            );
+        }
+        return None;
+    };
+    let name = marker.name();
+    if !whole {
+        return Some(format!(
+            "`{name}` is implemented where the type is declared, for the type as a whole, as in \
+             `unchecked impl<T: {name}> {name} for Pair<T> {{}}`"
+        ));
+    }
+    if imp.negative && imp.unchecked {
+        return Some(format!("`impl !{name}` takes nothing on trust; remove `unchecked`"));
+    }
+    if imp.negative && !imp.bounds.is_empty() {
+        return Some(format!(
+            "`impl !{name}` is for the type whatever its type parameters are; remove the bounds"
+        ));
+    }
+    if !imp.negative && !imp.unchecked {
+        return Some(format!(
+            "a type is `{name}` by itself when everything it is made of is; where that is not \
+             enough, the compiler cannot check the claim: write `unchecked impl` to promise it"
+        ));
+    }
+    None
+}
+
+/// Whether `ty` is a struct or an enum of the package being built with exactly its own
+/// type parameters, in order: `Pair<A, B>` in `impl<A, B> .. for Pair<A, B>`.
+fn whole_type(ty: &Ty, adts: &BTreeMap<DefId, AdtDef>, generics: usize) -> bool {
+    match ty {
+        Ty::Adt(id, args) => {
+            adts.contains_key(id)
+                && args.len() == generics
+                && args.iter().enumerate().all(|(i, a)| *a == Ty::Param(i as u32))
+        }
+        _ => false,
+    }
+}
+
+/// What an impl block gives methods to.
+#[derive(Clone)]
+enum ImplTarget {
+    /// `impl Type`: a struct or an enum of this package, or a built-in type in `core`.
+    Inherent(Option<DefId>, Ty),
+    /// `impl Trait for Type`
+    Trait(ImplId, Ty),
+}
+
+/// Why a type cannot appear in an `extern "C"` signature, or `None` when it can. The reason
+/// is empty when the general rule says everything there is to say.
+///
+/// C receives scalars and structs of scalars. A struct has to be `#[copy]` (C keeps its own
+/// copy and never runs a destructor), concrete, and non-empty (C has no portable empty
+/// struct). Arrays are fine inside a struct but not on their own, where C would pass a
+fn interface_hash(scope: &PackageScope) -> [u8; 32] {
+    let bytes = postcard::to_stdvec(&(
+        &scope.path,
+        &scope.types,
+        &scope.values,
+        &scope.adts,
+        &scope.fns,
+        &scope.consts,
+        &scope.statics,
+        &scope.methods,
+        &scope.prim_methods,
+        &scope.owner,
+        &scope.traits,
+        &scope.impls,
+        &scope.test_files,
+    ))
+    .expect("interface serialises");
+    *blake3::hash(&bytes).as_bytes()
+}

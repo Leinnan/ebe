@@ -1,0 +1,199 @@
+//! `Set<T>`: the hash set, a [Map] with nothing but keys, with union, intersection and
+//! difference. Like a map's keys, its values come out in an order that is unspecified and
+//! changes from run to run; [SortedSet] keeps them in order.
+
+/// A hash set: each value at most once. Values are hashed and compared structurally, like the
+/// keys of a `Map`, which holds them.
+#[reflect]
+pub struct Set<T> {
+    map: Map<T, ()>,
+}
+
+impl<T> Set<T> {
+    /// An empty set. It allocates nothing until the first value is added.
+    pub fn new() -> Set<T> {
+        Set { map: Map::new() }
+    }
+
+    /// A set with room for `capacity` values before it has to grow.
+    pub fn with_capacity(capacity: usize) -> Set<T> {
+        Set { map: Map::with_capacity(capacity) }
+    }
+
+    /// Make room for at least `additional` more values.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// A set of copies of the elements of `items`.
+    pub fn from_slice(items: [T]) -> Set<T> {
+        let mut set = Set::new();
+        for item in items.iter() {
+            set.insert(item.clone());
+        }
+        set
+    }
+
+    /// The number of values.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether there are no values.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Add `value`; false when it was already there.
+    pub fn insert(&mut self, value: T) -> bool {
+        self.map.insert(value, ()).is_none()
+    }
+
+    /// Take `value` out; false when it was not there.
+    pub fn remove(&mut self, value: &T) -> bool {
+        self.map.remove(value).is_some()
+    }
+
+    /// Whether `value` is in the set.
+    pub fn contains(&self, value: &T) -> bool {
+        self.map.contains_key(value)
+    }
+
+    /// Remove every value and keep the allocated storage.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    /// Add every item of `items`.
+    pub fn extend<I: Iterator<Item = T>>(&mut self, mut items: I) {
+        while let Some(item) = items.next() {
+            self.map.insert(item, ());
+        }
+    }
+
+    /// Every value, by reference, in unspecified order.
+    pub fn iter(&self) -> SetIter<T> {
+        SetIter { inner: self.map.iter() }
+    }
+
+    /// Copies of every value, in unspecified order.
+    pub fn to_vec(&self) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.len());
+        for value in self.map.keys() {
+            out.push(value.clone());
+        }
+        out
+    }
+
+    /// The set given up for its values, in unspecified order.
+    pub fn into_iter(self) -> VecIntoIter<T> {
+        let Set { map } = self;
+        map.into_keys()
+    }
+
+    /// Keep only the values `keep` says yes to.
+    pub fn retain(&mut self, keep: |&T| -> bool) {
+        self.map.retain(|value: &T, _unit: &mut ()| keep(value));
+    }
+
+    /// Copies of the values in either set.
+    pub fn union(&self, other: &Set<T>) -> Set<T> {
+        let mut out = self.clone();
+        for (value, _unit) in other.map.iter() {
+            out.insert(value.clone());
+        }
+        out
+    }
+
+    /// Copies of the values in both sets.
+    pub fn intersection(&self, other: &Set<T>) -> Set<T> {
+        let mut out = Set::new();
+        for (value, _unit) in self.map.iter() {
+            if other.contains(value) {
+                out.insert(value.clone());
+            }
+        }
+        out
+    }
+
+    /// Copies of the values in this set that are not in `other`.
+    pub fn difference(&self, other: &Set<T>) -> Set<T> {
+        let mut out = Set::new();
+        for (value, _unit) in self.map.iter() {
+            if !other.contains(value) {
+                out.insert(value.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether every value of this set is in `other`.
+    pub fn is_subset(&self, other: &Set<T>) -> bool {
+        for (value, _unit) in self.map.iter() {
+            if !other.contains(value) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The values of a `Set`, by reference. `Set::iter` makes one. The order is not the order of
+/// insertion.
+pub struct SetIter<T> {
+    inner: MapIter<T, ()>,
+}
+
+impl<T> Iterator for SetIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        let (value, _unit) = self.inner.next()?;
+        Some(value)
+    }
+}
+
+impl<T> Fmt for Set<T> {
+    fn fmt(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut first = true;
+        for (value, _unit) in self.map.iter() {
+            if !first {
+                w.push_str(", ");
+            }
+            first = false;
+            fmt_into(value, w);
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<T> Set<T> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut first = true;
+        for (value, _unit) in self.map.iter() {
+            if !first {
+                w.push_str(", ");
+            }
+            first = false;
+            debug_into(value, w);
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<T> Default for Set<T> {
+    fn default() -> Set<T> {
+        Set::new()
+    }
+}
+
+impl<T> FromIterator<T> for Set<T> {
+    /// A set of the items of `items`.
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> Set<T> {
+        let mut set = Set::new();
+        set.extend(items);
+        set
+    }
+}

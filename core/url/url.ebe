@@ -1,0 +1,525 @@
+//! URLs: `https://user@example.com:8080/a/b?q=1#top`, read and written as RFC 3986 says.
+//!
+//! [Url::parse] takes an absolute URL apart into its scheme, user, host, port, path, query
+//! and fragment, and `{}` writes it back. [Url::join] resolves a link relative to a page,
+//! [Url::query_pairs] and [Url::add_query_pair] read and write the query as forms do, and
+//! [default_port] knows the ports of `http`, `https`, `ws`, `wss` and `ftp`.
+//!
+//! The parts keep their `%XX` escapes, and characters a URL cannot hold are escaped as
+//! they are set; [core::encoding] decodes and encodes the escapes themselves. A host is
+//! kept as text, and an IPv6 address without its brackets. [core::http] keeps a `Url` in
+//! each request, and [core::http::ws] connects to one.
+
+use core::encoding;
+use core::net::Ipv6Addr;
+
+/// Why text is not a URL.
+pub struct ParseError {
+    /// What is wrong with the text, in a few words.
+    pub message: String,
+}
+
+impl Fmt for ParseError {
+    fn fmt(&self, out: &mut String) {
+        out.push_str("invalid URL: ");
+        out.push_str(self.message.as_str());
+    }
+}
+
+fn error(message: str) -> ParseError {
+    ParseError { message: String::from(message) }
+}
+
+/// An absolute URL, taken apart. Its parts keep their `%XX` escapes; `query_pairs` and
+/// `encoding::percent_decode` give what they stand for.
+///
+/// ```
+/// let url = Url::parse("https://example.com/search?q=ebe+lang")?;
+/// println("{} {} {:?}", url.host(), url.path(), url.query_pairs());
+/// let next = url.join("../about")?;
+/// ```
+pub struct Url {
+    scheme: String,
+    username: String,
+    password: Option<String>,
+    /// Without the brackets of an IPv6 address.
+    host: String,
+    has_authority: bool,
+    port: Option<u16>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+/// The parts of a URL or of a reference relative to one, as they are written.
+struct Parts {
+    scheme: Option<str>,
+    authority: Option<str>,
+    path: str,
+    query: Option<str>,
+    fragment: Option<str>,
+}
+
+fn split(text: str) -> Parts {
+    let mut rest = text;
+    let mut fragment: Option<str> = None;
+    if let Some((before, after)) = rest.split_once("#") {
+        rest = before;
+        fragment = Some(after);
+    }
+    let mut query: Option<str> = None;
+    if let Some((before, after)) = rest.split_once("?") {
+        rest = before;
+        query = Some(after);
+    }
+    let mut scheme: Option<str> = None;
+    if let Some((before, after)) = rest.split_once(":") {
+        if is_scheme(before) {
+            scheme = Some(before);
+            rest = after;
+        }
+    }
+    let mut authority: Option<str> = None;
+    if rest.starts_with("//") {
+        let after = rest.slice(2, rest.len());
+        match after.find("/") {
+            Some(at) => {
+                authority = Some(after.slice(0, at));
+                rest = after.slice(at, after.len());
+            }
+            None => {
+                authority = Some(after);
+                rest = "";
+            }
+        }
+    }
+    Parts { scheme, authority, path: rest, query, fragment }
+}
+
+fn is_scheme(text: str) -> bool {
+    let bytes = text.bytes();
+    if bytes.len() == 0 || !is_alpha(bytes[0]) {
+        return false;
+    }
+    for b in bytes {
+        if !(is_alpha(b) || (b >= b'0' && b <= b'9') || b == b'+' || b == b'-' || b == b'.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+/// The port a scheme uses when a URL names none.
+pub fn default_port(scheme: str) -> Option<u16> {
+    if scheme == "http" || scheme == "ws" {
+        return Some(80);
+    }
+    if scheme == "https" || scheme == "wss" {
+        return Some(443);
+    }
+    if scheme == "ftp" {
+        return Some(21);
+    }
+    None
+}
+
+/// Whether paths of the scheme start with `/` when they are empty.
+fn is_special(scheme: str) -> bool {
+    default_port(scheme).is_some() || scheme == "file"
+}
+
+/// `text` with the bytes a URL cannot hold written as `%XX`: spaces, controls, bytes above
+/// ASCII and the few characters that mean nothing in a URL. What is escaped already stays.
+fn escape_invalid(text: str) -> String {
+    let digits = "0123456789ABCDEF".bytes();
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        let invalid = b <= 32 || b >= 127 || b == b'"' || b == b'<' || b == b'>' || b == b'`' || b == b'{' || b == b'}' || b == b'|' || b == b'\\' || b == b'^';
+        if invalid {
+            out.push_byte(b'%');
+            out.push_byte(digits[(b >> 4) as usize]);
+            out.push_byte(digits[(b & 15) as usize]);
+        } else {
+            out.push_byte(b);
+        }
+    }
+    out
+}
+
+/// A path without its `.` and `..` segments, as RFC 3986 section 5.2.4 says.
+fn remove_dot_segments(path: str) -> String {
+    let mut output: Vec<str> = Vec::new();
+    let absolute = path.starts_with("/");
+    let segments = path.split("/").collect::<Vec<_>>();
+    let mut i = 0;
+    while i < segments.len() {
+        let segment = segments[i];
+        let last = i == segments.len() - 1;
+        if segment == "." || segment == ".." {
+            if segment == ".." && output.len() > 0 {
+                output.pop();
+            }
+            // `a/b/..` names the directory `a/`
+            if last {
+                output.push("");
+            }
+        } else if !(segment.is_empty() && i == 0 && absolute) {
+            output.push(segment);
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    if absolute {
+        out.push_str("/");
+    }
+    let mut j = 0;
+    while j < output.len() {
+        if j > 0 {
+            out.push_str("/");
+        }
+        out.push_str(output[j]);
+        j += 1;
+    }
+    out
+}
+
+impl Url {
+    /// Read an absolute URL: it has a scheme, such as `https:`.
+    pub fn parse(text: str) -> Result<Url, ParseError> {
+        let trimmed = text.trim();
+        let parts = split(trimmed);
+        let scheme = match parts.scheme {
+            Some(scheme) => scheme.to_lower(),
+            None => return Err(error(format("`{}` has no scheme such as `https:`", trimmed).as_str())),
+        };
+        Url::from_parts(scheme, parts)
+    }
+
+    fn from_parts(scheme: String, parts: Parts) -> Result<Url, ParseError> {
+        let mut url = Url {
+            scheme,
+            username: String::new(),
+            password: None,
+            host: String::new(),
+            has_authority: false,
+            port: None,
+            path: String::new(),
+            query: None,
+            fragment: None,
+        };
+        if let Some(authority) = parts.authority {
+            url.set_authority(authority)?;
+        } else if is_special(url.scheme.as_str()) && url.scheme.as_str() != "file" {
+            return Err(error(format("a {} URL needs a host", url.scheme).as_str()));
+        }
+        let path = escape_invalid(parts.path);
+        url.path = if url.has_authority || path.starts_with("/") { remove_dot_segments(path.as_str()) } else { path };
+        if url.path.is_empty() && is_special(url.scheme.as_str()) {
+            url.path = String::from("/");
+        }
+        url.query = parts.query.map(|q| escape_invalid(q));
+        url.fragment = parts.fragment.map(|f| escape_invalid(f));
+        Ok(url)
+    }
+
+    fn set_authority(&mut self, authority: str) -> Result<(), ParseError> {
+        self.has_authority = true;
+        let mut host_port = authority;
+        // the last `@` ends what says who is asking
+        let bytes = authority.bytes();
+        let mut at = bytes.len();
+        while at > 0 && bytes[at - 1] != b'@' {
+            at -= 1;
+        }
+        if at > 0 {
+            let user_info = authority.slice(0, at - 1);
+            host_port = authority.slice(at, authority.len());
+            match user_info.split_once(":") {
+                Some((user, password)) => {
+                    self.username = escape_invalid(user);
+                    self.password = Some(escape_invalid(password));
+                }
+                None => {
+                    self.username = escape_invalid(user_info);
+                }
+            }
+        }
+        let mut port_text = "";
+        if host_port.starts_with("[") {
+            let (inside, rest) = match host_port.slice(1, host_port.len()).split_once("]") {
+                Some(pair) => pair,
+                None => return Err(error("an IPv6 address without its `]`")),
+            };
+            if Ipv6Addr::parse(inside).is_none() {
+                return Err(error(format("`{}` is not an IPv6 address", inside).as_str()));
+            }
+            self.host = inside.to_lower();
+            if !rest.is_empty() {
+                if !rest.starts_with(":") {
+                    return Err(error(format("`{}` after an IPv6 address", rest).as_str()));
+                }
+                port_text = rest.slice(1, rest.len());
+            }
+        } else {
+            match host_port.split_once(":") {
+                Some((host, port)) => {
+                    self.host = host.to_lower();
+                    port_text = port;
+                }
+                None => {
+                    self.host = host_port.to_lower();
+                }
+            }
+            for b in self.host.as_str().bytes() {
+                let fine = encoding::is_unreserved(b) || b == b'%' || b == b'!' || b == b'$' || b == b'&' || b == b'\'' || b == b'(' || b == b')' || b == b'*' || b == b'+' || b == b',' || b == b';' || b == b'=' || b >= 128;
+                if !fine {
+                    return Err(error(format("`{}` is not a host name", self.host).as_str()));
+                }
+            }
+        }
+        if !port_text.is_empty() {
+            match port_text.parse_uint() {
+                Ok(port) => {
+                    if port > 65535 {
+                        return Err(error(format("port {} is above 65535", port).as_str()));
+                    }
+                    self.port = Some(port as u16);
+                }
+                Err(_) => return Err(error(format("`{}` is not a port", port_text).as_str())),
+            }
+        }
+        if self.host.is_empty() && is_special(self.scheme.as_str()) && self.scheme.as_str() != "file" {
+            return Err(error(format("a {} URL needs a host", self.scheme).as_str()));
+        }
+        Ok(())
+    }
+
+    /// The URL that `reference` stands for when it is read relative to this one, as a link
+    /// on this page would be: `"/x"`, `"../y"`, `"?page=2"` or a URL of its own.
+    pub fn join(&self, reference: str) -> Result<Url, ParseError> {
+        let parts = split(reference.trim());
+        if let Some(scheme) = parts.scheme {
+            return Url::from_parts(scheme.to_lower(), parts);
+        }
+        if parts.authority.is_some() {
+            return Url::from_parts(self.scheme.clone(), parts);
+        }
+        let mut url = self.clone();
+        url.fragment = parts.fragment.map(|f| escape_invalid(f));
+        if parts.path.is_empty() {
+            if parts.query.is_some() {
+                url.query = parts.query.map(|q| escape_invalid(q));
+            }
+            return Ok(url);
+        }
+        url.query = parts.query.map(|q| escape_invalid(q));
+        let path = escape_invalid(parts.path);
+        if path.starts_with("/") {
+            url.path = remove_dot_segments(path.as_str());
+            return Ok(url);
+        }
+        // merge with the directory of this URL's path
+        let base = self.path.as_str();
+        let merged = if self.has_authority && base.is_empty() {
+            format("/{}", path)
+        } else {
+            let bytes = base.bytes();
+            let mut end = bytes.len();
+            while end > 0 && bytes[end - 1] != b'/' {
+                end -= 1;
+            }
+            format("{}{}", base.slice(0, end), path)
+        };
+        url.path = remove_dot_segments(merged.as_str());
+        Ok(url)
+    }
+
+    /// The scheme, in lower case and without its `:`: `https`.
+    pub fn scheme(&self) -> str {
+        self.scheme.as_str()
+    }
+
+    /// The user before `@`, still escaped; empty when there is none.
+    pub fn username(&self) -> str {
+        self.username.as_str()
+    }
+
+    /// The password after the user and `:`, still escaped.
+    pub fn password(&self) -> Option<str> {
+        match &self.password {
+            Some(p) => Some(p.as_str()),
+            None => None,
+        }
+    }
+
+    /// The host, a name or an address; an IPv6 address comes without its brackets.
+    pub fn host(&self) -> str {
+        self.host.as_str()
+    }
+
+    /// The port the URL names.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// The port the URL names, or the one its scheme uses when it names none.
+    pub fn port_or_default(&self) -> Option<u16> {
+        match self.port {
+            Some(port) => Some(port),
+            None => default_port(self.scheme.as_str()),
+        }
+    }
+
+    /// The path, still escaped: `/a/b`. A URL of a scheme such as `https` has at least `/`.
+    pub fn path(&self) -> str {
+        self.path.as_str()
+    }
+
+    /// What follows `?`, without it.
+    pub fn query(&self) -> Option<str> {
+        match &self.query {
+            Some(q) => Some(q.as_str()),
+            None => None,
+        }
+    }
+
+    /// What follows `#`, without it.
+    pub fn fragment(&self) -> Option<str> {
+        match &self.fragment {
+            Some(f) => Some(f.as_str()),
+            None => None,
+        }
+    }
+
+    /// The `name=value` pairs of the query, decoded as forms write them (`+` for a space).
+    /// A pair that cannot be decoded is left out.
+    pub fn query_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let query = match &self.query {
+            Some(q) => q.as_str(),
+            None => return pairs,
+        };
+        for piece in query.split("&") {
+            if piece.is_empty() {
+                continue;
+            }
+            let (name, value) = match piece.split_once("=") {
+                Some(pair) => pair,
+                None => (piece, ""),
+            };
+            if let Some(name) = encoding::form_decode(name) {
+                if let Some(value) = encoding::form_decode(value) {
+                    pairs.push((name, value));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// The value of the first query pair named `name`.
+    pub fn query_value(&self, name: str) -> Option<String> {
+        for pair in self.query_pairs().into_iter() {
+            let (key, value) = pair;
+            if key.as_str() == name {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Add `name=value` to the query, encoded as forms write it.
+    pub fn add_query_pair(&mut self, name: str, value: str) {
+        let pair = format("{}={}", encoding::form_encode(name), encoding::form_encode(value));
+        self.query = Some(match &self.query {
+                Some(q) => if q.is_empty() { pair } else { format("{}&{}", q, pair) },
+                None => pair,
+            });
+    }
+
+    /// Change the query, without its `?`; `None` takes it away. Characters a URL cannot
+    /// hold are escaped.
+    pub fn set_query(&mut self, query: Option<str>) {
+        self.query = query.map(|q| escape_invalid(q));
+    }
+
+    /// Change the fragment, without its `#`; `None` takes it away. Characters a URL cannot
+    /// hold are escaped.
+    pub fn set_fragment(&mut self, fragment: Option<str>) {
+        self.fragment = fragment.map(|f| escape_invalid(f));
+    }
+
+    /// Change the path; it is made to start with `/` when the URL has a host.
+    pub fn set_path(&mut self, path: str) {
+        let escaped = escape_invalid(path);
+        self.path = if self.has_authority && !escaped.starts_with("/") { format("/{}", escaped) } else { escaped };
+    }
+
+    /// The path and the query, as an HTTP request line names what it asks for: `/a?b=1`.
+    pub fn request_target(&self) -> String {
+        let path = if self.path.is_empty() { "/" } else { self.path.as_str() };
+        match &self.query {
+            Some(q) => format("{}?{}", path, q),
+            None => String::from(path),
+        }
+    }
+
+    /// The host, with the port when it is not the scheme's own: what HTTP's `Host` header
+    /// says.
+    pub fn host_header(&self) -> String {
+        let mut out = String::new();
+        self.push_host(&mut out);
+        if let Some(port) = self.port {
+            if Some(port) != default_port(self.scheme.as_str()) {
+                out.push_byte(b':');
+                fmt_into(&port, &mut out);
+            }
+        }
+        out
+    }
+
+    fn push_host(&self, out: &mut String) {
+        if self.host.contains(":") {
+            out.push_byte(b'[');
+            out.push_str(self.host.as_str());
+            out.push_byte(b']');
+        } else {
+            out.push_str(self.host.as_str());
+        }
+    }
+}
+
+impl Fmt for Url {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.scheme.as_str());
+        out.push_byte(b':');
+        if self.has_authority {
+            out.push_str("//");
+            if !self.username.is_empty() || self.password.is_some() {
+                out.push_str(self.username.as_str());
+                if let Some(p) = &self.password {
+                    out.push_byte(b':');
+                    out.push_str(p.as_str());
+                }
+                out.push_byte(b'@');
+            }
+            self.push_host(out);
+            if let Some(port) = self.port {
+                out.push_byte(b':');
+                fmt_into(&port, out);
+            }
+        }
+        out.push_str(self.path.as_str());
+        if let Some(q) = &self.query {
+            out.push_byte(b'?');
+            out.push_str(q.as_str());
+        }
+        if let Some(f) = &self.fragment {
+            out.push_byte(b'#');
+            out.push_str(f.as_str());
+        }
+    }
+}

@@ -1,0 +1,167 @@
+//! Patterns: guards, alternatives and ranges in `match`, `let .. else` and `while let`.
+
+enum Token {
+    Number(i64),
+    Word(String),
+    Symbol(char),
+    End,
+}
+
+fn describe(t: &Token) -> str {
+    match t {
+        Token::Number(n) if *n < 0 => "negative",
+        Token::Number(0) => "zero",
+        Token::Number(1..=9) => "digit",
+        Token::Number(_) => "number",
+        Token::Word(w) if w.len() == 0 => "empty word",
+        Token::Word(_) => "word",
+        Token::Symbol('+' | '-' | '*' | '/') => "operator",
+        Token::Symbol('a'..='z') => "letter",
+        Token::Symbol(_) | Token::End => "other",
+    }
+}
+
+fn grade(score: i32) -> char {
+    match score {
+        90..=100 => 'A',
+        80..90 => 'B',
+        -5 | -4..=-1 => '?',
+        n if n % 2 == 0 => 'E',
+        _ => 'F',
+    }
+}
+
+#[test]
+fn match_guards_alternatives_and_ranges() {
+    let tokens = [
+        Token::Number(-3), Token::Number(0), Token::Number(7), Token::Number(10),
+        Token::Word(String::new()), Token::Word(String::from("hi")),
+        Token::Symbol('*'), Token::Symbol('q'), Token::Symbol('!'), Token::End,
+    ];
+    let mut described: Vec<str> = Vec::new();
+    for t in &tokens {
+        described.push(describe(t));
+    }
+    let expected = [
+        "negative", "zero", "digit", "number", "empty word", "word", "operator", "letter",
+        "other", "other",
+    ];
+    assert_eq(described.as_slice(), expected.as_slice());
+    assert_eq(grade(100), 'A');
+    assert_eq(grade(90), 'A');
+    assert_eq(grade(89), 'B');
+    assert_eq(grade(80), 'B');
+    assert_eq(grade(-3), '?');
+    assert_eq(grade(4), 'E');
+    assert_eq(grade(5), 'F');
+}
+
+#[test]
+fn a_guard_that_declines_leaves_the_value_intact() {
+    let owned = Some(String::from("kept"));
+    let text = match &owned {
+        Some(s) if s.len() > 10 => "long",
+        Some(s) if s.starts_with("k") => "starts with k",
+        Some(_) => "other",
+        None => "none",
+    };
+    assert_eq(text, "starts with k");
+    assert_eq(owned, Some(String::from("kept")));
+}
+
+struct Pair {
+    a: i32,
+    b: String,
+}
+
+fn first(x: Option<i32>) -> i32 {
+    let Some(v) = x else { return -1 };
+    v
+}
+
+fn both(p: Option<Pair>) -> String {
+    let Some(Pair { a, b }) = p else {
+        return String::from("none");
+    };
+    format("{} {}", a, b)
+}
+
+fn sum_until_missing(items: &Vec<i32>) -> i32 {
+    let mut total = 0;
+    for i in 0..10 {
+        let Some(x) = items.get(i) else { break };
+        total += *x;
+    }
+    total
+}
+
+#[test]
+fn let_else_binds_or_leaves() {
+    assert_eq(first(Some(3)), 3);
+    assert_eq(first(None), -1);
+    assert_eq(both(Some(Pair { a: 1, b: String::from("x") })), "1 x");
+    assert_eq(both(None), "none");
+    let mut v = Vec::new();
+    v.push(1);
+    v.push(2);
+    assert_eq(sum_until_missing(&v), 3);
+    let Ok(mut n) = "42".parse_int() else { panic("no number") };
+    n += 1;
+    assert_eq(n, 43);
+    let (a, Some(b)) = (1, Some(2)) else { return };
+    assert_eq(a + b, 3);
+}
+
+#[test]
+fn while_let() {
+    let mut stack: Vec<i32> = Vec::new();
+    for i in 1..6 {
+        stack.push(i);
+    }
+    let mut sum = 0;
+    while let Some(top) = stack.pop() {
+        if top == 2 {
+            continue;
+        }
+        if top == 1 {
+            break;
+        }
+        sum += top;
+    }
+    assert_eq(sum, 12);
+    assert_eq(stack.len(), 0);
+}
+
+fn name_of_float(x: f64) -> str {
+    match x {
+        0.0 => "zero",
+        1.5 => "one and a half",
+        -2.5 => "minus two and a half",
+        _ => "other",
+    }
+}
+
+#[test]
+fn float_literals_match_the_number_they_equal() {
+    assert_eq(name_of_float(0.0), "zero");
+    assert_eq(name_of_float(-0.0), "zero");
+    assert_eq(name_of_float(1.5), "one and a half");
+    assert_eq(name_of_float(-2.5), "minus two and a half");
+    assert_eq(name_of_float(f64::NAN), "other");
+    let f: f32 = 0.25;
+    let small = match f {
+        0.25 => true,
+        _ => false,
+    };
+    assert(small);
+}
+
+#[test]
+fn an_underscore_type_is_worked_out() {
+    let mut w: Vec<_> = Vec::new();
+    w.push(3u8);
+    let pair: (_, str) = (1.5, "x");
+    let none = Option::<_>::None;
+    let n: Option<i64> = none;
+    assert_eq((w[0], pair.0, n), (3u8, 1.5, None));
+}

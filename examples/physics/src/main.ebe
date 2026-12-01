@@ -1,0 +1,174 @@
+// A physics playground: a pyramid of crates, a few balls and rocks fall onto the ground,
+// stepped by Box3D on four threads and drawn with raylib. Click to throw a ball where the
+// mouse points, Space locks the mouse to turn the camera (the wheel zooms), Tab shows what
+// Box3D's debug drawing sees, R starts again.
+//
+// `physics --screenshot shot.png` throws a ball at the pyramid, saves the 180th frame and
+// quits; `--debug` starts with debug drawing on.
+
+use box3d;
+use box3d::{Body, BodyDef, DrawOptions, QueryFilter, ShapeDef, Vec3, World, WorldDef};
+use box3d_raylib;
+use box3d_raylib::{RaylibDraw, vec3, vector3};
+use gamekit::OrbitCamera;
+use raylib;
+use raylib::{Color, Vector3};
+
+/// What a body looks like.
+struct Thing {
+    body: Body,
+    /// Half-size of a crate; zero for a ball.
+    half: Vec3,
+    /// Radius of a ball.
+    radius: f32,
+    color: Color,
+}
+
+/// A world with the ground, the pyramid, balls and rocks in it.
+fn build() -> (World, Vec<Thing>) {
+    let mut def = WorldDef::new();
+    def.workers = 4;
+    let world = World::new(&def).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(30.0, 0.5, 30.0));
+
+    let mut things = Vec::new();
+    let half = Vec3::splat(0.5);
+    // light wood: Box3D's default density is water's
+    let mut wood = ShapeDef::new();
+    wood.density = 300.0;
+    let rows = 10;
+    for row in 0..rows {
+        for i in 0..(rows - row) {
+            let x = (i as f32 - (rows - row) as f32 * 0.5 + 0.5) * 1.02;
+            let body = world.create_body(&BodyDef::dynamic(Vec3::new(x, 0.5 + row as f32, 0.0)));
+            body.add_box(&wood, half);
+            let shade = (150 + (row * 9) % 80) as u8;
+            things.push(Thing { body, half, radius: 0.0, color: Color::rgb(shade, (shade as i32 * 3 / 4) as u8, 80) });
+        }
+    }
+    for i in 0..5 {
+        let body = world.create_body(&BodyDef::dynamic(Vec3::new(-6.0 + i as f32 * 3.0, 8.0 + i as f32, 4.0)));
+        let mut bouncy = ShapeDef::new();
+        bouncy.material.restitution = 0.6;
+        body.add_sphere(&bouncy, box3d::Sphere::new(Vec3::zero(), 0.4));
+        things.push(Thing { body, half: Vec3::zero(), radius: 0.4, color: Color::rgb(80, 140, 220) });
+    }
+    (world, things)
+}
+
+/// Draw a body the way its `Thing` says.
+fn draw_thing(thing: &Thing) {
+    let t = thing.body.transform();
+    if thing.radius > 0.0 {
+        raylib::draw_sphere(vector3(t.p), thing.radius, thing.color);
+        return;
+    }
+    box3d_raylib::push_transform(t);
+    let size = vector3(thing.half * 2.0);
+    raylib::draw_cube_v(Vector3::zero(), size, thing.color);
+    raylib::draw_cube_wires(Vector3::zero(), size.x, size.y, size.z, Color::rgb(60, 45, 30));
+    box3d_raylib::pop_transform();
+}
+
+fn main(args: Vec<String>) {
+    let mut screenshot: Option<String> = None;
+    let mut debug = false;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i].as_str() == "--debug" {
+            debug = true;
+        } else if args[i].as_str() == "--screenshot" && i + 1 < args.len() {
+            screenshot = Some(args[i + 1].clone());
+            i += 1;
+        }
+        i += 1;
+    }
+    raylib::init_window(1100, 680, "Physics");
+    raylib::set_target_fps(60);
+    let mut camera = OrbitCamera::looking_from(Vector3::new(0.0, 9.0, 22.0), Vector3::new(0.0, 3.0, 0.0));
+    camera.min_distance = 6.0;
+    camera.max_distance = 60.0;
+
+    let (mut world, mut things) = build();
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        let dt = raylib::frame_time();
+        camera.update(dt);
+        let cam = camera.camera();
+
+        if raylib::is_key_pressed(raylib::KEY_TAB) {
+            debug = !debug;
+        }
+        if raylib::is_key_pressed(raylib::KEY_R) {
+            world.destroy();
+            let (w, t) = build();
+            world = w;
+            things = t;
+        }
+        let throw = raylib::is_mouse_button_pressed(raylib::MOUSE_BUTTON_LEFT) || (screenshot.is_some() && frame == 90);
+        if throw {
+            // from the camera towards the mouse, or the middle of the screen while it turns
+            let at = if camera.is_locked() || screenshot.is_some() {
+                raylib::Vector2::new(raylib::screen_width() as f32 * 0.5, raylib::screen_height() as f32 * 0.5)
+            } else {
+                raylib::mouse_position()
+            };
+            let ray = unchecked { raylib::GetScreenToWorldRay(at, cam) };
+            let from = vec3(ray.position);
+            let toward = vec3(ray.direction);
+            let mut def = BodyDef::dynamic(from + toward * 1.5);
+            def.linear_velocity = toward * 45.0;
+            def.is_bullet = true;
+            let body = world.create_body(&def);
+            let mut heavy = ShapeDef::new();
+            heavy.density = 7800.0;
+            body.add_sphere(&heavy, box3d::Sphere::new(Vec3::zero(), 0.35));
+            things.push(Thing { body, half: Vec3::zero(), radius: 0.35, color: Color::rgb(220, 70, 60) });
+        }
+
+        world.step(1.0 / 60.0, 4);
+
+        // what the mouse is over, by ray cast
+        let ray = unchecked { raylib::GetScreenToWorldRay(raylib::mouse_position(), cam) };
+        let hover = world.cast_ray_closest(vec3(ray.position), vec3(ray.direction) * 100.0, QueryFilter::new());
+
+        raylib::begin_drawing();
+        raylib::clear_background(Color::rgb(30, 34, 42));
+        raylib::begin_mode_3d(cam);
+        raylib::draw_plane(Vector3::zero(), raylib::Vector2::new(60.0, 60.0), Color::rgb(70, 90, 70));
+        raylib::draw_grid(30, 2.0);
+        let mut draw = RaylibDraw::new(cam);
+        if debug {
+            let mut options = DrawOptions::new();
+            options.contacts = true;
+            options.joints = true;
+            world.draw(&mut draw, &options);
+        } else {
+            for thing in things.iter() {
+                draw_thing(thing);
+            }
+        }
+        if let Some(hit) = hover {
+            raylib::draw_line_3d(vector3(hit.point), vector3(hit.point + hit.normal * 0.6), Color::rgb(250, 230, 90));
+        }
+        raylib::end_mode_3d();
+        draw.draw_labels();
+
+        let awake = world.awake_body_count();
+        let text = format("{} bodies, {} awake, {} threads   click: throw  Tab: debug  R: reset  Space: turn", things.len(), awake, world.workers());
+        raylib::draw_text(text.as_str(), 16, 14, 20, Color::rgb(235, 235, 235));
+        raylib::draw_fps(16, 40);
+        raylib::end_drawing();
+
+        frame += 1;
+        if frame == 180 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    world.destroy();
+    raylib::close_window();
+}

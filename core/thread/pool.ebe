@@ -1,0 +1,279 @@
+//! Many jobs on a few threads: a [Pool] of threads with [Task]s to wait for, and loops that
+//! run on all processors, [par_map], [par_for_each] and [par_chunks_mut].
+
+use core::sync::{Arc, Atomic, Condvar, Mutex, Receiver, Sender, channel};
+use core::SendPtr;
+
+/// A fixed number of threads that take jobs from a queue, so that a thousand small jobs
+/// do not start a thousand threads.
+///
+/// ```
+/// let pool = Pool::new(4);
+/// for file in files.iter() {
+///     let path = file.clone();
+///     pool.run(|| convert(path.as_str()));
+/// }
+/// ```
+///
+/// Dropping the pool waits until every job it was given has run.
+pub struct Pool {
+    /// The way jobs get to the threads; gone once the pool is being dropped.
+    jobs: Option<Sender<send ||>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Pool {
+    /// A pool of `threads` threads; of one, when `threads` is 0.
+    pub fn new(threads: usize) -> Pool {
+        let (jobs, queue) = channel::<send ||>();
+        let queue = Arc::new(queue);
+        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let count = if threads == 0 { 1 } else { threads };
+        let mut i = 0;
+        while i < count {
+            let mine = queue.clone();
+            workers.push(spawn(|| {
+                        // until the pool is dropped and nothing is left to do
+                        loop {
+                            match mine.recv() {
+                                Some(job) => job(),
+                                None => break,
+                            }
+                        }
+                    }));
+            i += 1;
+        }
+        Pool { jobs: Some(jobs), workers }
+    }
+
+    /// A pool with one thread for every processor.
+    pub fn for_all_processors() -> Pool {
+        Pool::new(available_parallelism())
+    }
+
+    /// How many threads the pool has.
+    pub fn threads(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Queue a job. One of the pool's threads runs it when it is free.
+    pub fn run(&self, job: send ||) {
+        if let Some(jobs) = &self.jobs {
+            // the threads only stop taking jobs when the pool is dropped
+            let _ = jobs.send(job);
+        }
+    }
+
+    /// Queue a job with a value that is handed over to it, as `spawn_with` does for a
+    /// thread: what the job is to own and use up, such as a connection, is its argument.
+    pub fn run_with<T: Send>(&self, value: T, job: send |T|) {
+        let mut handed = Some(value);
+        self.run(|| {
+                if let Some(value) = handed.take() {
+                    job(value);
+                }
+            });
+    }
+
+    /// Queue a job that gives a result, which the `Task` this returns waits for.
+    pub fn submit<R: Send>(&self, job: send || -> R) -> Task<R> {
+        let state = Arc::new(TaskState { result: Mutex::new(None), finished: Condvar::new() });
+        let theirs = state.clone();
+        self.run(|| {
+                let value = job();
+                *theirs.result.lock() = Some(value);
+                theirs.finished.notify_all();
+            });
+        Task { state }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // with the sender gone, the threads finish what is queued and stop
+        self.jobs = None;
+        while let Some(worker) = self.workers.pop() {
+            worker.join();
+        }
+    }
+}
+
+struct TaskState<R> {
+    result: Mutex<Option<R>>,
+    finished: Condvar,
+}
+
+/// A job that was given to a `Pool` with `submit`: `wait` gives its result.
+pub struct Task<R> {
+    state: Arc<TaskState<R>>,
+}
+
+impl<R> Task<R> {
+    /// Wait until the job has run, and take its result.
+    pub fn wait(self) -> R {
+        let mut result = self.state.result.lock();
+        loop {
+            match result.take() {
+                Some(value) => return value,
+                None => self.state.finished.wait(&mut result),
+            }
+        }
+    }
+
+    /// Whether the job has run.
+    pub fn is_done(&self) -> bool {
+        self.state.result.lock().is_some()
+    }
+}
+
+/// How many threads a loop over `count` things is spread over.
+fn workers_for(count: usize) -> usize {
+    let processors = available_parallelism();
+    if count < processors { count } else { processors }
+}
+
+/// Call `f` for every element of `items`, on as many threads as there are processors, and
+/// collect what it returns in the order of the elements.
+///
+/// `f` is a `sync` closure: several threads call it at once, so it only reads what it
+/// captured. Worth it when one call does real work; for a cheap `f`, a plain loop is faster.
+///
+/// ```
+/// let sizes = thread::par_map(paths.as_slice(), |path| measure(path.as_str()));
+/// ```
+pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
+    let count = items.len();
+    let mut slots: Vec<Option<R>> = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        slots.push(None);
+        i += 1;
+    }
+    let first = SendPtr { ptr: slots.as_mut_slice().ptr() };
+    let out = &first;
+    let next: Atomic<usize> = Atomic::new(0);
+    let (work, cursor) = (&f, &next);
+    let mut threads: Vec<JoinHandle<()>> = Vec::new();
+    let mut started = 1;
+    while started < workers_for(count) {
+        threads.push(spawn(|| {
+                    loop {
+                        let at = cursor.fetch_add(1);
+                        if at >= count {
+                            break;
+                        }
+                        let value = work(&items[at]);
+                        // every index is taken by one thread only
+                        unchecked {
+                            out.ptr.add(at).write(Some(value));
+                        }
+                    }
+                }));
+        started += 1;
+    }
+    // this thread does its share
+    loop {
+        let at = next.fetch_add(1);
+        if at >= count {
+            break;
+        }
+        let value = f(&items[at]);
+        unchecked {
+            out.ptr.add(at).write(Some(value));
+        }
+    }
+    while let Some(thread) = threads.pop() {
+        thread.join();
+    }
+    let mut results: Vec<R> = Vec::with_capacity(count);
+    for slot in slots.into_iter() {
+        match slot {
+            Some(value) => results.push(value),
+            None => panic("a parallel loop lost a result"),
+        }
+    }
+    results
+}
+
+/// Call `f` for every element of `items`, on as many threads as there are processors. It
+/// returns when all calls have.
+pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
+    let count = items.len();
+    let next: Atomic<usize> = Atomic::new(0);
+    let (work, cursor) = (&f, &next);
+    let mut threads: Vec<JoinHandle<()>> = Vec::new();
+    let mut started = 1;
+    while started < workers_for(count) {
+        threads.push(spawn(|| {
+                    loop {
+                        let at = cursor.fetch_add(1);
+                        if at >= count {
+                            break;
+                        }
+                        work(&items[at]);
+                    }
+                }));
+        started += 1;
+    }
+    loop {
+        let at = next.fetch_add(1);
+        if at >= count {
+            break;
+        }
+        f(&items[at]);
+    }
+    while let Some(thread) = threads.pop() {
+        thread.join();
+    }
+}
+
+/// Split `items` into pieces of `size` elements (the last one may be shorter) and call `f`
+/// with each piece and its number, on as many threads as there are processors. Each piece
+/// is given to one call only, which may change it: this is how a large array is filled or
+/// transformed in place by several threads.
+///
+/// ```
+/// thread::par_chunks_mut(pixels.as_mut_slice(), 4096, |piece, number| shade(piece, number));
+/// ```
+pub fn par_chunks_mut<T: Send>(items: [mut T], size: usize, f: sync |[mut T], usize|) {
+    if size == 0 {
+        panic("a piece has at least one element");
+    }
+    let total = items.len();
+    let count = (total + size - 1) / size;
+    let first = SendPtr { ptr: items.ptr() };
+    let base = &first;
+    let next: Atomic<usize> = Atomic::new(0);
+    let (work, cursor) = (&f, &next);
+    let mut threads: Vec<JoinHandle<()>> = Vec::new();
+    let mut started = 1;
+    while started < workers_for(count) {
+        threads.push(spawn(|| {
+                    loop {
+                        let at = cursor.fetch_add(1);
+                        if at >= count {
+                            break;
+                        }
+                        let start = at * size;
+                        let length = if start + size > total { total - start } else { size };
+                        // the pieces do not overlap, and each is handed out once
+                        let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
+                        work(piece, at);
+                    }
+                }));
+        started += 1;
+    }
+    loop {
+        let at = next.fetch_add(1);
+        if at >= count {
+            break;
+        }
+        let start = at * size;
+        let length = if start + size > total { total - start } else { size };
+        let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
+        f(piece, at);
+    }
+    while let Some(thread) = threads.pop() {
+        thread.join();
+    }
+}

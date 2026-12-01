@@ -1,0 +1,167 @@
+//! Unix sockets: connections between programs on this machine, named by a path of the
+//! file system. A [UnixListener] waits at the path, a [UnixStream] is one connection, and
+//! [UnixStream::pair] makes two connected ends without a path.
+
+use core::io::{AsFd, Error, ErrorKind, Read, Write};
+use core::time::Duration;
+
+/// The longest path a Unix socket can have, in bytes.
+#[cfg(os = "macos")]
+const UNIX_PATH_BYTES: usize = 103;
+#[cfg(os = "linux")]
+const UNIX_PATH_BYTES: usize = 107;
+
+/// The address of a Unix socket at `path`.
+fn unix_address(path: str) -> Result<RawAddress, Error> {
+    let bytes = path.bytes();
+    if bytes.len() == 0 || bytes.len() > UNIX_PATH_BYTES || path.contains("\0") {
+        return Err(Error::new(ErrorKind::InvalidInput, format("{}: not a path a socket can have", path).as_str()));
+    }
+    let mut raw = RawAddress::empty();
+    let length = 2 + bytes.len() as u32 + 1;
+    put_family(raw.bytes.as_mut_slice(), length, AF_UNIX);
+    let mut i = 0;
+    while i < bytes.len() {
+        raw.bytes[2 + i] = bytes[i];
+        i += 1;
+    }
+    raw.length = length;
+    Ok(raw)
+}
+
+/// A socket that waits for connections at a path of the file system. The path stays when
+/// the listener is gone; remove it with `fs::remove_file` before binding again.
+pub struct UnixListener {
+    socket: Socket,
+    path: String,
+}
+
+impl UnixListener {
+    /// Listen at `path`, which must not exist yet: `ErrorKind::AddressInUse` when it does.
+    /// A path longer than the system allows (about 100 bytes) is `ErrorKind::InvalidInput`.
+    pub fn bind(path: str) -> Result<UnixListener, Error> {
+        let mut raw = unix_address(path)?;
+        let socket = Socket::new(AF_UNIX, STREAM)?;
+        match socket.bind(&mut raw) {
+            Ok(_) => {}
+            Err(e) => return Err(Error { kind: e.kind, code: e.code, detail: String::from(path) }),
+        }
+        socket.listen()?;
+        Ok(UnixListener { socket, path: String::from(path) })
+    }
+
+    /// Wait for the next connection.
+    pub fn accept(&self) -> Result<UnixStream, Error> {
+        let (socket, _) = self.socket.accept()?;
+        Ok(UnixStream { socket, path: self.path.clone() })
+    }
+
+    /// The path the listener is at.
+    pub fn path(&self) -> str {
+        self.path.as_str()
+    }
+
+    /// Whether `accept` fails with `ErrorKind::WouldBlock` instead of waiting, when no
+    /// connection is there; for a `Poller`.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_nonblocking(on)
+    }
+}
+
+impl AsFd for UnixListener {
+    fn fd(&self) -> i32 {
+        self.socket.raw()
+    }
+}
+
+/// A connection over a Unix socket, read and written like a `TcpStream`.
+pub struct UnixStream {
+    socket: Socket,
+    /// The path of the listener, or empty for one of a `pair`: what errors are about.
+    path: String,
+}
+
+impl UnixStream {
+    /// Connect to the listener at `path`.
+    pub fn connect(path: str) -> Result<UnixStream, Error> {
+        let mut raw = unix_address(path)?;
+        let socket = Socket::new(AF_UNIX, STREAM)?;
+        match socket.connect(&mut raw, None) {
+            Ok(_) => Ok(UnixStream { socket, path: String::from(path) }),
+            Err(e) => Err(Error { kind: e.kind, code: e.code, detail: String::from(path) }),
+        }
+    }
+
+    /// Two streams connected to each other, for talking to a thread or a program this one
+    /// starts.
+    pub fn pair() -> Result<(UnixStream, UnixStream), Error> {
+        let mut ends: [i32; 2] = [0; 2];
+        if unchecked { socketpair(AF_UNIX, STREAM | SOCK_CLOEXEC, 0, ends.as_mut_slice().ptr()) } != 0 {
+            return Err(Error::last("making a pair of sockets"));
+        }
+        let first = UnixStream { socket: Socket::adopt(ends[0], AF_UNIX), path: String::new() };
+        let second = UnixStream { socket: Socket::adopt(ends[1], AF_UNIX), path: String::new() };
+        Ok((first, second))
+    }
+
+    /// Close one direction or both, as `TcpStream::shutdown` does.
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> {
+        self.socket.shutdown(how)
+    }
+
+    /// Give up on a read that takes longer than `limit`, with `ErrorKind::TimedOut` (or
+    /// `WouldBlock`). `None` waits for as long as it takes.
+    pub fn set_read_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, false, limit)
+    }
+
+    /// Give up on a write that takes longer than `limit`.
+    pub fn set_write_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(false, true, limit)
+    }
+
+    /// The same limit for reads and writes.
+    pub fn set_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, true, limit)
+    }
+
+    /// Whether a read or write that cannot be done right away fails with
+    /// `ErrorKind::WouldBlock` instead of waiting; for a `Poller`.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_nonblocking(on)
+    }
+
+    /// A second handle on the same connection, so that one thread can read while another
+    /// writes.
+    pub fn try_clone(&self) -> Result<UnixStream, Error> {
+        Ok(UnixStream { socket: self.socket.try_clone()?, path: self.path.clone() })
+    }
+}
+
+impl Read for UnixStream {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.socket.recv(buffer, 0) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.socket.error(code, self.path.as_str())),
+        }
+    }
+}
+
+impl Write for UnixStream {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.socket.send(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.socket.error(code, self.path.as_str())),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for UnixStream {
+    fn fd(&self) -> i32 {
+        self.socket.raw()
+    }
+}

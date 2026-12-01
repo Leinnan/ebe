@@ -1,0 +1,209 @@
+//! Shaders: GLSL programs that draw. raylib binds the standard attributes and uniforms by
+//! name (`vertexPosition`, `vertexTexCoord`, `mvp`, `texture0`, `colDiffuse`, ...); a shader
+//! may add uniforms of its own and set them with the `set_shader_value_` functions.
+
+/// A shader from GLSL source text; `None` for a stage keeps raylib's default for it.
+pub fn load_shader_from_memory(vertex: Option<str>, fragment: Option<str>) -> Result<Shader, String> {
+    let vs = vertex.map(|s: str| c_string(s));
+    let fs = fragment.map(|s: str| c_string(s));
+    let shader = unchecked {
+        LoadShaderFromMemory(
+            match &vs {
+                Some(s) => s.as_str().ptr(),
+                None => null(),
+            },
+            match &fs {
+                Some(s) => s.as_str().ptr(),
+                None => null(),
+            },
+        )
+    };
+    if unchecked { IsShaderValid(shader) } && shader.id != unchecked { rlGetShaderIdDefault() } {
+        Ok(shader)
+    } else {
+        Err(String::from("the shader does not compile or link; raylib's log says why"))
+    }
+}
+
+/// A shader from GLSL files; `None` for a stage keeps raylib's default for it.
+pub fn load_shader(vertex_path: Option<str>, fragment_path: Option<str>) -> Result<Shader, String> {
+    let vs = vertex_path.map(|s: str| c_string(s));
+    let fs = fragment_path.map(|s: str| c_string(s));
+    let shader = unchecked {
+        LoadShader(
+            match &vs {
+                Some(s) => s.as_str().ptr(),
+                None => null(),
+            },
+            match &fs {
+                Some(s) => s.as_str().ptr(),
+                None => null(),
+            },
+        )
+    };
+    if unchecked { IsShaderValid(shader) } && shader.id != unchecked { rlGetShaderIdDefault() } {
+        Ok(shader)
+    } else {
+        Err(String::from("the shader cannot be read, compiled or linked; raylib's log says why"))
+    }
+}
+
+/// Free a shader.
+pub fn unload_shader(shader: Shader) {
+    unchecked {
+        UnloadShader(shader);
+    }
+}
+
+/// The location of a uniform, or -1 when the shader has none of that name (or does not use
+/// it, as the compiler drops uniforms that make no difference).
+pub fn shader_location(shader: Shader, name: str) -> i32 {
+    let n = c_string(name);
+    unchecked { GetShaderLocation(shader, n.as_str().ptr()) }
+}
+
+/// The location of a vertex attribute.
+pub fn shader_location_attrib(shader: Shader, name: str) -> i32 {
+    let n = c_string(name);
+    unchecked { GetShaderLocationAttrib(shader, n.as_str().ptr()) }
+}
+
+impl Shader {
+    /// Tell raylib where one of the uniforms it sets itself is: `SHADER_LOC_MATRIX_MODEL`,
+    /// `SHADER_LOC_VECTOR_VIEW`, ...
+    pub fn set_loc(&self, index: i32, location: i32) {
+        unchecked {
+            self.locs.add(index as usize).write(location);
+        }
+    }
+
+    /// A location raylib keeps, by `SHADER_LOC_` index.
+    pub fn loc(&self, index: i32) -> i32 {
+        unchecked { self.locs.add(index as usize).read() }
+    }
+}
+
+/// Set a `float` uniform; `location` comes from [shader_location].
+pub fn set_shader_value_f32(shader: Shader, location: i32, value: f32) {
+    let v = value;
+    unchecked {
+        SetShaderValue(shader, location, &v as *f32 as *u8, SHADER_UNIFORM_FLOAT);
+    }
+}
+
+/// Set an `int` uniform.
+pub fn set_shader_value_i32(shader: Shader, location: i32, value: i32) {
+    let v = value;
+    unchecked {
+        SetShaderValue(shader, location, &v as *i32 as *u8, SHADER_UNIFORM_INT);
+    }
+}
+
+/// Set a `vec2` uniform.
+pub fn set_shader_value_vec2(shader: Shader, location: i32, value: Vector2) {
+    let v = value;
+    unchecked {
+        SetShaderValue(shader, location, &v as *Vector2 as *u8, SHADER_UNIFORM_VEC2);
+    }
+}
+
+/// Set a `vec3` uniform.
+pub fn set_shader_value_vec3(shader: Shader, location: i32, value: Vector3) {
+    let v = value;
+    unchecked {
+        SetShaderValue(shader, location, &v as *Vector3 as *u8, SHADER_UNIFORM_VEC3);
+    }
+}
+
+/// Set a `vec4` uniform.
+pub fn set_shader_value_vec4(shader: Shader, location: i32, value: Vector4) {
+    let v = value;
+    unchecked {
+        SetShaderValue(shader, location, &v as *Vector4 as *u8, SHADER_UNIFORM_VEC4);
+    }
+}
+
+/// An array uniform of floats (`uniform float x[N]`).
+pub fn set_shader_value_f32s(shader: Shader, location: i32, values: [f32]) {
+    unchecked {
+        SetShaderValueV(shader, location, values.ptr() as *u8, SHADER_UNIFORM_FLOAT, values.len() as i32);
+    }
+}
+
+/// An array uniform of ints.
+pub fn set_shader_value_i32s(shader: Shader, location: i32, values: [i32]) {
+    unchecked {
+        SetShaderValueV(shader, location, values.ptr() as *u8, SHADER_UNIFORM_INT, values.len() as i32);
+    }
+}
+
+/// An array uniform of `vec3`s.
+pub fn set_shader_value_vec3s(shader: Shader, location: i32, values: [Vector3]) {
+    unchecked {
+        SetShaderValueV(shader, location, values.ptr() as *u8, SHADER_UNIFORM_VEC3, values.len() as i32);
+    }
+}
+
+/// An array uniform of `vec4`s.
+pub fn set_shader_value_vec4s(shader: Shader, location: i32, values: [Vector4]) {
+    unchecked {
+        SetShaderValueV(shader, location, values.ptr() as *u8, SHADER_UNIFORM_VEC4, values.len() as i32);
+    }
+}
+
+/// Set a `mat4` uniform.
+pub fn set_shader_value_matrix(shader: Shader, location: i32, value: Matrix) {
+    unchecked {
+        SetShaderValueMatrix(shader, location, value);
+    }
+}
+
+/// Bind a texture to a `sampler2D` uniform.
+pub fn set_shader_value_texture(shader: Shader, location: i32, texture: Texture) {
+    unchecked {
+        SetShaderValueTexture(shader, location, texture);
+    }
+}
+
+/// Draw with `shader` instead of the default one until `end_shader_mode`.
+pub fn begin_shader_mode(shader: Shader) {
+    unchecked {
+        BeginShaderMode(shader);
+    }
+}
+
+/// Go back to drawing with the default shader.
+pub fn end_shader_mode() {
+    unchecked {
+        EndShaderMode();
+    }
+}
+
+/// How what is drawn mixes with what is there: `BLEND_ALPHA` (the default), `BLEND_ADDITIVE`,
+/// `BLEND_MULTIPLIED`, ...
+pub fn begin_blend_mode(mode: i32) {
+    unchecked {
+        BeginBlendMode(mode);
+    }
+}
+
+/// Go back to the default blend mode, `BLEND_ALPHA`.
+pub fn end_blend_mode() {
+    unchecked {
+        EndBlendMode();
+    }
+}
+
+/// Only draw inside the rectangle until `end_scissor_mode`.
+pub fn begin_scissor_mode(x: i32, y: i32, width: i32, height: i32) {
+    unchecked {
+        BeginScissorMode(x, y, width, height);
+    }
+}
+
+/// Draw everywhere again.
+pub fn end_scissor_mode() {
+    unchecked {
+        EndScissorMode();
+    }
+}

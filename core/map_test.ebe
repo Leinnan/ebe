@@ -1,0 +1,182 @@
+// Tests of `Map`.
+
+#[test]
+fn map_methods_with_closures_and_iterators() {
+    let mut m: Map<i32, i32> = Map::new();
+    m.extend([3, 4, 5, 6].as_slice().iter().map(|x: &i32| (*x, *x * 10)));
+    *m.get_or_insert_with(100, || 7) += 1;
+    *m.get_or_insert_with(100, || 1000) += 1;
+    for (_k, v) in m.iter_mut() {
+        *v += 1;
+    }
+    m.retain(|k: &i32, v: &mut i32| {
+            *v += 1;
+            *k % 2 == 0
+        });
+    for v in m.values_mut() {
+        *v *= 2;
+    }
+    let mut keys = m.keys().map(|k: &i32| *k).collect::<Vec<_>>();
+    keys.sort();
+    let mut values = Vec::new();
+    for k in keys.iter() {
+        values.push(*m.get(k).unwrap());
+    }
+    assert_eq(m.len(), 3);
+    assert_eq(keys.as_slice(), [4, 6, 100].as_slice());
+    assert_eq(values.as_slice(), [84, 124, 22].as_slice());
+    let names = Map::from_iter(["a", "b", "a"].as_slice().iter().enumerate().map(|p: (usize, &str)| (*p.1, p.0)));
+    assert_eq((names.get(&"a"), names.get(&"b"), names.len()), (Some(&2), Some(&1), 2));
+}
+
+struct Account {
+    owner: String,
+    balance: i64,
+}
+
+#[test]
+fn values_change_in_place_through_get_mut_and_get_or_insert() {
+    let mut accounts: Map<String, Account> = Map::new();
+    accounts.insert(String::from("ann"), Account { owner: String::from("Ann"), balance: 10 });
+    match accounts.get_mut(&String::from("ann")) {
+        Some(a) => {
+            a.balance -= 3;
+        }
+        None => {}
+    }
+    assert_eq(accounts.get(&String::from("ann")).unwrap().balance, 7);
+    assert_eq(accounts.get(&String::from("ann")).unwrap().owner, "Ann");
+
+    let mut counts: Map<str, i32> = Map::new();
+    for word in "b a b c b a".split(" ") {
+        *counts.get_or_insert(word, 0) += 1;
+    }
+    let mut total = 0;
+    for (_word, n) in counts.iter() {
+        total += *n;
+    }
+    assert_eq((counts.get(&"a"), counts.get(&"b"), counts.get(&"c"), total), (Some(&2), Some(&3), Some(&1), 6));
+}
+
+// The ids of the `Owned` values dropped, in order. (A file of core's root package cannot
+// use `core::sync`, and the test runs on one thread.)
+#[thread_local]
+static DROPPED: Cell<Vec<i32>> = Cell::new(Vec::new());
+
+struct Owned {
+    id: i32,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut ids = DROPPED.replace(Vec::new());
+        ids.push(self.id);
+        DROPPED.replace(ids);
+    }
+}
+
+fn dropped_ids() -> Vec<i32> {
+    DROPPED.replace(Vec::new())
+}
+
+#[test]
+fn map_clear_drops_owned_entries_once_after_churn() {
+    {
+        let mut map: Map<i32, Owned> = Map::new();
+        for i in 0..300 {
+            map.insert(i, Owned { id: i });
+            let owned = map.remove(&i).unwrap();
+            assert(owned.id == i);
+        }
+        map.insert(2, Owned { id: 300 });
+        map.clear();
+        assert(map.is_empty());
+        assert(!map.contains_key(&2));
+        map.clear();
+        map.get_or_insert(2, Owned { id: 301 });
+        assert(map.get(&2).unwrap().id == 301);
+    }
+    // each value is dropped once, in the order it went
+    let expected: Vec<i32> = (0..302).collect();
+    assert_eq(dropped_ids().as_slice(), expected.as_slice());
+}
+
+/// The longest way any key of the map sits from the slot its hash points at.
+fn longest_probe<K, V>(map: &Map<K, V>) -> usize {
+    let mask = map.cap - 1;
+    let mut longest = 0;
+    let mut i = 0;
+    while i < map.cap {
+        unchecked {
+            if map.states.add(i).read() == 1 {
+                let home = (hash_of(&*map.keys.add(i), map.seed) as usize) & mask;
+                let distance = (i + map.cap - home) & mask;
+                if distance > longest {
+                    longest = distance;
+                }
+            }
+        }
+        i += 1;
+    }
+    longest
+}
+
+/// Keys that differ only in their high bits, or texts that share a long beginning, spread
+/// over the slots like any others.
+#[test]
+fn keys_alike_in_most_bits_do_not_pile_up() {
+    let mut high: Map<u64, i32> = Map::new();
+    let mut steps: Map<i64, i32> = Map::new();
+    let mut texts: Map<String, i32> = Map::new();
+    for i in 0..5000 {
+        high.insert((i as u64) << 40, 1);
+        steps.insert(i as i64 * 4096, 1);
+        texts.insert(format("a rather long shared beginning of every key {}", i), 1);
+    }
+    assert_eq(high.len(), 5000);
+    assert(longest_probe(&high) < 64);
+    assert(longest_probe(&steps) < 64);
+    assert(longest_probe(&texts) < 64);
+    // a map filled from another's order, at another size, does not pile up either
+    let mut copy: Map<u64, i32> = Map::new();
+    for (key, value) in high.iter() {
+        copy.insert(*key, *value);
+    }
+    assert(longest_probe(&copy) < 64);
+    assert_eq(copy.get(&(4999u64 << 40)), Some(&1));
+}
+
+#[test]
+fn keys_and_values_one_at_a_time() {
+    let m: Map<str, i32> = [("a", 1), ("b", 2), ("c", 3)].as_slice().iter().map(|p: &(str, i32)| *p).collect();
+    let mut keys = m.keys().map(|k: &str| *k).collect::<Vec<_>>();
+    keys.sort();
+    assert_eq(keys.as_slice(), ["a", "b", "c"].as_slice());
+    assert_eq((m.values().map(|v: &i32| *v).sum(), m.keys().count()), (6, 3));
+    let mut values = m.clone().into_values().collect::<Vec<_>>();
+    values.sort();
+    assert_eq(values.as_slice(), [1, 2, 3].as_slice());
+    let mut pairs = m.clone().into_iter().collect::<Vec<_>>();
+    pairs.sort();
+    assert_eq(format("{}", pairs), "[(a, 1), (b, 2), (c, 3)]");
+    let mut owned_keys: Vec<str> = m.into_keys().collect();
+    owned_keys.sort();
+    assert_eq(owned_keys.len(), 3);
+}
+
+#[test]
+fn room_made_ahead() {
+    let mut m: Map<i32, i32> = Map::with_capacity(100);
+    m.reserve(50);
+    for i in 0..150 {
+        m.insert(i, i);
+    }
+    assert_eq((m.len(), m.get(&149)), (150, Some(&149)));
+    let mut empty: Map<i32, i32> = Map::new();
+    empty.reserve(0);
+    assert(empty.is_empty());
+    let mut s: Set<String> = Set::with_capacity(4);
+    s.reserve(10);
+    s.insert(String::from("x"));
+    assert_eq(format("{}", s.into_iter().collect::<Vec<_>>()), "[x]");
+}

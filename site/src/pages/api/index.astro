@@ -1,0 +1,134 @@
+---
+/**
+ * The catalog of the API reference: every package, Core then Vendor by category, then the
+ * C bindings. Without JavaScript it is a plain list with category links; with it, the
+ * category chips and the text box filter the cards.
+ */
+import ApiLayout from '../../layouts/ApiLayout.astro';
+import { apiUrl, countsText, coveragePercent, importLine, loadApi } from '../../lib/api';
+import { categorySlug, loadCatalog } from '../../lib/api-catalog';
+import { REPO_URL, absoluteUrl } from '../../lib/url';
+
+const data = loadApi();
+const { groups, entries } = loadCatalog();
+const categories = [...new Set(groups.flatMap((g) => g.categories.map((c) => c.category)))];
+const firstBlock = new Map<string, string>();
+for (const group of groups) {
+  for (const { category } of group.categories) {
+    if (!firstBlock.has(category)) firstBlock.set(category, `cat-${group.key}-${categorySlug(category)}`);
+  }
+}
+const toc = groups.flatMap((group) => [
+  { depth: 2 as const, id: group.key, text: group.title },
+  ...group.categories.map((c) => ({ depth: 3 as const, id: `cat-${group.key}-${categorySlug(c.category)}`, text: c.category })),
+]);
+const description = `The API reference of Ebe's core library and its vendored packages: ${entries.size} packages, from their doc comments.`;
+const jsonLd = [
+  {
+    '@context': 'https://schema.org',
+    '@type': 'APIReference',
+    name: 'Ebe API reference',
+    headline: 'Ebe API reference',
+    description,
+    url: absoluteUrl('/api/'),
+    inLanguage: 'en',
+    isPartOf: { '@type': 'WebSite', name: 'Ebe', url: absoluteUrl('/') },
+    about: { '@type': 'ComputerLanguage', name: 'Ebe' },
+    publisher: { '@type': 'Organization', name: 'Ebe', url: REPO_URL },
+    targetPlatform: data.manifest.target,
+    encoding: { '@type': 'MediaObject', encodingFormat: 'text/markdown', contentUrl: absoluteUrl('/api.md') },
+  },
+  {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: [
+      { '@type': 'ListItem', position: 1, name: 'Ebe', item: absoluteUrl('/') },
+      { '@type': 'ListItem', position: 2, name: 'API reference', item: absoluteUrl('/api/') },
+    ],
+  },
+];
+---
+
+<ApiLayout
+  title="API reference — Ebe"
+  description={description}
+  pageId=""
+  heading="API reference"
+  kind="catalog"
+  crumbs={[]}
+  toc={toc}
+  jsonLd={jsonLd}
+>
+  <p slot="lead" class="docs-description">
+    Every package of the core library and of the vendored libraries, written from their doc comments by
+    <code>ebe doc</code>. Documented for <code>{data.manifest.target}</code>.
+  </p>
+
+  <div class="api-catalog-controls" data-pagefind-ignore>
+    <input
+      type="search"
+      class="api-nav-filter api-catalog-filter"
+      placeholder="Filter packages by name or description"
+      aria-label="Filter packages"
+      autocomplete="off"
+      spellcheck="false"
+      data-catalog-filter
+      hidden
+    />
+    <nav class="api-chips" aria-label="Categories">
+      {categories.map((category) => (
+        <a class="api-chip" href={`#${firstBlock.get(category)}`} data-chip={categorySlug(category)}>{category}</a>
+      ))}
+    </nav>
+    <p class="api-note" data-catalog-empty hidden>No package matches.</p>
+  </div>
+
+  {groups.map((group) => (
+    <section class="api-section api-catalog-group" data-catalog-group data-bindings={group.key === 'bindings' ? '' : undefined}>
+      <h2 id={group.key} class="api-section-title">{group.title}</h2>
+      {group.key === 'bindings' && (
+        <p class="api-note">The C libraries' whole APIs under their C names, generated from their headers.</p>
+      )}
+      {group.categories.map(({ category, entries: list }) => (
+        <div class="api-category" data-catalog-category>
+          <h3 id={`cat-${group.key}-${categorySlug(category)}`} class="api-subtitle">{category}</h3>
+          <div class="api-cards">
+            {list.map((entry) => {
+              const imports = importLine(entry.summary);
+              return (
+                <a
+                  href={apiUrl(entry.id)}
+                  class="bento-card api-card"
+                  data-package={entry.id}
+                  data-category={categorySlug(entry.category)}
+                  data-filter-text={`${entry.summary.name} ${entry.summary.summary ?? ''}`.toLowerCase()}
+                >
+                  <span class="api-card-top">
+                    <code class="api-card-name">{entry.summary.name}</code>
+                    {entry.version && <span class="api-version">{entry.version}</span>}
+                  </span>
+                  {imports && <code class="api-card-import">{imports}</code>}
+                  {entry.summary.summary && <span class="api-card-summary">{entry.summary.summary}</span>}
+                  <span class="api-card-meta">
+                    {countsText(entry.summary.counts)}
+                    <span> · {coveragePercent(entry.summary.coverage)}% documented</span>
+                  </span>
+                  {(entry.bindings || entry.summary.platform_specific) && (
+                    <span class="api-card-tags">
+                      {entry.bindings && <span class="api-badge api-badge-c">generated bindings</span>}
+                      {entry.summary.platform_specific && <span class="api-badge api-badge-platform">platform-specific</span>}
+                    </span>
+                  )}
+                </a>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </section>
+  ))}
+</ApiLayout>
+
+<script>
+  import '../../scripts/api-catalog';
+</script>

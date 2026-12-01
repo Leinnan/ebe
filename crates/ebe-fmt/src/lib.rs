@@ -1,0 +1,617 @@
+//! Source formatter driven by the lossless syntax tree.
+//!
+//! The formatter works on the token stream with syntactic context from the tree. It
+//! normalises indentation and the spacing between tokens, puts every statement on its own
+//! line and opens multi-statement blocks, while otherwise keeping the author's line breaks
+//! (at most one blank line in a row). Comments are preserved. Formatting is idempotent.
+
+use std::collections::HashSet;
+
+use ebe_syntax::SyntaxKind::{self, *};
+use ebe_syntax::{NodeOrToken, SyntaxNode};
+
+const INDENT: &str = "    ";
+
+struct Tok {
+    kind: SyntaxKind,
+    text: String,
+    parent: SyntaxKind,
+    grandparent: SyntaxKind,
+    /// Line breaks in the source between the previous token and this one.
+    newlines: usize,
+    /// First token of a statement or item.
+    starts_unit: bool,
+    /// The `|` that starts the parameters of a closure.
+    opens_closure: bool,
+}
+
+fn is_open(kind: SyntaxKind) -> bool {
+    matches!(kind, L_BRACE | L_PAREN | L_BRACK)
+}
+
+fn is_close(kind: SyntaxKind) -> bool {
+    matches!(kind, R_BRACE | R_PAREN | R_BRACK)
+}
+
+fn is_generic(tok: &Tok) -> bool {
+    matches!(tok.parent, GENERIC_ARGS | GENERIC_PARAMS)
+}
+
+fn is_unary(tok: &Tok) -> bool {
+    matches!(tok.kind, MINUS | BANG | STAR | AMP)
+        && matches!(
+            tok.parent,
+            PREFIX_EXPR | REF_EXPR | REF_TYPE | PTR_TYPE | SELF_PARAM | LITERAL_PAT | NEVER_TYPE
+        )
+        // the sign of a number among the arguments of an attribute: `#[range(min = -1)]`
+        || (tok.kind == MINUS && tok.parent == ATTR)
+        // `impl !Sync for Cell<T> {}`
+        || (tok.kind == BANG && tok.parent == IMPL)
+        // `&&x` and `&&T`, a reference to a reference, which the lexer reads as one token
+        || (tok.kind == AMP2 && matches!(tok.parent, REF_EXPR | REF_TYPE))
+}
+
+fn is_line_comment(tok: &Tok) -> bool {
+    tok.kind == COMMENT && tok.text.starts_with("//")
+}
+
+/// A `;` that ends a statement or item (as opposed to the one in `[T; N]`).
+fn is_stmt_semi(tok: &Tok) -> bool {
+    tok.kind == SEMI
+        && matches!(tok.parent, LET_STMT | EXPR_STMT | DEFER_STMT | USE | CONST | STATIC | FN | ASSOC_TYPE)
+}
+
+/// A `}` that ends an item.
+fn is_item_end(tok: &Tok) -> bool {
+    tok.kind == R_BRACE
+        && (matches!(tok.parent, IMPL | TRAIT | EXTERN_BLOCK | VARIANT_LIST)
+            || (tok.parent == BLOCK_EXPR && tok.grandparent == FN)
+            || (tok.parent == FIELD_LIST && tok.grandparent == STRUCT))
+}
+
+fn collect(root: &SyntaxNode) -> Vec<Tok> {
+    let mut unit_starts: HashSet<u32> = HashSet::new();
+    for node in root.descendants() {
+        if matches!(
+            node.kind(),
+            FN | STRUCT
+                | ENUM
+                | IMPL
+                | TRAIT
+                | ASSOC_TYPE
+                | CONST
+                | STATIC
+                | USE
+                | EXTERN_BLOCK
+                | LET_STMT
+                | EXPR_STMT
+                | DEFER_STMT
+        ) {
+            unit_starts.insert(node.text_range().start().into());
+        }
+    }
+    let mut out = Vec::new();
+    let mut newlines = 0;
+    for el in root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = el else { continue };
+        if tok.kind() == WHITESPACE {
+            newlines += tok.text().matches('\n').count();
+            continue;
+        }
+        let parent = tok.parent();
+        let offset: u32 = tok.text_range().start().into();
+        out.push(Tok {
+            kind: tok.kind(),
+            text: tok.text().trim_end().to_string(),
+            parent: parent.as_ref().map_or(ERROR, |p| p.kind()),
+            grandparent: parent.and_then(|p| p.parent()).map_or(ERROR, |p| p.kind()),
+            newlines,
+            starts_unit: unit_starts.contains(&offset),
+            // the first bar of the closure, which `send` or `sync` may stand before
+            opens_closure: tok.kind() == PIPE
+                && tok.parent().is_some_and(|p| {
+                    matches!(p.kind(), CLOSURE_EXPR | CLOSURE_TYPE)
+                        && p.children_with_tokens()
+                            .filter_map(|el| el.into_token())
+                            .find(|t| t.kind() == PIPE)
+                            .is_some_and(|first| first.text_range() == tok.text_range())
+                }),
+        });
+        newlines = 0;
+    }
+    out
+}
+
+fn needs_space(p: &Tok, t: &Tok) -> bool {
+    if t.kind == COMMENT || p.kind == COMMENT {
+        return true;
+    }
+    // the question mark of `?Sized` belongs to the name after it, not to what is before it
+    let maybe = |tok: &Tok| tok.kind == QUESTION && tok.parent == TYPE_BOUND;
+    if maybe(p) {
+        return false;
+    }
+    if matches!(t.kind, COMMA | SEMI | R_PAREN | R_BRACK | QUESTION | DOT | COLON2 | COLON) && !maybe(t) {
+        return false;
+    }
+    match p.kind {
+        L_PAREN | L_BRACK | DOT | COLON2 | HASH => return false,
+        COMMA | SEMI | COLON => return true,
+        _ => {}
+    }
+    // braces
+    if t.kind == R_BRACE {
+        return p.kind != L_BRACE && t.parent != USE_TREE_LIST;
+    }
+    if p.kind == L_BRACE {
+        return p.parent != USE_TREE_LIST;
+    }
+    if t.kind == L_BRACE {
+        return true;
+    }
+    // the bar that closes the parameters of a closure hugs them: `|a, b|`, `|Vec<i32>|`
+    if t.kind == PIPE && matches!(t.parent, CLOSURE_EXPR | CLOSURE_TYPE) && !t.opens_closure {
+        return false;
+    }
+    // generic argument and parameter lists
+    if (t.kind == LT || t.kind == GT) && is_generic(t) {
+        return false;
+    }
+    if p.kind == LT && is_generic(p) {
+        return false;
+    }
+    if p.kind == GT && is_generic(p) {
+        return t.kind != L_PAREN;
+    }
+    if is_unary(p) {
+        return false;
+    }
+    // the bar that opens the parameters of a closure hugs them too: `|a, b| a + b`
+    if p.opens_closure {
+        return false;
+    }
+    // `>>` and `>=` are two tokens in the tree
+    if p.kind == GT && p.parent == BIN_EXPR && t.parent == BIN_EXPR && matches!(t.kind, GT | EQ) {
+        return false;
+    }
+    // the `...` of a C function keeps its space after the comma: `cmd: i32, ...`
+    if t.kind == DOT2 && t.parent == VARIADIC_PARAM {
+        return p.kind != L_PAREN;
+    }
+    if matches!(t.kind, DOT2 | DOT2EQ) || matches!(p.kind, DOT2 | DOT2EQ) {
+        return false;
+    }
+    if t.kind == L_PAREN {
+        // call and parameter lists hug the name; `if (`, `= (`, `+ (` keep their space
+        return !matches!(
+            p.kind,
+            IDENT | R_PAREN | R_BRACK | SELF_KW | SELF_TYPE_KW | FN_KW | GT | QUESTION
+        );
+    }
+    if t.kind == L_BRACK {
+        return !(t.parent == INDEX_EXPR && matches!(p.kind, IDENT | R_PAREN | R_BRACK | SELF_KW));
+    }
+    true
+}
+
+pub fn format(root: &SyntaxNode) -> String {
+    let toks = collect(root);
+    let n = toks.len();
+
+    // Match brackets and decide which groups span several lines.
+    let mut partner = vec![usize::MAX; n];
+    let mut stack = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if is_open(t.kind) {
+            stack.push(i);
+        } else if is_close(t.kind)
+            && let Some(open) = stack.pop() {
+                partner[open] = i;
+                partner[i] = open;
+            }
+    }
+    let mut multiline = vec![false; n];
+    for open in 0..n {
+        let close = partner[open];
+        if !is_open(toks[open].kind) || close == usize::MAX {
+            continue;
+        }
+        let inner = &toks[open + 1..=close];
+        let mut depth = 0usize;
+        let mut has_stmt = false;
+        for t in &toks[open + 1..close] {
+            if is_open(t.kind) {
+                depth += 1;
+            } else if is_close(t.kind) {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && (is_stmt_semi(t) || t.starts_unit) {
+                has_stmt = true;
+            }
+        }
+        let spans_lines = inner.iter().any(|t| t.newlines > 0)
+            || toks[open + 1..close].iter().any(is_line_comment)
+            || has_stmt;
+        multiline[open] = spans_lines;
+        multiline[close] = spans_lines;
+    }
+
+    let mut out = String::new();
+    // open multi-line groups; each adds one level of indentation
+    let mut open_groups: Vec<bool> = Vec::new();
+    for i in 0..n {
+        let t = &toks[i];
+        if is_close(t.kind) {
+            open_groups.pop();
+        }
+        if i > 0 {
+            let p = &toks[i - 1];
+            let trailing_comment = t.kind == COMMENT && t.newlines == 0;
+            let mut nl = t.newlines.min(2);
+            if is_line_comment(p) {
+                nl = nl.max(1);
+            }
+            if is_stmt_semi(p) && !trailing_comment {
+                nl = nl.max(1);
+            }
+            if t.starts_unit && !(p.kind == L_BRACE && !multiline[i - 1]) {
+                nl = nl.max(1);
+            }
+            if is_item_end(p) && !trailing_comment {
+                nl = nl.max(1);
+            }
+            if p.kind == L_BRACE {
+                nl = if multiline[i - 1] { 1 } else { 0 };
+            }
+            if t.kind == R_BRACE {
+                nl = if multiline[i] { 1 } else { 0 };
+            }
+            if nl > 0 {
+                for _ in 0..nl {
+                    out.push('\n');
+                }
+                let continuation = !(matches!(
+                    p.kind,
+                    SEMI | L_BRACE | R_BRACE | COMMA | L_PAREN | L_BRACK | COMMENT
+                ) || (p.kind == R_BRACK && p.parent == ATTR)
+                    || is_close(t.kind)
+                    || t.kind == L_BRACE
+                    || t.starts_unit);
+                let level = open_groups.iter().filter(|m| **m).count() + continuation as usize;
+                for _ in 0..level {
+                    out.push_str(INDENT);
+                }
+            } else if needs_space(p, t) {
+                out.push(' ');
+            }
+        }
+        out.push_str(&t.text);
+        if is_open(t.kind) {
+            open_groups.push(multiline[i]);
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    // a file written with CRLF, as Git checks files out on Windows, keeps its line endings
+    if root.text().contains_char('\r') {
+        out = out.replace('\n', "\r\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(src: &str) -> String {
+        let parsed = ebe_syntax::parse(src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let once = format(&parsed.syntax());
+        let reparsed = ebe_syntax::parse(&once);
+        assert!(reparsed.errors.is_empty(), "formatting broke the syntax:\n{once}");
+        assert_eq!(format(&reparsed.syntax()), once, "formatting must be idempotent");
+        once
+    }
+
+    #[test]
+    fn spacing_and_indentation() {
+        let src = "use core::io ;\nuse a::{ b,c };\n#[copy]\nstruct Point{x:f64,y:f64}\n\n\n\nenum E{A,B(u8),C{v:i32}}\nimpl Point{pub fn len(& self)->f64{sqrt(self.x*self.x+self.y*self.y)}}\nfn main()->Result<(),AppError>{let n=parse(\"1\")?;let mut v:Vec<i32>=Vec::new();v.push(n);if n<3&&!done{return Err(E::A);}\nfor b in 0..n{v[b]=-b as i32;}\nlet p=&mut v;let q=unchecked{*ptr.add(1)};match v.pop(){Some(x)=>println(\"{}\",x),None=>{}}\nOk(())}\n";
+        let expected = "\
+use core::io;
+use a::{b, c};
+#[copy]
+struct Point { x: f64, y: f64 }
+
+enum E { A, B(u8), C { v: i32 } }
+impl Point {
+    pub fn len(&self) -> f64 { sqrt(self.x * self.x + self.y * self.y) }
+}
+fn main() -> Result<(), AppError> {
+    let n = parse(\"1\")?;
+    let mut v: Vec<i32> = Vec::new();
+    v.push(n);
+    if n < 3 && !done {
+        return Err(E::A);
+    }
+    for b in 0..n {
+        v[b] = -b as i32;
+    }
+    let p = &mut v;
+    let q = unchecked { *ptr.add(1) };
+    match v.pop() { Some(x) => println(\"{}\", x), None => {} }
+    Ok(())
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn keeps_comments_and_line_breaks() {
+        let src = "\
+// leading comment
+fn f(
+        a: i32, // first
+    b: i32,
+) -> i32 {
+        // inside
+
+        let x = a
+            + b; /* block */ let y = make()
+    .chain()
+        .more();
+    match x {
+        1 => {
+            y
+        }
+            _ => 0,
+    }
+}
+";
+        let expected = "\
+// leading comment
+fn f(
+    a: i32, // first
+    b: i32,
+) -> i32 {
+    // inside
+
+    let x = a
+        + b; /* block */
+    let y = make()
+        .chain()
+        .more();
+    match x {
+        1 => {
+            y
+        }
+        _ => 0,
+    }
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn traits_and_bounds() {
+        let src = "pub trait Shape < U >:Named+Sized where U:Clone{type Out ;fn area( & self )->f64 ;fn twice(&self)->f64{self.area()*2.0}}\nimpl< T:Shape<i32,Out=T>+ ? Sized >Shape<i32>for Vec<T>where T:Named{type Out=T ;fn area(&self)->f64{0.0}}\nfn total<T:Shape<i32>>(d:& dyn Named,b:Box<dyn Iterator<Item=T>>)->T :: Out where T:Named{d.go()}\n";
+        let expected = "\
+pub trait Shape<U>: Named + Sized where U: Clone {
+    type Out;
+    fn area(&self) -> f64;
+    fn twice(&self) -> f64 { self.area() * 2.0 }
+}
+impl<T: Shape<i32, Out = T> + ?Sized> Shape<i32> for Vec<T> where T: Named {
+    type Out = T;
+    fn area(&self) -> f64 { 0.0 }
+}
+fn total<T: Shape<i32>>(d: &dyn Named, b: Box<dyn Iterator<Item = T>>) -> T::Out where T: Named { d.go() }
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    /// The tokens of `text` other than whitespace, as written.
+    fn significant(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for tok in ebe_syntax::lex(text) {
+            let piece = &text[offset..offset + tok.len as usize];
+            offset += tok.len as usize;
+            if tok.kind != WHITESPACE {
+                out.push(piece.trim_end().to_string());
+            }
+        }
+        out
+    }
+
+    /// The core library, the vendor packages, the examples, the language tests and the Ebe
+    /// ports of the benchmark projects.
+    fn shipped_sources() -> Vec<std::path::PathBuf> {
+        fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                // what the compiler made in a project, such as its copy of `core`
+                if path.is_dir() && path.file_name().is_some_and(|n| n == ".ebe") {
+                    continue;
+                }
+                if path.is_dir() {
+                    visit(&path, files);
+                } else if path.extension().is_some_and(|e| e == "ebe") {
+                    files.push(path);
+                }
+            }
+        }
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        visit(&repo.join("core"), &mut files);
+        assert!(files.len() >= 9);
+        for group in ["vendor", "examples"] {
+            let mut projects: Vec<_> =
+                std::fs::read_dir(repo.join(group)).unwrap().map(|e| e.unwrap().path()).collect();
+            projects.sort();
+            assert!(!projects.is_empty());
+            for project in projects {
+                if project.join("src").is_dir() {
+                    visit(&project.join("src"), &mut files);
+                }
+            }
+        }
+        // the tests of the language
+        visit(&repo.join("tests"), &mut files);
+        // the Ebe ports of the benchmark projects, with the libraries some of them bring along
+        let before = files.len();
+        visit(&repo.join("benchmarks").join("projects"), &mut files);
+        assert!(files.len() > before);
+        files
+    }
+
+    /// Formatting must never change the program: the significant tokens stay the same.
+    #[test]
+    fn shipped_sources_format_cleanly() {
+        for file in shipped_sources() {
+            let src = std::fs::read_to_string(&file).unwrap();
+            let formatted = fmt(&src);
+            assert_eq!(significant(&src), significant(&formatted), "{}", file.display());
+            assert_eq!(formatted, src, "{} is not formatted", file.display());
+        }
+    }
+
+    #[test]
+    fn references_to_references() {
+        assert_eq!(fmt("fn f(){let a=& &x;let b=&& mut x;let c=a & &b;let d=a&&&b;}\n"), "\
+fn f() {
+    let a = &&x;
+    let b = &&mut x;
+    let c = a & &b;
+    let d = a && &b;
+}
+");
+        assert_eq!(fmt("fn g(a:& & T,b:&& T,c:& &&T){}\n"), "fn g(a: &&T, b: &&T, c: &&&T) {}\n");
+    }
+
+    /// Every shipped file, with spaces added between its tokens wherever that leaves the
+    /// tokens as they are, formats back to itself: the output depends on the tokens and the
+    /// line breaks alone, not on the spacing the author happened to use.
+    #[test]
+    fn respaced_sources_format_back() {
+        let mut checked = 0;
+        for file in shipped_sources() {
+            let src = std::fs::read_to_string(&file).unwrap();
+            let toks = ebe_syntax::lex(&src);
+            let mut respaced = String::with_capacity(src.len() * 2);
+            let mut offset = 0;
+            let mut prev: Option<SyntaxKind> = None;
+            for (i, tok) in toks.iter().enumerate() {
+                let piece = &src[offset..offset + tok.len as usize];
+                offset += tok.len as usize;
+                if tok.kind == WHITESPACE {
+                    // widen the spaces inside a line, keep the line breaks and indentation
+                    respaced.push_str(piece);
+                    if !piece.contains('\n') && i % 3 == 0 {
+                        respaced.push_str("  ");
+                    }
+                    prev = None;
+                    continue;
+                }
+                if let Some(p) = prev {
+                    // `>` `>` and `>` `=` are one operator only while they touch
+                    let joined = p == GT && matches!(tok.kind, GT | EQ);
+                    if !joined && p != COMMENT && tok.kind != COMMENT && i % 2 == 0 {
+                        respaced.push(' ');
+                    }
+                }
+                respaced.push_str(piece);
+                prev = Some(tok.kind);
+            }
+            assert_eq!(significant(&src), significant(&respaced), "{}", file.display());
+            let parsed = ebe_syntax::parse(&respaced);
+            assert!(parsed.errors.is_empty(), "{}: {:?}", file.display(), parsed.errors);
+            let formatted = format(&parsed.syntax());
+            assert!(formatted == src, "{} does not format back after respacing", file.display());
+            checked += 1;
+        }
+        assert!(checked > 100);
+    }
+
+    #[test]
+    fn marker_impls() {
+        let src = "unchecked  impl<T:Send>Send for Cell<T>{}\nimpl<T> ! Sync for Cell<T>{}\n";
+        assert_eq!(
+            fmt(src),
+            "unchecked impl<T: Send> Send for Cell<T> {}\nimpl<T> !Sync for Cell<T> {}\n"
+        );
+    }
+
+    #[test]
+    fn extern_blocks_and_generics() {
+        let src = "extern \"C\"{fn malloc(size:usize)->*u8;fn abort()->!;}\nfn id<T>(x:T)->T{x}\nfn g(){let v=Vec::<Vec<i32>>::new();let f:fn(i32)->i32=id;let a=[0;4];let s=a[1..2];}\n";
+        let expected = "\
+extern \"C\" {
+    fn malloc(size: usize) -> *u8;
+    fn abort() -> !;
+}
+fn id<T>(x: T) -> T { x }
+fn g() {
+    let v = Vec::<Vec<i32>>::new();
+    let f: fn(i32) -> i32 = id;
+    let a = [0; 4];
+    let s = a[1..2];
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn variadic_extern_functions() {
+        let src = "extern \"C\"{fn printf(format:*u8,...)->i32;fn fcntl(fd:i32,command:i32 , ... )->i32;}\n";
+        let expected = "\
+extern \"C\" {
+    fn printf(format: *u8, ...) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn attributes_on_fields_and_variants() {
+        let src = "#[reflect]\nstruct S{\n/// doc\n#[json(rename=\"n\")]#[skip]\nname:String,\n#[range(min=0,max=-1)]hp:i32}\n#[reflect]\nenum E{#[label(\"a\")]A,\n#[b]\nB{#[c]x:i32}}\n";
+        let expected = "\
+#[reflect]
+struct S {
+    /// doc
+    #[json(rename = \"n\")] #[skip]
+    name: String,
+    #[range(min = 0, max = -1)] hp: i32
+}
+#[reflect]
+enum E {
+    #[label(\"a\")] A,
+    #[b]
+    B { #[c] x: i32 }
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn closure_types_that_end_in_a_generic() {
+        let src = "struct S{f:|i32,Option<i32>|,g:|Vec<i32>|->bool}\nfn h(f:|Option<i32>|){}\n";
+        let expected = "\
+struct S { f: |i32, Option<i32>|, g: |Vec<i32>| -> bool }
+fn h(f: |Option<i32>|) {}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn closure_types_that_cross_threads() {
+        let src = "fn spawn(f:send||->i32,g:sync|&i32|->bool,h:send |Vec<i32>|){}\nfn send(sync:i32){send|sync;}\n";
+        let expected = "\
+fn spawn(f: send || -> i32, g: sync |&i32| -> bool, h: send |Vec<i32>|) {}
+fn send(sync: i32) {
+    send | sync;
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+}

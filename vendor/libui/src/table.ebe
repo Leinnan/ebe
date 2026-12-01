@@ -1,0 +1,377 @@
+//! Tables. A table shows a model: rows of values the program supplies on request. The
+//! columns the user sees are built from the model's columns, several of which can feed one
+//! visible column (a text and whether it can be edited, say).
+
+use core::alloc;
+
+/// What kind of value a model column holds.
+pub const TABLE_VALUE_STRING: u32 = 0;
+/// An [Image], as an image or image-and-text column shows.
+pub const TABLE_VALUE_IMAGE: u32 = 1;
+/// An integer: a number, a checkbox's state (0 or 1), a progress bar's (0 to 100), or
+/// whether a cell can be edited.
+pub const TABLE_VALUE_INT: u32 = 2;
+/// A colour, for a text or a row background.
+pub const TABLE_VALUE_COLOR: u32 = 3;
+
+/// In place of the model column that says whether a cell can be edited: never, or always.
+pub const TABLE_COLUMN_NEVER_EDITABLE: i32 = -1;
+/// Every cell of the column can be edited.
+pub const TABLE_COLUMN_ALWAYS_EDITABLE: i32 = -2;
+
+/// The value of one cell.
+///
+/// A value returned from a model's `cell_value` closure belongs to the table. Free only the
+/// ones you make for yourself.
+#[copy]
+pub struct TableValue {
+    raw: *u8,
+}
+
+impl TableValue {
+    /// A text.
+    pub fn new_string(text: str) -> TableValue {
+        let text = c_string(text);
+        TableValue { raw: unchecked { uiNewTableValueString(text.as_str().ptr()) } }
+    }
+
+    /// The image is not copied: it has to outlive the value.
+    pub fn new_image(image: Image) -> TableValue {
+        TableValue { raw: unchecked { uiNewTableValueImage(image.raw) } }
+    }
+
+    /// A number, which is also how a checkbox (0 or 1) and a progress bar (0 to 100) get
+    /// their state.
+    pub fn new_int(value: i32) -> TableValue {
+        TableValue { raw: unchecked { uiNewTableValueInt(value) } }
+    }
+
+    /// A colour: red, green, blue and opacity, each from 0.0 to 1.0.
+    pub fn new_color(r: f64, g: f64, b: f64, a: f64) -> TableValue {
+        TableValue { raw: unchecked { uiNewTableValueColor(r, g, b, a) } }
+    }
+
+    /// Release a value you made and did not return from a model's `cell_value` closure.
+    pub fn free(self) {
+        unchecked {
+            uiFreeTableValue(self.raw);
+        }
+    }
+
+    /// One of the `TABLE_VALUE_` constants. The getters below are each for one kind.
+    pub fn kind(self) -> u32 {
+        unchecked { uiTableValueGetType(self.raw) }
+    }
+
+    /// The text of a `TABLE_VALUE_STRING` value.
+    pub fn string(self) -> String {
+        unchecked { copy_text(uiTableValueString(self.raw)) }
+    }
+
+    /// The image of a `TABLE_VALUE_IMAGE` value.
+    pub fn image(self) -> Image {
+        Image { raw: unchecked { uiTableValueImage(self.raw) } }
+    }
+
+    /// The number of a `TABLE_VALUE_INT` value.
+    pub fn int(self) -> i32 {
+        unchecked { uiTableValueInt(self.raw) }
+    }
+
+    /// Red, green, blue and opacity.
+    pub fn color(self) -> (f64, f64, f64, f64) {
+        let mut r: f64 = 0.0;
+        let mut g: f64 = 0.0;
+        let mut b: f64 = 0.0;
+        let mut a: f64 = 0.0;
+        unchecked {
+            uiTableValueColor(self.raw, &mut r as *f64, &mut g as *f64, &mut b as *f64, &mut a as *f64);
+        }
+        (r, g, b, a)
+    }
+}
+
+/// `uiTableModelHandler`: the functions libui calls for a model. They get no user data, only
+/// the address of this table, so the table is the first field of a `TableModelContext`.
+struct RawTableModelHandler {
+    num_columns: fn(*RawTableModelHandler, *u8) -> i32,
+    column_type: fn(*RawTableModelHandler, *u8, i32) -> u32,
+    num_rows: fn(*RawTableModelHandler, *u8) -> i32,
+    cell_value: fn(*RawTableModelHandler, *u8, i32, i32) -> *u8,
+    set_cell_value: fn(*RawTableModelHandler, *u8, i32, i32, *u8),
+}
+
+struct TableModelContext {
+    raw: RawTableModelHandler,
+    handler: TableModelHandler,
+}
+
+/// Where a model's data comes from.
+pub struct TableModelHandler {
+    column_types: Vec<u32>,
+    num_rows: || -> i32,
+    cell_value: |i32, i32| -> TableValue,
+    set_cell_value: |i32, i32, Option<TableValue>|,
+}
+
+impl TableModelHandler {
+    /// A model with one column per entry of `column_types` (the `TABLE_VALUE_` constants).
+    /// `num_rows` gives the number of rows and `cell_value` makes the value at a row and a
+    /// column, of that column's kind. A background colour column may give a null value, made
+    /// with `TableValue::none`, for a row without one.
+    pub fn new(
+        column_types: Vec<u32>,
+        num_rows: || -> i32,
+        cell_value: |i32, i32| -> TableValue,
+    ) -> TableModelHandler {
+        TableModelHandler {
+            column_types: column_types,
+            num_rows: num_rows,
+            cell_value: cell_value,
+            set_cell_value: |_row, _column, _value| {},
+        }
+    }
+
+    /// Call `f` with a row, a column and the new value when the user edits a cell, ticks a
+    /// checkbox or clicks a button (which gives no value). The value is the table's, valid
+    /// during the call; `f` then updates the data, and reports rows that changed besides the
+    /// edited one with `TableModel::row_changed`.
+    pub fn on_set_cell_value(self, f: |i32, i32, Option<TableValue>|) -> TableModelHandler {
+        let mut handler = self;
+        handler.set_cell_value = f;
+        handler
+    }
+}
+
+impl TableValue {
+    /// No value: what a background colour column gives for a row that keeps the default.
+    pub fn none() -> TableValue {
+        TableValue { raw: null::<u8>() }
+    }
+}
+
+fn model_num_columns(handler: *RawTableModelHandler, _model: *u8) -> i32 {
+    unchecked { (*(handler as *TableModelContext)).handler.column_types.len() as i32 }
+}
+
+fn model_column_type(handler: *RawTableModelHandler, _model: *u8, column: i32) -> u32 {
+    unchecked { (*(handler as *TableModelContext)).handler.column_types[column as usize] }
+}
+
+fn model_num_rows(handler: *RawTableModelHandler, _model: *u8) -> i32 {
+    unchecked { ((*(handler as *TableModelContext)).handler.num_rows)() }
+}
+
+fn model_cell_value(handler: *RawTableModelHandler, _model: *u8, row: i32, column: i32) -> *u8 {
+    let value = unchecked { ((*(handler as *TableModelContext)).handler.cell_value)(row, column) };
+    value.raw
+}
+
+fn model_set_cell_value(handler: *RawTableModelHandler, _model: *u8, row: i32, column: i32, value: *u8) {
+    let value = if value.is_null() { None } else { Some(TableValue { raw: value }) };
+    unchecked {
+        ((*(handler as *TableModelContext)).handler.set_cell_value)(row, column, value);
+    }
+}
+
+/// The data behind one or more tables. Tell it about every row that is added, changed or
+/// removed, so that the tables showing it follow.
+#[copy]
+pub struct TableModel {
+    raw: *u8,
+}
+
+impl TableModel {
+    /// A model that takes its rows from `handler`. Free it with [TableModel::free] after the
+    /// tables that show it are destroyed.
+    pub fn new(handler: TableModelHandler) -> TableModel {
+        // libui keeps the address of the function table for as long as the model lives
+        unchecked {
+            let context = alloc::<TableModelContext>(1);
+            context.write(TableModelContext {
+                    raw: RawTableModelHandler {
+                        num_columns: model_num_columns,
+                        column_type: model_column_type,
+                        num_rows: model_num_rows,
+                        cell_value: model_cell_value,
+                        set_cell_value: model_set_cell_value,
+                    },
+                    handler: handler,
+                });
+            TableModel { raw: uiNewTableModel(context as *RawTableModelHandler) }
+        }
+    }
+
+    /// Free the model. No table may still show it.
+    pub fn free(self) {
+        unchecked {
+            uiFreeTableModel(self.raw);
+        }
+    }
+
+    /// A row now exists at `index`; the data must already hold it.
+    pub fn row_inserted(self, index: i32) {
+        unchecked {
+            uiTableModelRowInserted(self.raw, index);
+        }
+    }
+
+    /// The values of the row at `index` changed.
+    pub fn row_changed(self, index: i32) {
+        unchecked {
+            uiTableModelRowChanged(self.raw, index);
+        }
+    }
+
+    /// The row that was at `index` is gone; the data must no longer hold it.
+    pub fn row_deleted(self, index: i32) {
+        unchecked {
+            uiTableModelRowDeleted(self.raw, index);
+        }
+    }
+}
+
+/// `uiTableTextColumnOptionalParams`.
+struct RawTextColumnParams {
+    color_column: i32,
+}
+
+/// `uiTableParams`.
+struct RawTableParams {
+    model: *u8,
+    row_background_color_column: i32,
+}
+
+/// A view of a model in rows and columns.
+///
+/// In the methods below a column argument is the index of a model column. An `editable`
+/// one names an int column that says, row by row, whether the cell can be changed, or is
+/// `TABLE_COLUMN_NEVER_EDITABLE` or `TABLE_COLUMN_ALWAYS_EDITABLE`. A `color_column` names a
+/// colour column for the text, or is -1 for the default colour.
+#[copy]
+pub struct Table {
+    raw: *u8,
+}
+
+impl Table {
+    /// A table showing `model`. `row_background_color_column` names a colour column that
+    /// gives each row its background, or is -1 for none.
+    pub fn new(model: TableModel, row_background_color_column: i32) -> Table {
+        let mut params = RawTableParams {
+            model: model.raw,
+            row_background_color_column: row_background_color_column,
+        };
+        Table { raw: unchecked { uiNewTable(&mut params as *RawTableParams) } }
+    }
+
+    /// The general view of the table, which containers take.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Add a column called `name` that shows the string column `text_column`.
+    pub fn append_text_column(self, name: str, text_column: i32, editable: i32, color_column: i32) {
+        let name = c_string(name);
+        let mut params = RawTextColumnParams { color_column: color_column };
+        unchecked {
+            uiTableAppendTextColumn(
+                self.raw,
+                name.as_str().ptr(),
+                text_column,
+                editable,
+                text_params(&mut params),
+            );
+        }
+    }
+
+    /// Add a column called `name` that shows the image column `image_column`.
+    pub fn append_image_column(self, name: str, image_column: i32) {
+        let name = c_string(name);
+        unchecked {
+            uiTableAppendImageColumn(self.raw, name.as_str().ptr(), image_column);
+        }
+    }
+
+    /// A column that shows an image followed by a text.
+    pub fn append_image_text_column(
+        self,
+        name: str,
+        image_column: i32,
+        text_column: i32,
+        editable: i32,
+        color_column: i32,
+    ) {
+        let name = c_string(name);
+        let mut params = RawTextColumnParams { color_column: color_column };
+        unchecked {
+            uiTableAppendImageTextColumn(
+                self.raw,
+                name.as_str().ptr(),
+                image_column,
+                text_column,
+                editable,
+                text_params(&mut params),
+            );
+        }
+    }
+
+    /// Add a column called `name` of checkboxes, ticked where the int column
+    /// `checkbox_column` is 1.
+    pub fn append_checkbox_column(self, name: str, checkbox_column: i32, editable: i32) {
+        let name = c_string(name);
+        unchecked {
+            uiTableAppendCheckboxColumn(self.raw, name.as_str().ptr(), checkbox_column, editable);
+        }
+    }
+
+    /// A column that shows a checkbox followed by a text.
+    pub fn append_checkbox_text_column(
+        self,
+        name: str,
+        checkbox_column: i32,
+        checkbox_editable: i32,
+        text_column: i32,
+        text_editable: i32,
+        color_column: i32,
+    ) {
+        let name = c_string(name);
+        let mut params = RawTextColumnParams { color_column: color_column };
+        unchecked {
+            uiTableAppendCheckboxTextColumn(
+                self.raw,
+                name.as_str().ptr(),
+                checkbox_column,
+                checkbox_editable,
+                text_column,
+                text_editable,
+                text_params(&mut params),
+            );
+        }
+    }
+
+    /// A column that shows an int column as a progress bar: 0 to 100, or -1 for work of
+    /// unknown length.
+    pub fn append_progress_bar_column(self, name: str, progress_column: i32) {
+        let name = c_string(name);
+        unchecked {
+            uiTableAppendProgressBarColumn(self.raw, name.as_str().ptr(), progress_column);
+        }
+    }
+
+    /// A column of buttons labelled by a string column. `clickable` works like `editable`. A
+    /// click calls the model's `on_set_cell_value` closure without a value.
+    pub fn append_button_column(self, name: str, button_column: i32, clickable: i32) {
+        let name = c_string(name);
+        unchecked {
+            uiTableAppendButtonColumn(self.raw, name.as_str().ptr(), button_column, clickable);
+        }
+    }
+}
+
+/// The optional parameters of a text column, or null when it has the default colour.
+fn text_params(params: &mut RawTextColumnParams) -> *RawTextColumnParams {
+    if params.color_column < 0 {
+        return null::<RawTextColumnParams>();
+    }
+    params as *RawTextColumnParams
+}

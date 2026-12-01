@@ -1,0 +1,224 @@
+//! A window of its own for Dear ImGui: GLFW opens it and reads the input, OpenGL 3 draws.
+//!
+//!     let app = imgui_glfw::App::new("Tool", 1280, 800).unwrap();
+//!     while app.begin_frame() {
+//!         if imgui::begin("Hello") {
+//!             imgui::text("hi");
+//!         }
+//!         imgui::end();
+//!         app.end_frame(imgui::vec4(0.1, 0.1, 0.1, 1.0));
+//!     }
+
+use core::Cell;
+use imgui;
+use imgui::{Vec4, vec2};
+
+extern "C" {
+    fn glfwInit() -> i32;
+    fn glfwTerminate();
+    fn glfwSetErrorCallback(callback: fn(i32, *u8)) -> *u8;
+    fn glfwWindowHint(hint: i32, value: i32);
+    fn glfwCreateWindow(width: i32, height: i32, title: *u8, monitor: *u8, share: *u8) -> *u8;
+    fn glfwDestroyWindow(window: *u8);
+    fn glfwMakeContextCurrent(window: *u8);
+    fn glfwSwapInterval(interval: i32);
+    fn glfwWindowShouldClose(window: *u8) -> i32;
+    fn glfwSetWindowShouldClose(window: *u8, value: i32);
+    fn glfwSetWindowTitle(window: *u8, title: *u8);
+    fn glfwPollEvents();
+    fn glfwGetWindowAttrib(window: *u8, attrib: i32) -> i32;
+    fn glfwGetFramebufferSize(window: *u8, width: *i32, height: *i32);
+    fn glfwGetPrimaryMonitor() -> *u8;
+    fn glfwSwapBuffers(window: *u8);
+
+    fn glViewport(x: i32, y: i32, width: i32, height: i32);
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    fn glClear(mask: u32);
+
+    // ImGui's backends, through dear_bindings' C API
+    fn cImGui_ImplGlfw_InitForOpenGL(window: *u8, install_callbacks: bool) -> bool;
+    fn cImGui_ImplGlfw_NewFrame();
+    fn cImGui_ImplGlfw_Shutdown();
+    fn cImGui_ImplGlfw_Sleep(milliseconds: i32);
+    fn cImGui_ImplGlfw_GetContentScaleForMonitor(monitor: *u8) -> f32;
+    fn cImGui_ImplOpenGL3_Init() -> bool;
+    fn cImGui_ImplOpenGL3_NewFrame();
+    fn cImGui_ImplOpenGL3_RenderDrawData(draw_data: *imgui::sys::ImDrawData);
+    fn cImGui_ImplOpenGL3_Shutdown();
+}
+
+const GLFW_ICONIFIED: i32 = 131074;
+const GLFW_CONTEXT_VERSION_MAJOR: i32 = 139266;
+const GLFW_CONTEXT_VERSION_MINOR: i32 = 139267;
+const GLFW_OPENGL_FORWARD_COMPAT: i32 = 139270;
+const GLFW_OPENGL_PROFILE: i32 = 139272;
+const GLFW_OPENGL_CORE_PROFILE: i32 = 204801;
+const GL_COLOR_BUFFER_BIT: u32 = 16384;
+
+fn report_error(code: i32, description: *u8) {
+    unchecked {
+        let text = String::from_utf8_lossy(slice_from_raw(description, strlen(description)));
+        eprintln("GLFW error {}: {}", code, text);
+    }
+}
+
+extern "C" {
+    fn strlen(s: *u8) -> usize;
+}
+
+/// The window, its OpenGL context and ImGui's context. Dropping it closes the window and
+/// releases both.
+pub struct App {
+    window: *u8,
+    context: imgui::Context,
+    /// The window is shown: false only before the first frame and after `close`.
+    open: Cell<bool>,
+}
+
+impl App {
+    /// Open a window of `width` by `height` points, scaled up on screens with more pixels per
+    /// point, and make ImGui's context with the dark style.
+    pub fn new(title: str, width: i32, height: i32) -> Result<App, String> {
+        unchecked {
+            glfwSetErrorCallback(report_error);
+            if glfwInit() == 0 {
+                return Err(String::from("GLFW could not start"));
+            }
+            // OpenGL 3.2 with the core profile on macOS, which offers nothing between 2.1 and
+            // that; 3.0 elsewhere
+            if cfg_macos() {
+                glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+                glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
+                glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+                glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, 1);
+            } else {
+                glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+                glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
+            }
+            let scale = cImGui_ImplGlfw_GetContentScaleForMonitor(glfwGetPrimaryMonitor());
+            let mut title = String::from(title);
+            title.push_byte(0);
+            let window = glfwCreateWindow(
+                (width as f32 * scale) as i32,
+                (height as f32 * scale) as i32,
+                title.as_str().ptr(),
+                null::<u8>(),
+                null::<u8>(),
+            );
+            if window.is_null() {
+                glfwTerminate();
+                return Err(String::from("GLFW could not open a window with OpenGL 3"));
+            }
+            glfwMakeContextCurrent(window);
+            glfwSwapInterval(1);
+
+            let context = imgui::create_context();
+            let io = imgui::io();
+            io.set_config_flags(io.config_flags() | imgui::CONFIG_FLAGS_NAV_ENABLE_KEYBOARD);
+            let style = imgui::style();
+            style.colors_dark();
+            style.scale_all_sizes(scale);
+            (*style.raw()).FontScaleDpi = scale;
+            cImGui_ImplGlfw_InitForOpenGL(window, true);
+            cImGui_ImplOpenGL3_Init();
+            Ok(App { window: window, context: context, open: Cell::new(true) })
+        }
+    }
+
+    /// Wait for and read the input, and start an ImGui frame; false when the window is to
+    /// close, and then there is no frame to end. While the window is minimised this waits.
+    pub fn begin_frame(&self) -> bool {
+        unchecked {
+            loop {
+                glfwPollEvents();
+                if !self.open.get() || glfwWindowShouldClose(self.window) != 0 {
+                    return false;
+                }
+                if glfwGetWindowAttrib(self.window, GLFW_ICONIFIED) == 0 {
+                    break;
+                }
+                cImGui_ImplGlfw_Sleep(10);
+            }
+            cImGui_ImplOpenGL3_NewFrame();
+            cImGui_ImplGlfw_NewFrame();
+        }
+        imgui::new_frame();
+        true
+    }
+
+    /// End the ImGui frame, clear the window to `clear` and draw the frame on it.
+    pub fn end_frame(&self, clear: Vec4) {
+        imgui::render();
+        let mut width = 0;
+        let mut height = 0;
+        unchecked {
+            glfwGetFramebufferSize(self.window, &mut width as *i32, &mut height as *i32);
+            glViewport(0, 0, width, height);
+            glClearColor(clear.x * clear.w, clear.y * clear.w, clear.z * clear.w, clear.w);
+            glClear(GL_COLOR_BUFFER_BIT);
+            cImGui_ImplOpenGL3_RenderDrawData(imgui::draw_data());
+            glfwSwapBuffers(self.window);
+        }
+    }
+
+    /// Make the next `begin_frame` return false, as the window's close button does.
+    pub fn close(&self) {
+        self.open.set(false);
+        unchecked {
+            glfwSetWindowShouldClose(self.window, 1);
+        }
+    }
+
+    /// Change the window's title.
+    pub fn set_title(&self, title: str) {
+        let mut title = String::from(title);
+        title.push_byte(0);
+        unchecked {
+            glfwSetWindowTitle(self.window, title.as_str().ptr());
+        }
+    }
+
+    /// The `GLFWwindow *`, for GLFW calls of your own.
+    pub fn window(&self) -> *u8 {
+        self.window
+    }
+
+    /// The size of the window's framebuffer, in pixels.
+    pub fn framebuffer_size(&self) -> imgui::Vec2 {
+        let mut width = 0;
+        let mut height = 0;
+        unchecked {
+            glfwGetFramebufferSize(self.window, &mut width as *i32, &mut height as *i32);
+        }
+        vec2(width as f32, height as f32)
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unchecked {
+            cImGui_ImplOpenGL3_Shutdown();
+            cImGui_ImplGlfw_Shutdown();
+        }
+        self.context.destroy();
+        unchecked {
+            glfwDestroyWindow(self.window);
+            glfwTerminate();
+        }
+    }
+}
+
+#[cfg(os = "macos")]
+fn cfg_macos() -> bool {
+    true
+}
+
+#[cfg(os = "linux")]
+fn cfg_macos() -> bool {
+    false
+}
+
+#[cfg(os = "windows")]
+fn cfg_macos() -> bool {
+    false
+}

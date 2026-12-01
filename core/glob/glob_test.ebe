@@ -1,0 +1,89 @@
+// Tests of wildcard patterns, matched against paths as text and against the file system.
+
+use core::fs;
+use core::io::Error;
+use core::testing::Test;
+
+/// Whether `\` takes away the meaning of the character after it, as on Unix; on Windows it
+/// separates the parts of a path.
+#[cfg(family = "unix")]
+fn backslash_escapes() -> bool {
+    true
+}
+
+#[cfg(os = "windows")]
+fn backslash_escapes() -> bool {
+    false
+}
+
+#[test]
+fn patterns_match_paths_as_text() {
+    let cases = [
+        ("*.ebe", "main.ebe", true),
+        ("*.ebe", "src/main.ebe", false),
+        ("src/*.ebe", "src/main.ebe", true),
+        ("src/**/*.ebe", "src/main.ebe", true),
+        ("src/**/*.ebe", "src/net/tcp.ebe", true),
+        ("src/**/*.ebe", "src/.hidden/x.ebe", false),
+        ("**/*.md", "README.md", true),
+        ("**", "a/b/c", true),
+        ("*", ".git", false),
+        (".*", ".git", true),
+        ("*.{ebe,md}", "x.md", true),
+        ("*.{ebe,md}", "x.rs", false),
+        ("test_?.ebe", "test_1.ebe", true),
+        ("test_?.ebe", "test_10.ebe", false),
+        ("[a-c]*", "bin", true),
+        ("[!a-c]*", "bin", false),
+        ("[!a-c]*", "docs", true),
+        ("\\*", "*", backslash_escapes()),
+        ("\\*", "a", false),
+        ("/usr/*/bin", "/usr/local/bin", true),
+        ("/usr/*/bin", "usr/local/bin", false),
+        ("a//b", "a/b", true),
+        ("{a,b{c,d}}/x", "bd/x", true),
+    ];
+    for (pattern, path, expected) in cases {
+        assert_eq(matches(pattern, path), expected, "{} {}", pattern, path);
+    }
+}
+
+#[test]
+fn patterns_that_are_not_closed_are_errors() {
+    assert_eq(format("{}", Pattern::new("[abc").err().unwrap()), "[abc: a `[` that is not closed: invalid input");
+    assert_eq(format("{}", Pattern::new("{a,b").err().unwrap()), "{a,b: a `{` that is not closed: invalid input");
+    assert(Pattern::new("plain/path").unwrap().is_literal());
+    assert(!Pattern::new("*.x").unwrap().is_literal());
+}
+
+#[test]
+fn glob_finds_the_files_that_match(t: &mut Test) -> Result<(), Error> {
+    let scratch = t.temp_dir();
+    for file in ["a.ebe", "b.md", "src/main.ebe", "src/net/tcp.ebe", "src/net/notes.txt", ".hidden/x.ebe", "src/.cache/y.ebe"] {
+        let path = scratch.join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write_str(path.as_path(), "x")?;
+    }
+    let root = scratch.as_path();
+    let cases = [
+        ("*.ebe", "[a.ebe]"),
+        ("**/*.ebe", "[a.ebe, src/main.ebe, src/net/tcp.ebe]"),
+        ("src/**/*.ebe", "[src/main.ebe, src/net/tcp.ebe]"),
+        ("src/*/*", "[src/net/notes.txt, src/net/tcp.ebe]"),
+        ("*.{ebe,md}", "[a.ebe, b.md]"),
+        (".*/*.ebe", "[.hidden/x.ebe]"),
+        ("src/net/tcp.ebe", "[src/net/tcp.ebe]"),
+        ("missing/*.x", "[]"),
+        ("nope.txt", "[]"),
+    ];
+    for (pattern, expected) in cases {
+        let full = format("{}/{}", root, pattern);
+        let mut shown: Vec<String> = Vec::new();
+        for path in &glob(full.as_str())? {
+            // the paths found are written with `\` on Windows
+            shown.push(String::from(path.strip_prefix(root).unwrap().as_str()).replace("\\", "/"));
+        }
+        assert_eq(format("{}", shown), expected, "{}", pattern);
+    }
+    Ok(())
+}

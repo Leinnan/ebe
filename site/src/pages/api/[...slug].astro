@@ -1,0 +1,110 @@
+---
+/**
+ * Every page of the API reference but the catalog: one per package (`/api/core/http/`) and
+ * one per type, trait and primitive type (`/api/core/struct.Vec/`). getStaticPaths passes
+ * only ids; the data comes from the memoised loader in src/lib/api.ts.
+ */
+import ApiLayout, { type ApiBadge } from '../../layouts/ApiLayout.astro';
+import ApiPackageBody from '../../components/api/ApiPackageBody.astro';
+import ApiTypeBody from '../../components/api/ApiTypeBody.astro';
+import {
+  cfgText,
+  coveragePercent,
+  importLine,
+  isBindingsPackage,
+  kindWord,
+  loadApi,
+  packageSourceUrl,
+  platformsText,
+  sourceUrl,
+  type ApiPage,
+} from '../../lib/api';
+import { loadCatalog } from '../../lib/api-catalog';
+import { packagePlan, pageCrumbs, pageJsonLd, typePlan } from '../../lib/api-pages';
+
+export function getStaticPaths() {
+  loadCatalog(); // fails the build for a package without a category
+  return [...loadApi().pages.keys()].map((slug) => ({ params: { slug } }));
+}
+
+const id = Astro.params.slug as string;
+const data = loadApi();
+const page = data.pages.get(id) as ApiPage;
+const crumbs = pageCrumbs(page);
+const library = data.libraries.get(page.pkg.library);
+const target = data.manifest.target;
+const merged = target.includes(',');
+
+let title: string;
+let description: string;
+let heading: string;
+let badges: ApiBadge[] = [];
+let sourceLink: string | undefined;
+let searchWeight: number | undefined;
+
+if (page.kind === 'package') {
+  const summary = page.summary;
+  heading = summary.name;
+  title = `${summary.name} — Ebe API`;
+  description = summary.summary ?? `The ${summary.name} package of ${page.pkg.library}.`;
+  sourceLink = packageSourceUrl(page.pkg);
+  if (isBindingsPackage(page.pkg, summary)) badges.push({ text: 'C bindings', tone: 'c', title: 'Generated from the C headers' });
+  if (summary.platform_specific) badges.push({ text: 'platform-specific', tone: 'platform', title: `Some items exist only on some systems` });
+  badges.push({ text: `${coveragePercent(summary.coverage)}% documented`, tone: 'note', title: `${summary.coverage[0]} of ${summary.coverage[1]} items` });
+} else {
+  const item = page.item;
+  heading = item.name;
+  title = `${item.path} — Ebe API`;
+  description = item.summary ?? `The ${kindWord(item.kind)} ${item.path}.`;
+  sourceLink = sourceUrl(item.source);
+  const cfg = cfgText(item.cfg);
+  const platforms = platformsText(item.platforms);
+  if (platforms) badges.push({ text: `Only on ${platforms}`, tone: 'platform', title: item.platforms?.join(', ') });
+  if (cfg) badges.push({ text: `${cfg} only`, tone: 'platform', title: `#[cfg(${item.cfg?.join(', ')})]` });
+  if (item.generated) {
+    badges.push({ text: 'C binding', tone: 'c', title: 'Generated from a C header' });
+    searchWeight = 0.3;
+  } else if (item.extern) {
+    badges.push({ text: 'C function', tone: 'c' });
+  }
+}
+
+const packagePlanData = page.kind === 'package' ? packagePlan(page.pkg) : undefined;
+const typePlanData = page.kind === 'item' ? typePlan(page.item) : undefined;
+const toc = packagePlanData?.toc ?? typePlanData?.toc ?? [];
+const imports = page.kind === 'package' ? importLine(page.summary) : undefined;
+const version = page.kind === 'package' && page.pkg.id === page.pkg.library ? library?.version : undefined;
+---
+
+<ApiLayout
+  title={title}
+  description={description}
+  pageId={page.id}
+  packageId={page.pkg.id}
+  heading={heading}
+  kind={page.kind === 'package' ? 'package' : page.item.kind}
+  crumbs={crumbs}
+  toc={toc}
+  sourceUrl={sourceLink}
+  badges={badges}
+  jsonLd={pageJsonLd(page, description)}
+  searchWeight={searchWeight}
+>
+  <Fragment slot="lead">
+    {(imports || version) && (
+      <p class="api-lead">
+        {imports && <code class="api-import">{imports}</code>}
+        {version && <span class="api-version">{page.pkg.library} {version}</span>}
+      </p>
+    )}
+    {page.kind === 'package' && page.summary.platform_specific && (
+      <p class="api-banner" data-pagefind-ignore>
+        Documented for <code>{target}</code>
+        {merged ? '; items marked “Only on …” exist on some of them.' : '; items for other systems may differ.'}
+      </p>
+    )}
+  </Fragment>
+
+  {packagePlanData && <ApiPackageBody plan={packagePlanData} />}
+  {typePlanData && page.kind === 'item' && <ApiTypeBody item={page.item} plan={typePlanData} />}
+</ApiLayout>

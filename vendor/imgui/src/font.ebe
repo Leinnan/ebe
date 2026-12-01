@@ -1,0 +1,99 @@
+//! Fonts: the atlas they are kept in, adding them, and switching between them.
+
+use imgui::sys;
+
+/// The atlas every font of the context lives in: `io().fonts()`.
+#[copy]
+pub struct FontAtlas {
+    raw: *sys::ImFontAtlas,
+}
+
+/// A font in the atlas. ImGui 1.92 and later draw any font at any size, so a font is no longer
+/// tied to the size it was added at.
+#[copy]
+pub struct Font {
+    raw: *sys::ImFont,
+}
+
+impl FontAtlas {
+    /// The `ImFontAtlas *`, for what is not wrapped here.
+    pub fn raw(self) -> *sys::ImFontAtlas {
+        self.raw
+    }
+
+    /// ImGui's own font, ProggyClean: what is used when no font is added.
+    pub fn add_font_default(self) -> Font {
+        Font { raw: unchecked { sys::ImFontAtlas_AddFontDefault(self.raw, null::<sys::ImFontConfig>()) } }
+    }
+
+    /// A TrueType or OpenType font from a file, with `size` its default size in pixels. The
+    /// first font added is the default one. `None` when the file cannot be read.
+    pub fn add_font_from_file(self, path: str, size: f32) -> Option<Font> {
+        let raw = unchecked {
+            sys::ImFontAtlas_AddFontFromFileTTF(self.raw, cstr(path), size, null::<sys::ImFontConfig>(), null::<u16>())
+        };
+        if raw.is_null() { None } else { Some(Font { raw: raw }) }
+    }
+
+    /// A font from a file, merged into the font added before it: its glyphs fill in what that
+    /// one lacks, such as icons.
+    pub fn merge_font_from_file(self, path: str, size: f32) -> Option<Font> {
+        unchecked {
+            let config = ebe_imgui_font_config_new();
+            (*config).MergeMode = true;
+            let raw = sys::ImFontAtlas_AddFontFromFileTTF(self.raw, cstr(path), size, config, null::<u16>());
+            ebe_imgui_font_config_free(config);
+            if raw.is_null() { None } else { Some(Font { raw: raw }) }
+        }
+    }
+
+    /// Forget every font.
+    pub fn clear(self) {
+        unchecked {
+            sys::ImFontAtlas_Clear(self.raw);
+        }
+    }
+}
+
+impl Font {
+    /// The `ImFont *`, for what is not wrapped here.
+    pub fn raw(self) -> *sys::ImFont {
+        self.raw
+    }
+
+    /// The name the font was added under.
+    pub fn name(self) -> String {
+        unchecked { copy_text(sys::ImFont_GetDebugName(self.raw)) }
+    }
+}
+
+/// Draw text in `font` at `size` pixels until `pop_font`. A size of 0 keeps the current size.
+pub fn push_font(font: Font, size: f32) {
+    unchecked {
+        sys::ImGui_PushFontFloat(font.raw, size);
+    }
+}
+
+/// Keep the font and change the size until `pop_font`.
+pub fn push_font_size(size: f32) {
+    unchecked {
+        sys::ImGui_PushFontFloat(null::<sys::ImFont>(), size);
+    }
+}
+
+/// Go back to the font and size from before the last `push_font` or `push_font_size`.
+pub fn pop_font() {
+    unchecked {
+        sys::ImGui_PopFont();
+    }
+}
+
+/// The font in use.
+pub fn font() -> Font {
+    Font { raw: unchecked { sys::ImGui_GetFont() } }
+}
+
+/// The size text is drawn at now, in pixels.
+pub fn font_size() -> f32 {
+    unchecked { sys::ImGui_GetFontSize() }
+}

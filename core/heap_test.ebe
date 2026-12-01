@@ -1,0 +1,105 @@
+// Tests of `Heap` and `Reverse`, and of the collections working together.
+
+#[test]
+fn a_heap_takes_the_greatest_first_and_reverse_the_least() {
+    let mut h = Heap::new();
+    for x in [5, 1, 8, 3, 9, 2, 8] {
+        h.push(x);
+    }
+    assert_eq((h.peek(), h.len()), (Some(&9), 7));
+    let mut order = Vec::new();
+    while let Some(x) = h.pop() {
+        order.push(x);
+    }
+    assert_eq(order.as_slice(), [9, 8, 8, 5, 3, 2, 1].as_slice());
+
+    let mut r = Heap::new();
+    for x in [5, 1, 8, 3, 9, 2] {
+        r.push(Reverse::new(x));
+    }
+    let mut least = Vec::new();
+    while let Some(x) = r.pop() {
+        least.push(x.value);
+    }
+    assert_eq(least.as_slice(), [1, 2, 3, 5, 8, 9].as_slice());
+    let h2 = Heap::from_iter([4, 2, 7].as_slice().iter().map(|x: &i32| *x));
+    assert_eq(h2.into_sorted_vec().as_slice(), [2, 4, 7].as_slice());
+    assert(!(Reverse::new(1) < Reverse::new(2)));
+}
+
+#[copy]
+struct GridPos {
+    x: i32,
+    y: i32,
+}
+
+#[copy]
+struct PathNode {
+    cost: u32,
+    v: GridPos,
+}
+
+impl Ord for PathNode {
+    fn cmp(&self, other: &PathNode) -> Ordering {
+        // the cheapest node is the greatest, so the heap hands it out first
+        other.cost.cmp(&self.cost)
+    }
+}
+
+fn find_path(start: GridPos, end: GridPos, walls: &Set<GridPos>, size: i32) -> Option<Deque<GridPos>> {
+    let mut queue = Heap::new();
+    queue.push(PathNode { cost: 0, v: start });
+    let mut visited: Map<GridPos, u32> = Map::new();
+    visited.insert(start, 0);
+    let mut came_from: Map<GridPos, GridPos> = Map::new();
+    let dirs = [GridPos { x: 0, y: 1 }, GridPos { x: 0, y: -1 }, GridPos { x: -1, y: 0 }, GridPos { x: 1, y: 0 }];
+    while let Some(node) = queue.pop() {
+        if node.v == end {
+            break;
+        }
+        for d in dirs {
+            let n = GridPos { x: node.v.x + d.x, y: node.v.y + d.y };
+            if n.x < 0 || n.y < 0 || n.x >= size || n.y >= size || walls.contains(&n) {
+                continue;
+            }
+            let cost = node.cost + 1;
+            let better = match visited.get(&n) {
+                Some(c) => cost < *c,
+                None => true,
+            };
+            if better {
+                visited.insert(n, cost);
+                came_from.insert(n, node.v);
+                queue.push(PathNode { cost, v: n });
+            }
+        }
+    }
+    let mut path = Deque::new();
+    let mut cur = end;
+    while let Some(prev) = came_from.get(&cur) {
+        path.push_front(cur);
+        cur = *prev;
+        if cur == start {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_path_search_with_heap_map_set_and_deque() {
+    // The shape of a grid game's path finder: a priority queue of nodes ordered by cost,
+    // the cost so far per cell, the walls as a set, and the path built from the back.
+    let mut walls = Set::new();
+    let mut y = 0;
+    while y < 4 {
+        walls.insert(GridPos { x: 2, y });
+        y += 1;
+    }
+    let path = find_path(GridPos { x: 0, y: 0 }, GridPos { x: 4, y: 0 }, &walls, 5).unwrap();
+    assert_eq(path.len(), 12);
+    assert_eq(format("{:?}", path.back()), "Some(GridPos { x: 4, y: 0 })");
+    let wall = [GridPos { x: 2, y: 0 }, GridPos { x: 2, y: 1 }, GridPos { x: 2, y: 2 }, GridPos { x: 2, y: 3 }, GridPos { x: 2, y: 4 }];
+    let blocked = find_path(GridPos { x: 0, y: 0 }, GridPos { x: 4, y: 0 }, &Set::from_slice(wall.as_slice()), 5);
+    assert(blocked.is_none());
+}

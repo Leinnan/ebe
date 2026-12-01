@@ -1,0 +1,221 @@
+// A chat room on one thread: everyone who connects sees what everyone else says.
+//
+//     ebe run -- 7879            then, from other terminals:   nc 127.0.0.1 7879
+//
+// One `Poller` watches the listener and every connection. Nothing waits on a single
+// socket: the sockets are set not to wait, and each is read, or written, as far as it goes
+// whenever the poller says it is ready. What a slow reader cannot take yet waits in its
+// outbox until the poller says there is room.
+
+use core::io;
+use core::io::{ErrorKind, Event, Interest, Poller, Read, Write};
+use core::net::{TcpListener, TcpStream};
+
+/// The key of the listener; connections get the keys after it.
+const LISTENER: usize = 0;
+
+struct Client {
+    stream: TcpStream,
+    name: String,
+    /// What was received and does not end in a line end yet.
+    partial: Vec<u8>,
+    /// What is to be sent and found no room yet.
+    outbox: Vec<u8>,
+}
+
+struct Room {
+    poller: Poller,
+    /// Indexed by key; a client that left leaves `None`.
+    clients: Vec<Option<Client>>,
+}
+
+impl Room {
+    /// Take every connection that is waiting.
+    fn accept_all(&mut self, listener: &TcpListener) -> Result<(), io::Error> {
+        loop {
+            match listener.accept() {
+                Ok(stream) => {
+                    stream.set_nonblocking(true)?;
+                    let key = self.clients.len();
+                    self.poller.add(&stream, key, Interest::readable())?;
+                    let name = format("guest{}", key);
+                    println("{} joined from {}", name, stream.peer_addr());
+                    self.clients.push(Some(Client { stream, name: name.clone(), partial: Vec::new(), outbox: Vec::new() }));
+                    self.send(key, format("welcome, {}; {} here\n", name, self.count()).as_str());
+                    self.broadcast(key, format("* {} joined\n", name).as_str());
+                }
+                Err(e) => {
+                    if e.kind == ErrorKind::WouldBlock {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        let mut n = 0;
+        for client in self.clients.iter() {
+            if client.is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Read what a client sent, and pass on each whole line.
+    fn receive(&mut self, key: usize) {
+        let mut lines: Vec<String> = Vec::new();
+        let mut gone = false;
+        if let Some(client) = &mut self.clients[key] {
+            let mut room: [u8; 4096] = [0; 4096];
+            loop {
+                match client.stream.read(room.as_mut_slice()) {
+                    Ok(0) => {
+                        gone = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        for byte in room.as_slice()[0..n].iter() {
+                            if *byte == b'\n' {
+                                let line = String::from_utf8_lossy(client.partial.as_slice());
+                                lines.push(String::from(line.trim()));
+                                client.partial.clear();
+                            } else {
+                                client.partial.push(*byte);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        gone = e.kind != ErrorKind::WouldBlock;
+                        break;
+                    }
+                }
+            }
+        }
+        for line in lines.iter() {
+            self.said(key, line.as_str());
+        }
+        if gone {
+            self.leave(key);
+        }
+    }
+
+    fn said(&mut self, key: usize, line: str) {
+        if line.is_empty() {
+            return;
+        }
+        let name = self.name(key);
+        if line.starts_with("/nick ") {
+            let new_name = String::from(line.slice(6, line.len()).trim());
+            if let Some(client) = &mut self.clients[key] {
+                client.name = new_name.clone();
+            }
+            self.broadcast(key, format("* {} is now {}\n", name, new_name).as_str());
+            return;
+        }
+        self.broadcast(key, format("<{}> {}\n", name, line).as_str());
+    }
+
+    fn name(&self, key: usize) -> String {
+        match &self.clients[key] {
+            Some(client) => client.name.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// Send to everyone but `from`.
+    fn broadcast(&mut self, from: usize, text: str) {
+        let mut key = 1;
+        while key < self.clients.len() {
+            if key != from {
+                self.send(key, text);
+            }
+            key += 1;
+        }
+    }
+
+    /// Send what there is room for now; keep the rest, and ask to hear when there is room.
+    fn send(&mut self, key: usize, text: str) {
+        let mut failed = false;
+        if let Some(client) = &mut self.clients[key] {
+            client.outbox.extend_from_slice(text.bytes());
+            failed = flush(client, &self.poller, key).is_err();
+        }
+        if failed {
+            self.leave(key);
+        }
+    }
+
+    fn writable(&mut self, key: usize) {
+        let mut failed = false;
+        if let Some(client) = &mut self.clients[key] {
+            failed = flush(client, &self.poller, key).is_err();
+        }
+        if failed {
+            self.leave(key);
+        }
+    }
+
+    fn leave(&mut self, key: usize) {
+        if let Some(client) = self.clients[key].take() {
+            let _ = self.poller.delete(&client.stream);
+            println("{} left", client.name);
+            self.broadcast(key, format("* {} left\n", client.name).as_str());
+        }
+    }
+}
+
+/// Write as much of the outbox as the connection takes, and watch it for room only while
+/// something is left.
+fn flush(client: &mut Client, poller: &Poller, key: usize) -> Result<(), io::Error> {
+    let mut sent = 0;
+    while sent < client.outbox.len() {
+        match client.stream.write(client.outbox.as_slice()[sent..client.outbox.len()]) {
+            Ok(n) => {
+                sent += n;
+            }
+            Err(e) => {
+                if e.kind != ErrorKind::WouldBlock {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    let rest = client.outbox.as_slice()[sent..client.outbox.len()];
+    let mut left: Vec<u8> = Vec::new();
+    left.extend_from_slice(rest);
+    client.outbox = left;
+    let interest = if client.outbox.is_empty() { Interest::readable() } else { Interest::both() };
+    poller.modify(&client.stream, key, interest)
+}
+
+fn main(args: Vec<String>) -> Result<(), io::Error> {
+    let port = if args.len() > 1 { args[1].parse_uint().unwrap_or(7879) as u16 } else { 7879 };
+    let listener = TcpListener::bind("127.0.0.1", port)?;
+    listener.set_nonblocking(true)?;
+    let poller = Poller::new()?;
+    poller.add(&listener, LISTENER, Interest::readable())?;
+    println("chatting on 127.0.0.1:{}", listener.port());
+
+    let mut room = Room { poller, clients: Vec::new() };
+    room.clients.push(None);
+    let mut events: Vec<Event> = Vec::new();
+    loop {
+        room.poller.wait(&mut events, None)?;
+        for event in events.iter() {
+            if event.key == LISTENER {
+                room.accept_all(&listener)?;
+                continue;
+            }
+            if event.writable {
+                room.writable(event.key);
+            }
+            if event.readable || event.hangup || event.error {
+                room.receive(event.key);
+            }
+        }
+    }
+}

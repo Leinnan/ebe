@@ -1,0 +1,1264 @@
+//! Starting programs: [Command] says what to run and how, [Child] is a program that runs.
+//! Its standard streams are pipes ([ChildStdin], [ChildStdout], [ChildStderr]) when
+//! [Stdio::Pipe] asks for them, and a [Pipeline] connects several programs.
+
+use core::env;
+use core::fs::File;
+use core::io;
+use core::io::{AsFd, Error, ErrorKind, Read, Write};
+use core::os;
+use core::os::{Fd, cstring, errno};
+use core::path::{AsPath, Path, PathBuf};
+use core::shell;
+use core::signal::Signal;
+use core::time;
+use core::time::{Duration, Instant};
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn posix_spawn(pid: *i32, path: *u8, actions: *u8, attributes: *u8, argv: **u8, envp: **u8) -> i32;
+    fn posix_spawn_file_actions_init(actions: *u8) -> i32;
+    fn posix_spawn_file_actions_destroy(actions: *u8) -> i32;
+    fn posix_spawn_file_actions_adddup2(actions: *u8, fd: i32, target: i32) -> i32;
+    fn posix_spawn_file_actions_addchdir_np(actions: *u8, path: *u8) -> i32;
+    fn posix_spawnattr_init(attributes: *u8) -> i32;
+    fn posix_spawnattr_destroy(attributes: *u8) -> i32;
+    fn posix_spawnattr_setflags(attributes: *u8, flags: i16) -> i32;
+    fn posix_spawnattr_setsigdefault(attributes: *u8, signals: *u8) -> i32;
+    fn posix_spawnattr_setsigmask(attributes: *u8, signals: *u8) -> i32;
+    fn posix_spawnattr_setpgroup(attributes: *u8, group: i32) -> i32;
+    fn sigemptyset(signals: *u8) -> i32;
+    fn sigaddset(signals: *u8, signal: i32) -> i32;
+    fn waitpid(pid: i32, status: *i32, options: i32) -> i32;
+    #[link_name("kill")]
+    fn c_kill(pid: i32, signal: i32) -> i32;
+    fn getpid() -> i32;
+    fn getppid() -> i32;
+    #[link_name("pipe")]
+    fn c_pipe(fds: *i32) -> i32;
+    fn access(path: *u8, mode: i32) -> i32;
+    fn poll(fds: *u8, count: usize, timeout: i32) -> i32;
+}
+
+const POSIX_SPAWN_SETPGROUP: i16 = 2;
+const POSIX_SPAWN_SETSIGDEF: i16 = 4;
+const POSIX_SPAWN_SETSIGMASK: i16 = 8;
+const WNOHANG: i32 = 1;
+const X_OK: i32 = 1;
+const POLLIN: i32 = 1;
+const SIGKILL: i32 = 9;
+
+/// How long a program that ran out of time gets to end after `SIGTERM`, before `SIGKILL`.
+const GRACE: u64 = 2000;
+
+/// What a child's standard input, output or error is.
+pub enum Stdio {
+    /// The same as this program's.
+    Inherit,
+    /// A pipe this program reads or writes through `Child::stdin`, `stdout` or `stderr`.
+    Pipe,
+    /// Nothing: reading finds the end at once, writing goes nowhere (`/dev/null`).
+    Null,
+    /// An open file: `Stdio::File(File::create("log.txt")?)`.
+    File(File),
+    /// A descriptor, such as the `stdout` of another child to make a pipeline.
+    Fd(Fd),
+}
+
+impl Stdio {
+    /// The output of one child as the input of the next: `Stdio::from_child(first.stdout.take().unwrap())`.
+    pub fn from_child<S: IntoFd>(stream: S) -> Stdio {
+        Stdio::Fd(stream.into_fd())
+    }
+}
+
+/// A stream that can give up its descriptor.
+pub trait IntoFd {
+    /// The descriptor, which the caller now owns; the stream is used up.
+    fn into_fd(self) -> Fd;
+}
+
+/// A program to run, with its arguments, environment, working directory and standard
+/// streams, built a step at a time:
+///
+/// ```
+/// let out = Command::new("git").arg("status").arg("--short").dir("repo").output()?;
+/// if out.status.success() { print("{}", out.stdout_text()); }
+///
+/// Command::new("make").arg("-j8").run()?;            // an error unless it succeeds
+/// let head = Command::new("git").args(["rev-parse", "HEAD"].as_slice()).read()?;
+/// ```
+///
+/// A program without a `/` in its name is looked for in the directories of `PATH`, the
+/// child's own `PATH` when `env` sets one. On Windows `\` counts as well, and a name without
+/// an extension is tried with each of `PATHEXT`.
+pub struct Command {
+    program: String,
+    args: Vec<String>,
+    /// Changes to the environment: a name with a value, or `None` to take it away.
+    env: Vec<(String, Option<String>)>,
+    clear_env: bool,
+    dir: Option<PathBuf>,
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+    group: Option<i32>,
+    limit: Option<Duration>,
+}
+
+impl Command {
+    /// A command that runs `program` with no arguments, this program's environment and
+    /// working directory, and the standard streams the way of running it chooses.
+    pub fn new(program: str) -> Command {
+        Command {
+            program: String::from(program),
+            args: Vec::new(),
+            env: Vec::new(),
+            clear_env: false,
+            dir: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            group: None,
+            limit: None,
+        }
+    }
+
+    /// A command from a line of text, split into words as a shell would (see
+    /// `shell::split`), but with nothing expanded and no shell started:
+    /// `Command::from_line("git log -n 3 --format='%h %s'")`. An empty line is
+    /// `ErrorKind::InvalidInput`.
+    pub fn from_line(line: str) -> Result<Command, Error> {
+        let words = shell::split(line)?;
+        if words.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "an empty command line"));
+        }
+        let mut command = Command::new(words[0].as_str());
+        let mut i = 1;
+        while i < words.len() {
+            command.args.push(words[i].clone());
+            i += 1;
+        }
+        Ok(command)
+    }
+
+    /// One more argument. It reaches the program as it is: no shell splits or expands it.
+    pub fn arg(self, arg: str) -> Command {
+        let mut me = self;
+        me.args.push(String::from(arg));
+        me
+    }
+
+    /// More arguments, in order, each reaching the program as it is.
+    pub fn args(self, args: [str]) -> Command {
+        let mut me = self;
+        for arg in args {
+            me.args.push(String::from(arg));
+        }
+        me
+    }
+
+    /// Arguments that are `String`s, such as part of this program's own.
+    pub fn args_owned(self, args: [String]) -> Command {
+        let mut me = self;
+        for arg in &args {
+            me.args.push(arg.clone());
+        }
+        me
+    }
+
+    /// Add an argument to a command that is being put together in steps.
+    pub fn push_arg(&mut self, arg: str) {
+        self.args.push(String::from(arg));
+    }
+
+    /// Set an environment variable for the program, on top of this program's environment.
+    pub fn env(self, name: str, value: str) -> Command {
+        let mut me = self;
+        me.env.push((String::from(name), Some(String::from(value))));
+        me
+    }
+
+    /// Leave an environment variable out of the program's environment.
+    pub fn env_remove(self, name: str) -> Command {
+        let mut me = self;
+        me.env.push((String::from(name), None));
+        me
+    }
+
+    /// Start the program with no environment variables but those `env` sets.
+    pub fn env_clear(self) -> Command {
+        let mut me = self;
+        me.clear_env = true;
+        me.env.clear();
+        me
+    }
+
+    /// Run the program in `dir`. A relative program name with a `/` in it is taken from
+    /// there too.
+    pub fn dir<P: AsPath>(self, dir: P) -> Command {
+        let mut me = self;
+        me.dir = Some(dir.as_path().to_path_buf());
+        me
+    }
+
+    /// What the program reads as its standard input, in place of what the way of running
+    /// it would give: this program's for `spawn`, `status`, `run` and `read`, nothing for
+    /// `output`.
+    pub fn stdin(self, stdio: Stdio) -> Command {
+        let mut me = self;
+        me.stdin = Some(stdio);
+        me
+    }
+
+    /// Where the program's standard output goes, in place of what the way of running it
+    /// would choose: this program's for `spawn`, `status` and `run`, a pipe to gather it
+    /// for `output` and `read`.
+    pub fn stdout(self, stdio: Stdio) -> Command {
+        let mut me = self;
+        me.stdout = Some(stdio);
+        me
+    }
+
+    /// Where the program's standard error goes, in place of what the way of running it
+    /// would choose: this program's for all but `output`, which gathers it.
+    pub fn stderr(self, stdio: Stdio) -> Command {
+        let mut me = self;
+        me.stderr = Some(stdio);
+        me
+    }
+
+    /// Put the program in the process group `group`, or in a new group of its own for 0,
+    /// so that a terminal's Ctrl-C does not reach it and `process::kill(-pid, ..)` reaches
+    /// it and what it starts.
+    pub fn process_group(self, group: i32) -> Command {
+        let mut me = self;
+        me.group = Some(group);
+        me
+    }
+
+    /// Give the program at most `limit` when it is run with `status`, `output`, `run` or
+    /// `read`: then it is sent `SIGTERM`, and `SIGKILL` if it has not ended two seconds
+    /// later, and the result is an error of kind `TimedOut`.
+    pub fn timeout(self, limit: Duration) -> Command {
+        let mut me = self;
+        me.limit = Some(limit);
+        me
+    }
+
+    /// The program's name, as given.
+    pub fn program(&self) -> str {
+        self.program.as_str()
+    }
+
+    /// The arguments given so far, without the program's name.
+    pub fn get_args(&self) -> [String] {
+        self.args.as_slice()
+    }
+
+    /// Start the program, and go on without waiting for it. Streams that are not set are
+    /// this program's.
+    pub fn spawn(&self) -> Result<Child, Error> {
+        self.start(StreamUse::Inherit, StreamUse::Inherit, StreamUse::Inherit)
+    }
+
+    /// Run the program with this program's streams and wait for it to end.
+    pub fn status(&self) -> Result<ExitStatus, Error> {
+        let mut child = self.start(StreamUse::Inherit, StreamUse::Inherit, StreamUse::Inherit)?;
+        self.finish(&mut child)
+    }
+
+    /// Run the program and wait for it, with what it writes to standard output and error
+    /// gathered. Its standard input is empty unless `stdin` says otherwise.
+    pub fn output(&self) -> Result<Output, Error> {
+        let child = self.start(StreamUse::Null, StreamUse::Pipe, StreamUse::Pipe)?;
+        let deadline = match self.limit {
+            Some(limit) => Some(Instant::now() + limit),
+            None => None,
+        };
+        collect(child, deadline, self)
+    }
+
+    /// Run the program with this program's streams, and make it an error when it does not
+    /// succeed: `` `make -j8`: exit status 2 ``.
+    pub fn run(&self) -> Result<(), Error> {
+        let status = self.status()?;
+        status.check_for(self)
+    }
+
+    /// Run the program and give what it writes to standard output as text, without the
+    /// newline at its end, as `$(...)` does in a shell. Standard error is this program's,
+    /// and a program that does not succeed is an error.
+    pub fn read(&self) -> Result<String, Error> {
+        let child = self.start(StreamUse::Inherit, StreamUse::Pipe, StreamUse::Inherit)?;
+        let deadline = match self.limit {
+            Some(limit) => Some(Instant::now() + limit),
+            None => None,
+        };
+        let out = collect(child, deadline, self)?;
+        out.status.check_for(self)?;
+        let mut text = match String::from_utf8(out.stdout.as_slice()) {
+            Ok(text) => text,
+            Err(e) => return Err(Error::new(ErrorKind::InvalidData, format("{}: output not UTF-8 at byte {}", self.describe(), e.offset).as_str())),
+        };
+        if text.ends_with("\n") {
+            let mut len = text.len() - 1;
+            if text.ends_with("\r\n") {
+                len -= 1;
+            }
+            text.truncate(len);
+        }
+        Ok(text)
+    }
+
+    /// Wait for a child this command started, keeping to the time limit.
+    fn finish(&self, child: &mut Child) -> Result<ExitStatus, Error> {
+        match self.limit {
+            None => child.wait(),
+            Some(limit) => match child.wait_timeout(limit)? {
+                Some(status) => Ok(status),
+                None => {
+                    stop(child)?;
+                    Err(self.timed_out())
+                }
+            },
+        }
+    }
+
+    fn timed_out(&self) -> Error {
+        let limit = match self.limit {
+            Some(limit) => limit,
+            None => Duration::zero(),
+        };
+        Error::new(ErrorKind::TimedOut, format("{}: no end after {}", self.describe(), limit).as_str())
+    }
+
+    /// The command as errors show it: `` `git status` ``.
+    fn describe(&self) -> String {
+        let mut out = String::from("`");
+        out.push_str(shell::quote(self.program.as_str()).as_str());
+        for arg in &self.args {
+            out.push_str(" ");
+            out.push_str(shell::quote(arg.as_str()).as_str());
+        }
+        out.push_str("`");
+        out
+    }
+
+    /// The child's environment, `NAME=value` with a NUL after each.
+    fn environment(&self) -> Vec<String> {
+        let mut vars: Vec<(String, String)> = if self.clear_env { Vec::new() } else { env::vars() };
+        for (name, value) in &self.env {
+            let mut i = 0;
+            while i < vars.len() {
+                if vars[i].0 == *name {
+                    vars.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(value) = value {
+                vars.push((name.clone(), value.clone()));
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (name, value) in &vars {
+            if name.contains("\0") || value.contains("\0") {
+                continue;
+            }
+            out.push(format("{}={}\0", name, value));
+        }
+        out
+    }
+
+    /// The `PATH` the child looks programs up in.
+    #[cfg(family = "unix")]
+    fn search_path(&self) -> String {
+        for (name, value) in &self.env {
+            if name.as_str() == "PATH" {
+                return match value {
+                    Some(value) => value.clone(),
+                    None => String::new(),
+                };
+            }
+        }
+        if self.clear_env {
+            return String::from("/usr/bin:/bin");
+        }
+        match env::var("PATH") {
+            Some(path) => path,
+            None => String::from("/usr/bin:/bin"),
+        }
+    }
+
+    /// Where the program is: its name when it has a `/`, or the first match in `PATH`.
+    #[cfg(family = "unix")]
+    fn resolve(&self) -> Result<String, Error> {
+        if self.program.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "an empty program name"));
+        }
+        if self.program.contains("/") {
+            return Ok(self.program.clone());
+        }
+        let search = self.search_path();
+        for dir in search.as_str().split(":") {
+            let dir = if dir.is_empty() { "." } else { dir };
+            let candidate = Path::new(dir).join(self.program.as_str());
+            if let Some(name) = cstring(candidate.as_str()) {
+                if unchecked { access(name.as_str().ptr(), X_OK) } == 0 && !core::fs::is_dir(candidate.as_path()) {
+                    return Ok(candidate.into_string());
+                }
+            }
+        }
+        Err(Error::new(ErrorKind::NotFound, format("{}: program not found", self.program).as_str()))
+    }
+
+    #[cfg(family = "unix")]
+    fn start(&self, stdin: StreamUse, stdout: StreamUse, stderr: StreamUse) -> Result<Child, Error> {
+        let program = self.resolve()?;
+        let c_program = match cstring(program.as_str()) {
+            Some(name) => name,
+            None => return Err(Error::new(ErrorKind::InvalidInput, program.as_str())),
+        };
+        let mut owned_args: Vec<String> = Vec::new();
+        owned_args.push(format("{}\0", self.program));
+        for arg in &self.args {
+            if arg.contains("\0") {
+                return Err(Error::new(ErrorKind::InvalidInput, format("{}: an argument with a NUL in it", self.describe()).as_str()));
+            }
+            owned_args.push(format("{}\0", arg));
+        }
+        let mut argv: Vec<*u8> = Vec::new();
+        for arg in &owned_args {
+            argv.push(arg.as_str().ptr());
+        }
+        argv.push(null::<u8>());
+        let owned_env = self.environment();
+        let mut envp: Vec<*u8> = Vec::new();
+        for var in &owned_env {
+            envp.push(var.as_str().ptr());
+        }
+        envp.push(null::<u8>());
+
+        // the ends of pipes the child gets, closed here once it has them
+        let mut given: Vec<Fd> = Vec::new();
+        let mut parent_stdin: Option<Fd> = None;
+        let mut parent_stdout: Option<Fd> = None;
+        let mut parent_stderr: Option<Fd> = None;
+        let mut moves: Vec<(i32, i32)> = Vec::new();
+        let streams = [(&self.stdin, stdin, 0), (&self.stdout, stdout, 1), (&self.stderr, stderr, 2)];
+        for (chosen, default, target) in streams {
+            let wanted = match chosen {
+                Some(Stdio::Inherit) => StreamUse::Inherit,
+                Some(Stdio::Pipe) => StreamUse::Pipe,
+                Some(Stdio::Null) => StreamUse::Null,
+                Some(Stdio::File(file)) => {
+                    moves.push((file.fd(), target));
+                    continue;
+                }
+                Some(Stdio::Fd(fd)) => {
+                    moves.push((fd.raw(), target));
+                    continue;
+                }
+                None => default,
+            };
+            match wanted {
+                StreamUse::Inherit => {}
+                StreamUse::Null => {
+                    let null_file = core::fs::OpenOptions::new().read(target == 0).write(target != 0).open("/dev/null")?;
+                    let fd = null_file.into_fd();
+                    moves.push((fd.raw(), target));
+                    given.push(fd);
+                }
+                StreamUse::Pipe => {
+                    let (reader, writer) = make_pipe()?;
+                    if target == 0 {
+                        moves.push((reader.raw(), 0));
+                        given.push(reader);
+                        parent_stdin = Some(writer);
+                    } else {
+                        moves.push((writer.raw(), target));
+                        given.push(writer);
+                        if target == 1 {
+                            parent_stdout = Some(reader);
+                        } else {
+                            parent_stderr = Some(reader);
+                        }
+                    }
+                }
+            }
+        }
+
+        // the system's types are opaque: a pointer on macOS, a structure on Linux
+        let mut actions: [u64; 48] = [0; 48];
+        let mut attributes: [u64; 48] = [0; 48];
+        let mut signals: [u64; 16] = [0; 16];
+        let actions_at = actions.as_mut_slice().ptr() as *u8;
+        let attributes_at = attributes.as_mut_slice().ptr() as *u8;
+        let signals_at = signals.as_mut_slice().ptr() as *u8;
+        let mut pid: i32 = 0;
+        // a child that writes to the same place as this program comes after what it printed
+        core::flush_stdout();
+        let code = unchecked {
+            posix_spawn_file_actions_init(actions_at);
+            posix_spawnattr_init(attributes_at);
+            for (fd, target) in &moves {
+                posix_spawn_file_actions_adddup2(actions_at, *fd, *target);
+            }
+            let mut failed = 0;
+            let mut c_dir = String::new();
+            if let Some(dir) = &self.dir {
+                c_dir = match cstring(dir.as_str()) {
+                    Some(name) => name,
+                    None => String::new(),
+                };
+                if c_dir.is_empty() {
+                    failed = os::EINVAL;
+                } else {
+                    failed = posix_spawn_file_actions_addchdir_np(actions_at, c_dir.as_str().ptr());
+                }
+            }
+            // signals this program ignores would stay ignored in the child; none is blocked
+            sigemptyset(signals_at);
+            let mut number = 1;
+            while number < 32 {
+                if number != SIGKILL && number != Signal::Stop.number() {
+                    sigaddset(signals_at, number);
+                }
+                number += 1;
+            }
+            posix_spawnattr_setsigdefault(attributes_at, signals_at);
+            sigemptyset(signals_at);
+            posix_spawnattr_setsigmask(attributes_at, signals_at);
+            let mut flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+            if let Some(group) = self.group {
+                posix_spawnattr_setpgroup(attributes_at, group);
+                flags = flags | POSIX_SPAWN_SETPGROUP;
+            }
+            posix_spawnattr_setflags(attributes_at, flags);
+            if failed == 0 {
+                failed = posix_spawn(&mut pid as *i32, c_program.as_str().ptr(), actions_at, attributes_at, argv.as_slice().ptr(), envp.as_slice().ptr());
+            }
+            posix_spawn_file_actions_destroy(actions_at);
+            posix_spawnattr_destroy(attributes_at);
+            failed
+        };
+        drop_all(given);
+        if code != 0 {
+            let detail = if code == os::ENOENT {
+                match &self.dir {
+                    Some(dir) => format("{} in {}", self.describe(), dir),
+                    None => self.describe(),
+                }
+            } else {
+                self.describe()
+            };
+            return Err(Error::from_code(code, detail.as_str()));
+        }
+        Ok(Child {
+                pid,
+                handle: 0,
+                status: None,
+                name: self.describe(),
+                stdin: wrap_stdin(parent_stdin),
+                stdout: wrap_out(parent_stdout),
+                stderr: wrap_err(parent_stderr),
+            })
+    }
+}
+
+fn drop_all(_fds: Vec<Fd>) {}
+
+/// What a stream that `Command` does not set becomes, for each way of running it.
+#[copy]
+enum StreamUse {
+    Inherit,
+    Pipe,
+    Null,
+}
+
+#[cfg(family = "unix")]
+fn make_pipe() -> Result<(Fd, Fd), Error> {
+    let mut ends: [i32; 2] = [-1, -1];
+    if unchecked { c_pipe(ends.as_mut_slice().ptr()) } != 0 {
+        return Err(Error::last("pipe"));
+    }
+    let reader = Fd::from_raw(ends[0]);
+    let writer = Fd::from_raw(ends[1]);
+    for fd in [&reader, &writer] {
+        if let Err(code) = fd.set_cloexec(true) {
+            return Err(Error::from_code(code, "pipe"));
+        }
+    }
+    Ok((reader, writer))
+}
+
+fn wrap_stdin(fd: Option<Fd>) -> Option<ChildStdin> {
+    match fd {
+        Some(fd) => Some(ChildStdin { fd }),
+        None => None,
+    }
+}
+
+fn wrap_out(fd: Option<Fd>) -> Option<ChildStdout> {
+    match fd {
+        Some(fd) => Some(ChildStdout { fd }),
+        None => None,
+    }
+}
+
+fn wrap_err(fd: Option<Fd>) -> Option<ChildStderr> {
+    match fd {
+        Some(fd) => Some(ChildStderr { fd }),
+        None => None,
+    }
+}
+
+/// End a child that ran out of time: `SIGTERM`, then `SIGKILL` if it does not end soon.
+fn stop(child: &mut Child) -> Result<(), Error> {
+    let _ = child.signal(Signal::Term);
+    if child.wait_timeout(Duration::from_millis(GRACE))?.is_none() {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    Ok(())
+}
+
+/// Read a child's standard output and error to their ends, both at once so that neither
+/// fills up and holds the child, then wait for it.
+#[cfg(family = "unix")]
+fn collect(child: Child, deadline: Option<Instant>, command: &Command) -> Result<Output, Error> {
+    let mut child = child;
+    // nothing to write: the child sees the end of its input
+    child.stdin = None;
+    let mut out: Vec<u8> = Vec::new();
+    let mut err: Vec<u8> = Vec::new();
+    let mut out_fd = match &child.stdout {
+        Some(stream) => stream.fd.raw(),
+        None => -1,
+    };
+    let mut err_fd = match &child.stderr {
+        Some(stream) => stream.fd.raw(),
+        None => -1,
+    };
+    let mut chunk: [u8; 16384] = [0; 16384];
+    while out_fd >= 0 || err_fd >= 0 {
+        let mut timeout: i32 = -1;
+        if let Some(at) = deadline {
+            let left = at.remaining();
+            if left.is_zero() {
+                stop(&mut child)?;
+                return Err(command.timed_out());
+            }
+            timeout = if left.as_millis() > 2147483647 { 2147483647 } else { left.as_millis() as i32 + 1 };
+        }
+        // two of C's `struct pollfd`: descriptor, what to wait for, what happened
+        let mut entries: [i32; 4] = [out_fd, POLLIN, err_fd, POLLIN];
+        let ready = unchecked { poll(entries.as_mut_slice().ptr() as *u8, 2, timeout) };
+        if ready < 0 {
+            if errno() == os::EINTR {
+                continue;
+            }
+            return Err(Error::last(command.describe().as_str()));
+        }
+        if ready == 0 {
+            continue;
+        }
+        // `revents` is the upper half of each second word
+        if out_fd >= 0 && entries[1] >> 16 != 0 {
+            let count = read_some(&mut child, true, chunk.as_mut_slice())?;
+            if count == 0 {
+                out_fd = -1;
+            } else {
+                out.extend_from_slice(chunk.as_slice()[0..count]);
+            }
+        }
+        if err_fd >= 0 && entries[3] >> 16 != 0 {
+            let count = read_some(&mut child, false, chunk.as_mut_slice())?;
+            if count == 0 {
+                err_fd = -1;
+            } else {
+                err.extend_from_slice(chunk.as_slice()[0..count]);
+            }
+        }
+    }
+    let status = match deadline {
+        None => child.wait()?,
+        Some(at) => match child.wait_timeout(at.remaining())? {
+            Some(status) => status,
+            None => {
+                stop(&mut child)?;
+                return Err(command.timed_out());
+            }
+        },
+    };
+    Ok(Output { status, stdout: out, stderr: err })
+}
+
+fn read_some(child: &mut Child, from_stdout: bool, buffer: [mut u8]) -> Result<usize, Error> {
+    if from_stdout {
+        match &mut child.stdout {
+            Some(stream) => stream.read(buffer),
+            None => Ok(0),
+        }
+    } else {
+        match &mut child.stderr {
+            Some(stream) => stream.read(buffer),
+            None => Ok(0),
+        }
+    }
+}
+
+/// What a program that ended left: how it ended, and what it wrote to standard output and
+/// error, when `Command::output` gathered them.
+pub struct Output {
+    /// How the program ended.
+    pub status: ExitStatus,
+    /// What it wrote to standard output; empty when that was not gathered.
+    pub stdout: Vec<u8>,
+    /// What it wrote to standard error; empty when that was not gathered.
+    pub stderr: Vec<u8>,
+}
+
+impl Output {
+    /// Standard output as text, with bytes that are not UTF-8 replaced with U+FFFD.
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(self.stdout.as_slice())
+    }
+
+    /// Standard error as text, with bytes that are not UTF-8 replaced with U+FFFD.
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(self.stderr.as_slice())
+    }
+}
+
+/// How a program ended: with an exit code, or killed by a signal. `{}` prints
+/// `exit status 2` or `killed by SIGTERM`.
+#[copy]
+pub struct ExitStatus {
+    raw: i32,
+}
+
+impl ExitStatus {
+    /// Whether the program ended with exit code 0.
+    pub fn success(&self) -> bool {
+        self.raw == 0
+    }
+
+    /// The exit code, unless a signal ended the program.
+    #[cfg(family = "unix")]
+    pub fn code(&self) -> Option<i32> {
+        if self.raw & 127 == 0 {
+            Some((self.raw >> 8) & 255)
+        } else {
+            None
+        }
+    }
+
+    /// The signal that ended the program, if one did.
+    #[cfg(family = "unix")]
+    pub fn signal(&self) -> Option<Signal> {
+        let number = self.raw & 127;
+        if number != 0 && number != 127 {
+            Some(Signal::from_number(number))
+        } else {
+            None
+        }
+    }
+
+    /// An error of kind `Other` unless the program succeeded.
+    pub fn check(&self) -> Result<(), Error> {
+        if self.success() {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::Other, format("{}", self).as_str()))
+    }
+
+    fn check_for(&self, command: &Command) -> Result<(), Error> {
+        if self.success() {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::Other, format("{}: {}", command.describe(), self).as_str()))
+    }
+}
+
+impl Fmt for ExitStatus {
+    fn fmt(&self, out: &mut String) {
+        match self.code() {
+            Some(code) => out.push_str(format("exit status {}", code).as_str()),
+            None => match self.signal() {
+                Some(signal) => out.push_str(format("killed by {}", signal).as_str()),
+                None => out.push_str(format("wait status {}", self.raw).as_str()),
+            },
+        }
+    }
+}
+
+/// A program that was started, and may still run. Call `wait` for it: until something
+/// waits, a program that ended stays in the system's table.
+pub struct Child {
+    pid: i32,
+    /// The process, on Windows, which is waited on and ended through it; 0 elsewhere.
+    handle: isize,
+    status: Option<ExitStatus>,
+    name: String,
+    /// What the child reads, when it was started with `Stdio::Pipe` for it. Drop it, or
+    /// set it to `None`, to give the child the end of its input.
+    pub stdin: Option<ChildStdin>,
+    /// What the child writes to standard output, when it was started with `Stdio::Pipe`
+    /// for it. Read it while the child runs, or a child that writes much waits for room.
+    pub stdout: Option<ChildStdout>,
+    /// What the child writes to standard error, when it was started with `Stdio::Pipe`
+    /// for it.
+    pub stderr: Option<ChildStderr>,
+}
+
+impl Child {
+    /// The process id the system gave the program.
+    pub fn id(&self) -> i32 {
+        self.pid
+    }
+
+    /// Wait for the program to end. Its standard input, if it was a pipe, is closed first,
+    /// so that a program reading it to the end can end.
+    #[cfg(family = "unix")]
+    pub fn wait(&mut self) -> Result<ExitStatus, Error> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        self.stdin = None;
+        let mut raw: i32 = 0;
+        loop {
+            let done = unchecked { waitpid(self.pid, &mut raw as *i32, 0) };
+            if done == self.pid {
+                let status = ExitStatus { raw };
+                self.status = Some(status);
+                return Ok(status);
+            }
+            if errno() != os::EINTR {
+                return Err(Error::last(self.name.as_str()));
+            }
+        }
+    }
+
+    /// How the program ended, or `None` while it still runs, without waiting.
+    #[cfg(family = "unix")]
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        let mut raw: i32 = 0;
+        let done = unchecked { waitpid(self.pid, &mut raw as *i32, WNOHANG) };
+        if done == self.pid {
+            let status = ExitStatus { raw };
+            self.status = Some(status);
+            return Ok(Some(status));
+        }
+        if done < 0 {
+            return Err(Error::last(self.name.as_str()));
+        }
+        Ok(None)
+    }
+
+    /// Wait for the program to end for at most `limit`: `None` when it still runs then.
+    #[cfg(family = "unix")]
+    pub fn wait_timeout(&mut self, limit: Duration) -> Result<Option<ExitStatus>, Error> {
+        if let Some(status) = self.try_wait()? {
+            return Ok(Some(status));
+        }
+        let deadline = Instant::now() + limit;
+        wait_for_exit(self.pid, limit);
+        if let Some(status) = self.try_wait()? {
+            return Ok(Some(status));
+        }
+        // the system could not wait on this child for us: look now and then
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let left = deadline.remaining();
+            if left.is_zero() {
+                return self.try_wait();
+            }
+            time::sleep(if pause < left { pause } else { left });
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            if pause < Duration::from_millis(50) {
+                pause = pause.times(2);
+            }
+        }
+    }
+
+    /// End the program at once (`SIGKILL`). A program that already ended is not an error.
+    #[cfg(family = "unix")]
+    pub fn kill(&mut self) -> Result<(), Error> {
+        self.signal(Signal::Kill)
+    }
+
+    /// Send the program a signal, such as `Signal::Term` to ask it to end.
+    #[cfg(family = "unix")]
+    pub fn signal(&mut self, signal: Signal) -> Result<(), Error> {
+        if self.status.is_some() {
+            return Ok(());
+        }
+        if unchecked { c_kill(self.pid, signal.number()) } != 0 {
+            return Err(Error::last(self.name.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Read what the program writes to standard output and error, as far as they are
+    /// pipes, and wait for it to end.
+    pub fn wait_with_output(self) -> Result<Output, Error> {
+        let command = Command::new(self.name.as_str());
+        collect(self, None, &command)
+    }
+}
+
+/// Wait until the process `pid` ends, or `limit` has passed, in the system's own way: a
+/// kqueue on macOS, a pidfd on Linux. When the system cannot, this returns at once.
+#[cfg(os = "macos")]
+fn wait_for_exit(pid: i32, limit: Duration) {
+    let queue = unchecked { kqueue() };
+    if queue < 0 {
+        return;
+    }
+    let owner = Fd::from_raw(queue);
+    // C's `struct kevent`: ident, filter, flags, fflags, data, udata
+    let mut change: [u64; 4] = [pid as u64, 0, 0, 0];
+    unchecked {
+        let at = change.as_mut_slice().ptr() as *u8;
+        (at.add(8) as *i16).write(-5);
+        (at.add(10) as *u16).write(17);
+        (at.add(12) as *u32).write(2147483648);
+    }
+    let mut event: [u64; 4] = [0; 4];
+    let mut timeout: [i64; 2] = [limit.as_secs() as i64, limit.subsec_nanos() as i64];
+    unchecked {
+        kevent(owner.raw(), change.as_mut_slice().ptr() as *u8, 1, event.as_mut_slice().ptr() as *u8, 1, timeout.as_mut_slice().ptr());
+    }
+}
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(queue: i32, changes: *u8, count: i32, events: *u8, room: i32, timeout: *i64) -> i32;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+}
+
+#[cfg(os = "linux", arch = "x86_64")]
+const SYS_PIDFD_OPEN: i64 = 434;
+#[cfg(os = "linux", arch = "aarch64")]
+const SYS_PIDFD_OPEN: i64 = 434;
+// Emscripten starts no processes; the number is Linux's, for the code to be well-formed.
+#[cfg(os = "linux", arch = "wasm32")]
+const SYS_PIDFD_OPEN: i64 = 434;
+
+#[cfg(os = "linux")]
+fn wait_for_exit(pid: i32, limit: Duration) {
+    let fd = unchecked { syscall(SYS_PIDFD_OPEN, pid as i64, 0i64) };
+    if fd < 0 {
+        return;
+    }
+    let owner = Fd::from_raw(fd as i32);
+    let millis = if limit.as_millis() > 2147483647 { 2147483647 } else { limit.as_millis() as i32 + 1 };
+    let mut entry: [i32; 2] = [owner.raw(), POLLIN];
+    unchecked {
+        poll(entry.as_mut_slice().ptr() as *u8, 1, millis);
+    }
+}
+
+/// The writing end of a child's standard input.
+pub struct ChildStdin {
+    fd: Fd,
+}
+
+impl Write for ChildStdin {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.fd.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "child stdin")),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for ChildStdin {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+impl IntoFd for ChildStdin {
+    fn into_fd(self) -> Fd {
+        let mut me = self;
+        core::replace(&mut me.fd, Fd::from_raw(-1))
+    }
+}
+
+/// The reading end of a child's standard output.
+pub struct ChildStdout {
+    fd: Fd,
+}
+
+impl Read for ChildStdout {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "child stdout")),
+        }
+    }
+}
+
+impl AsFd for ChildStdout {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+impl IntoFd for ChildStdout {
+    fn into_fd(self) -> Fd {
+        let mut me = self;
+        core::replace(&mut me.fd, Fd::from_raw(-1))
+    }
+}
+
+/// The reading end of a child's standard error.
+pub struct ChildStderr {
+    fd: Fd,
+}
+
+impl Read for ChildStderr {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "child stderr")),
+        }
+    }
+}
+
+impl AsFd for ChildStderr {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+impl IntoFd for ChildStderr {
+    fn into_fd(self) -> Fd {
+        let mut me = self;
+        core::replace(&mut me.fd, Fd::from_raw(-1))
+    }
+}
+
+/// A pipe: what is written to the `PipeWriter` is read from the `PipeReader`. Hand one end
+/// to a child with `Stdio::from_child`, or to a thread.
+pub fn pipe() -> Result<(PipeReader, PipeWriter), Error> {
+    let (reader, writer) = make_pipe()?;
+    Ok((PipeReader { fd: reader }, PipeWriter { fd: writer }))
+}
+
+/// The reading end of a pipe made by [pipe]. Reading finds the end once every writing end
+/// is closed; dropping it closes this end.
+pub struct PipeReader {
+    fd: Fd,
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "pipe")),
+        }
+    }
+}
+
+impl AsFd for PipeReader {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+impl IntoFd for PipeReader {
+    fn into_fd(self) -> Fd {
+        let mut me = self;
+        core::replace(&mut me.fd, Fd::from_raw(-1))
+    }
+}
+
+/// The writing end of a pipe made by [pipe]. Dropping it closes this end, which is how the
+/// reader learns that nothing more is coming.
+pub struct PipeWriter {
+    fd: Fd,
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.fd.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, "pipe")),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for PipeWriter {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+impl IntoFd for PipeWriter {
+    fn into_fd(self) -> Fd {
+        let mut me = self;
+        core::replace(&mut me.fd, Fd::from_raw(-1))
+    }
+}
+
+/// Commands run one after another's output, as `a | b | c` runs in a shell:
+///
+/// ```
+/// let sorted = Pipeline::new().then(Command::new("sort")).then(Command::new("uniq").arg("-c")).output()?;
+/// ```
+///
+/// The first command reads this program's standard input unless it says otherwise, and
+/// the last writes to its standard output.
+pub struct Pipeline {
+    commands: Vec<Command>,
+}
+
+impl Pipeline {
+    /// A pipeline with no commands yet; add them with `then`. Running one that has none is
+    /// `ErrorKind::InvalidInput`.
+    pub fn new() -> Pipeline {
+        Pipeline { commands: Vec::new() }
+    }
+
+    /// Add a command that reads what the one before it writes.
+    pub fn then(self, command: Command) -> Pipeline {
+        let mut me = self;
+        me.commands.push(command);
+        me
+    }
+
+    /// Start every command, connected; the last one's standard output is `last_out`.
+    fn start(&self, last_out: StreamUse) -> Result<Vec<Child>, Error> {
+        let mut children: Vec<Child> = Vec::new();
+        let mut previous: Option<Fd> = None;
+        let count = self.commands.len();
+        if count == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "an empty pipeline"));
+        }
+        let mut i = 0;
+        while i < count {
+            let command = &self.commands[i];
+            let is_last = i + 1 == count;
+            let mut child = match previous.take() {
+                Some(fd) => {
+                    let piped = Command {
+                        program: command.program.clone(),
+                        args: command.args.clone(),
+                        env: command.env.clone(),
+                        clear_env: command.clear_env,
+                        dir: command.dir.clone(),
+                        stdin: Some(Stdio::Fd(fd)),
+                        stdout: None,
+                        stderr: None,
+                        group: command.group,
+                        limit: None,
+                    };
+                    piped.start(StreamUse::Inherit, if is_last { last_out } else { StreamUse::Pipe }, StreamUse::Inherit)?
+                }
+                None => command.start(StreamUse::Inherit, if is_last { last_out } else { StreamUse::Pipe }, StreamUse::Inherit)?,
+            };
+            if !is_last {
+                previous = match child.stdout.take() {
+                    Some(stream) => Some(stream.into_fd()),
+                    None => None,
+                };
+            }
+            children.push(child);
+            i += 1;
+        }
+        Ok(children)
+    }
+
+    /// Run the commands with this program's streams at the ends, and wait for all of them.
+    /// The result is the status of the first that did not succeed, or of the last.
+    pub fn status(&self) -> Result<ExitStatus, Error> {
+        let mut children = self.start(StreamUse::Inherit)?;
+        wait_all(&mut children)
+    }
+
+    /// Run the commands, with the last one's standard output gathered.
+    pub fn output(&self) -> Result<Output, Error> {
+        let mut children = self.start(StreamUse::Pipe)?;
+        let last = match children.pop() {
+            Some(child) => child,
+            None => return Err(Error::new(ErrorKind::InvalidInput, "an empty pipeline")),
+        };
+        let command = Command::new("pipeline");
+        let mut out = collect(last, None, &command)?;
+        let earlier = wait_all(&mut children)?;
+        if !earlier.success() {
+            out.status = earlier;
+        }
+        Ok(out)
+    }
+
+    /// Run the commands, and make it an error when any does not succeed.
+    pub fn run(&self) -> Result<(), Error> {
+        let status = self.status()?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::Other, format("pipeline: {}", status).as_str()))
+    }
+}
+
+fn wait_all(children: &mut Vec<Child>) -> Result<ExitStatus, Error> {
+    let mut first_failure: Option<ExitStatus> = None;
+    let mut last = ExitStatus { raw: 0 };
+    let mut i = 0;
+    while i < children.len() {
+        let status = children[i].wait()?;
+        if !status.success() && first_failure.is_none() {
+            first_failure = Some(status);
+        }
+        last = status;
+        i += 1;
+    }
+    Ok(match first_failure {
+            Some(status) => status,
+            None => last,
+        })
+}
+
+/// This program's process id.
+#[cfg(family = "unix")]
+pub fn id() -> i32 {
+    unchecked { getpid() }
+}
+
+/// The process id of the program that started this one.
+#[cfg(family = "unix")]
+pub fn parent_id() -> i32 {
+    unchecked { getppid() }
+}
+
+/// Send `signal` to the process `pid`; a negative `pid` is a process group.
+#[cfg(family = "unix")]
+pub fn kill(pid: i32, signal: Signal) -> Result<(), Error> {
+    if unchecked { c_kill(pid, signal.number()) } != 0 {
+        return Err(Error::last(format("process {}", pid).as_str()));
+    }
+    Ok(())
+}

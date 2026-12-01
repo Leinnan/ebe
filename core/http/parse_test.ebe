@@ -1,0 +1,114 @@
+// Tests of reading HTTP/1 messages as they arrive: heads, framing, bodies and chunks.
+
+use core::io::{BufReader, Cursor, Read};
+
+/// What parsing a request head gave, in a line.
+fn head_summary(result: Result<Option<(RequestHead, usize)>, Error>) -> String {
+    match result {
+        Ok(Some((head, used))) => format("{} {} 1.{} {} headers, {} bytes", head.method, head.target, head.minor_version, head.headers.len(), used),
+        Ok(None) => String::from("not yet"),
+        Err(e) => format("{}", e),
+    }
+}
+
+#[test]
+fn request_heads_are_parsed_as_they_arrive() {
+    let limits = Limits::standard();
+    let whole = "GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nX-Two: 2\r\n\r\nrest";
+    let bytes = whole.bytes();
+    assert_eq(head_summary(parse_request_head(bytes[0..20], limits)), "not yet");
+    assert_eq(head_summary(parse_request_head(bytes[0..bytes.len() - 6], limits)), "not yet");
+    assert_eq(head_summary(parse_request_head(bytes, limits)), "GET /a?b=1 1.1 2 headers, 52 bytes");
+    assert_eq(head_summary(parse_request_head("POST / HTTP/1.0\nA: b\n\n".bytes(), limits)), "POST / 1.0 1 headers, 22 bytes");
+    assert_eq(head_summary(parse_request_head("\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n".bytes(), limits)), "GET / 1.1 1 headers, 29 bytes");
+}
+
+#[test]
+fn what_is_not_a_request_head_is_an_error() {
+    let limits = Limits::standard();
+    let cases = [
+        ("GET / HTTP/2.0\r\n\r\n", "malformed HTTP: `HTTP/2.0` is not HTTP/1.0 or HTTP/1.1"),
+        ("GET /\r\n\r\n", "malformed HTTP: `GET /` is not a request line"),
+        ("GET / HTTP/1.1\r\nBad Name: x\r\n\r\n", "malformed HTTP: `Bad Name` is not a header name"),
+        ("GET / HTTP/1.1\r\nNoColon\r\n\r\n", "malformed HTTP: a header line without `:`: NoColon"),
+        ("GET / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n", "malformed HTTP: a header folded over two lines"),
+    ];
+    for (text, message) in cases {
+        assert_eq(head_summary(parse_request_head(text.bytes(), limits)), message);
+    }
+    let small = Limits { head_bytes: 16, headers: 1, body_bytes: 4 };
+    assert_eq(head_summary(parse_request_head("GET /a-long-path HTTP/1.1\r\n".bytes(), small)), "too large: the head of a request");
+    let few = Limits { head_bytes: 100, headers: 1, body_bytes: 4 };
+    assert_eq(head_summary(parse_request_head("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n".bytes(), few)), "too large: more than 1 headers");
+}
+
+#[test]
+fn response_heads_are_parsed() {
+    let limits = Limits::standard();
+    match parse_response_head("HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nabc".bytes(), limits) {
+        Ok(Some((head, used))) => {
+            assert_eq(head.status, 404);
+            assert_eq(head.reason, "Not Found");
+            assert_eq(used, 45);
+            assert_eq(head.headers.get("content-length"), Some("3"));
+        }
+        _ => panic("no response"),
+    }
+    match parse_response_head("HTTP/1.1 20 OK\r\n\r\n".bytes(), limits) {
+        Err(e) => assert_eq(format("{}", e), "malformed HTTP: `20` is not a status"),
+        _ => panic("parsed"),
+    }
+}
+
+#[test]
+fn the_headers_tell_how_a_body_is_framed() {
+    let mut headers = Headers::new();
+    headers.add("Transfer-Encoding", "gzip, chunked");
+    assert_eq(format("{:?}", request_framing(&headers)), "Ok(Chunked)");
+    headers.add("Content-Length", "5");
+    assert(request_framing(&headers).is_err());
+    let mut lengths = Headers::new();
+    lengths.add("Content-Length", "5, 5");
+    assert_eq(format("{:?}", request_framing(&lengths)), "Ok(Length(5))");
+    lengths.add("Content-Length", "6");
+    assert(request_framing(&lengths).is_err());
+    assert_eq(format("{:?}", response_framing(&Method::Head, 200, &lengths)), "Ok(Empty)");
+    assert_eq(format("{:?}", response_framing(&Method::Get, 204, &Headers::new())), "Ok(Empty)");
+    assert_eq(format("{:?}", response_framing(&Method::Get, 200, &Headers::new())), "Ok(UntilClose)");
+}
+
+fn io_cursor(text: str) -> BufReader<Cursor> {
+    BufReader::new(Cursor::from_str(text))
+}
+
+#[test]
+fn bodies_are_read_as_they_are_framed() {
+    let chunked = "4\r\nWiki\r\n6;ext=1\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\nTrailer: x\r\n\r\nnext";
+    let mut body = BodyReader::new(io_cursor(chunked), Framing::Chunked);
+    let all = read_body(&mut body, 1000).unwrap();
+    assert_eq(String::from_utf8(all.as_slice()).unwrap(), "Wikipedia in \r\n\r\nchunks.");
+    assert(body.is_done());
+    // what follows the body is left to read
+    let mut after = body.into_inner();
+    assert_eq(after.read_to_string().unwrap(), "next");
+    let mut fixed = BodyReader::new(io_cursor("hello world"), Framing::Length(5));
+    assert_eq(fixed.read_to_string().unwrap(), "hello");
+    let mut short = BodyReader::new(io_cursor("hel"), Framing::Length(5));
+    assert(short.read_to_string().is_err());
+    let mut big = BodyReader::new(io_cursor("123456"), Framing::UntilClose);
+    assert_eq(format("{}", read_body(&mut big, 4).err().unwrap()), "too large: a body of more than 4 bytes");
+    let mut bad = BodyReader::new(io_cursor("zz\r\n"), Framing::Chunked);
+    assert(bad.read_to_string().is_err());
+}
+
+#[test]
+fn chunks_dates_and_reasons_are_written() {
+    let mut out: Vec<u8> = Vec::new();
+    write_chunk(&mut out, "hello, chunks".bytes()).unwrap();
+    write_chunk(&mut out, "".bytes()).unwrap();
+    assert_eq(String::from_utf8(out.as_slice()).unwrap(), "d\r\nhello, chunks\r\n0\r\n\r\n");
+    assert_eq(format_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq(format_date(951782400), "Tue, 29 Feb 2000 00:00:00 GMT");
+    assert(reason_phrase(418).is_empty());
+    assert_eq(reason_phrase(503), "Service Unavailable");
+}

@@ -1,0 +1,866 @@
+//! Iterators: values that hand out a sequence one item at a time.
+//!
+//! An iterator does nothing until it is asked for an item. `map` and `filter` wrap one
+//! iterator in another, so a chain such as `v.iter().filter(..).map(..)` makes no list in
+//! between; `collect`, `fold`, `each` and `for` are what runs it. This file has the
+//! [Iterator] and [FromIterator] traits, the adapters their methods give ([Mapped],
+//! [Filtered], [Zipped], ...) and the iterators of views and maps ([SliceIter],
+//! [VecIntoIter], [MapIter]).
+
+/// A sequence handed out one item at a time. A type implements `next`; everything else
+/// comes with it.
+pub trait Iterator {
+    /// The type of what the iterator hands out.
+    type Item;
+
+    /// The next item, or `None` when there are no more.
+    fn next(&mut self) -> Option<Item>;
+
+    /// An iterator over what `f` makes of each item.
+    fn map<B>(self, f: |Item| -> B) -> Mapped<Self, Item, B> {
+        Mapped { inner: self, f }
+    }
+
+    /// An iterator over the items `keep` says yes to.
+    fn filter(self, keep: |&Item| -> bool) -> Filtered<Self, Item> {
+        Filtered { inner: self, keep }
+    }
+
+    /// An iterator over each item with its position, counted from zero.
+    fn enumerate(self) -> Enumerated<Self> {
+        Enumerated { inner: self, index: 0 }
+    }
+
+    /// Combine the items into one value: `f` is given the value so far and each item in turn.
+    fn fold<A>(mut self, start: A, f: |A, Item| -> A) -> A {
+        let mut value = start;
+        while let Some(item) = self.next() {
+            value = f(value, item);
+        }
+        value
+    }
+
+    /// Call `f` with each item.
+    fn each(mut self, f: |Item|) {
+        while let Some(item) = self.next() {
+            f(item);
+        }
+    }
+
+    /// The first item `test` says yes to.
+    fn find(mut self, test: |&Item| -> bool) -> Option<Item> {
+        while let Some(item) = self.next() {
+            if test(&item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    /// The position of the first item `test` says yes to, counted from zero.
+    fn position(mut self, test: |Item| -> bool) -> Option<usize> {
+        let mut index = 0;
+        while let Some(item) = self.next() {
+            if test(item) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Whether `test` says yes to any item. Stops at the first one.
+    fn any(mut self, test: |Item| -> bool) -> bool {
+        while let Some(item) = self.next() {
+            if test(item) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `test` says yes to every item. Stops at the first one it says no to.
+    fn all(mut self, test: |Item| -> bool) -> bool {
+        while let Some(item) = self.next() {
+            if !test(item) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// How many items there are.
+    fn count(mut self) -> usize {
+        let mut n = 0;
+        while let Some(_item) = self.next() {
+            n += 1;
+        }
+        n
+    }
+
+    /// An iterator over pairs of an item of this iterator and one of `other`, as long as
+    /// both have items.
+    fn zip<J: Iterator>(self, other: J) -> Zipped<Self, J> {
+        Zipped { a: self, b: other }
+    }
+
+    /// An iterator over the first `n` items at most.
+    fn take(self, n: usize) -> Taken<Self> {
+        Taken { inner: self, left: n }
+    }
+
+    /// An iterator over the items after the first `n`.
+    fn skip(self, n: usize) -> Skipped<Self> {
+        Skipped { inner: self, skip: n }
+    }
+
+    /// An iterator over the first item and then every `step`th one after it.
+    fn step_by(self, step: usize) -> SteppedBy<Self> {
+        assert(step > 0, "step_by needs a step of at least 1");
+        SteppedBy { inner: self, step, first: true }
+    }
+
+    /// An iterator over the items of this iterator, then those of `other`.
+    fn chain<J: Iterator<Item = Item>>(self, other: J) -> Chained<Self, J> {
+        Chained { a: self, b: other, first_done: false }
+    }
+
+    /// An iterator over the items of the iterators `f` makes of each item, one after another.
+    fn flat_map<J: Iterator>(self, f: |Item| -> J) -> FlatMapped<Self, Item, J> {
+        FlatMapped { inner: self, f, current: None }
+    }
+
+    /// An iterator over the items while `test` says yes; it stops at the first no.
+    fn take_while(self, test: |&Item| -> bool) -> TakenWhile<Self, Item> {
+        TakenWhile { inner: self, test, done: false }
+    }
+
+    /// An iterator that can look at its next item without taking it.
+    fn peekable(self) -> Peekable<Self, Item> {
+        Peekable { inner: self, peeked: None }
+    }
+
+    /// An iterator over the values `f` makes of the items it makes one of: `Some(value)`.
+    fn filter_map<B>(self, f: |Item| -> Option<B>) -> FilterMapped<Self, Item, B> {
+        FilterMapped { inner: self, f }
+    }
+
+    /// The items of the iterators this one hands out, one after another.
+    fn flatten(self) -> Flattened<Self, Item> {
+        Flattened { inner: self, current: None }
+    }
+
+    /// The items after the first one `test` says no to, that one included.
+    fn skip_while(self, test: |&Item| -> bool) -> SkippedWhile<Self, Item> {
+        SkippedWhile { inner: self, test, skipping: true }
+    }
+
+    /// The values `f` makes of the items, until it makes `None`.
+    fn map_while<B>(self, f: |Item| -> Option<B>) -> MappedWhile<Self, Item, B> {
+        MappedWhile { inner: self, f, done: false }
+    }
+
+    /// A running value: `f` is given the value so far and each item, changes the value, and
+    /// gives the next item, or `None` to stop.
+    fn scan<S, B>(self, start: S, f: |&mut S, Item| -> Option<B>) -> Scanned<Self, Item, S, B> {
+        Scanned { inner: self, state: start, f, done: false }
+    }
+
+    /// The items as they are, each shown to `f` first.
+    fn inspect(self, f: |&Item|) -> Inspected<Self, Item> {
+        Inspected { inner: self, f }
+    }
+
+    /// The items over and over again, from the start each time it runs out.
+    fn cycle(self) -> Cycled<Self> {
+        Cycled { start: self.clone(), current: self }
+    }
+
+    /// The items `test` says yes to and those it says no to.
+    fn partition(mut self, test: |&Item| -> bool) -> (Vec<Item>, Vec<Item>) {
+        let mut yes = Vec::new();
+        let mut no = Vec::new();
+        while let Some(item) = self.next() {
+            if test(&item) {
+                yes.push(item);
+            } else {
+                no.push(item);
+            }
+        }
+        (yes, no)
+    }
+
+    /// The items multiplied together; one when there are none.
+    fn product(self) -> Item
+        where
+        Item: Mul<Item, Output = Item> + One,
+    {
+        self.fold(one_of(), |a: Item, b: Item| a * b)
+    }
+
+    /// The last item.
+    fn last(mut self) -> Option<Item> {
+        let mut last = None;
+        while let Some(item) = self.next() {
+            last = Some(item);
+        }
+        last
+    }
+
+    /// The item at position `n`, counted from zero.
+    fn nth(mut self, n: usize) -> Option<Item> {
+        let mut i = 0;
+        while let Some(item) = self.next() {
+            if i == n {
+                return Some(item);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The least item by `<`; the first of equal ones.
+    fn min(mut self) -> Option<Item> {
+        let mut best = self.next()?;
+        while let Some(item) = self.next() {
+            if item < best {
+                best = item;
+            }
+        }
+        Some(best)
+    }
+
+    /// The greatest item by `<`; the last of equal ones.
+    fn max(mut self) -> Option<Item> {
+        let mut best = self.next()?;
+        while let Some(item) = self.next() {
+            if !(item < best) {
+                best = item;
+            }
+        }
+        Some(best)
+    }
+
+    /// The item for which `key` gives the least value; the first of equal ones.
+    fn min_by_key<K>(mut self, key: |&Item| -> K) -> Option<Item> {
+        let mut best = self.next()?;
+        let mut best_key = key(&best);
+        while let Some(item) = self.next() {
+            let k = key(&item);
+            if k < best_key {
+                best = item;
+                best_key = k;
+            }
+        }
+        Some(best)
+    }
+
+    /// The item for which `key` gives the greatest value; the last of equal ones.
+    fn max_by_key<K>(mut self, key: |&Item| -> K) -> Option<Item> {
+        let mut best = self.next()?;
+        let mut best_key = key(&best);
+        while let Some(item) = self.next() {
+            let k = key(&item);
+            if !(k < best_key) {
+                best = item;
+                best_key = k;
+            }
+        }
+        Some(best)
+    }
+
+    /// The least item by the order `compare` gives; the first of equal ones.
+    fn min_by(mut self, compare: |&Item, &Item| -> Ordering) -> Option<Item> {
+        let mut best = self.next()?;
+        while let Some(item) = self.next() {
+            if compare(&item, &best) == Ordering::Less {
+                best = item;
+            }
+        }
+        Some(best)
+    }
+
+    /// The greatest item by the order `compare` gives; the last of equal ones.
+    fn max_by(mut self, compare: |&Item, &Item| -> Ordering) -> Option<Item> {
+        let mut best = self.next()?;
+        while let Some(item) = self.next() {
+            if compare(&item, &best) != Ordering::Less {
+                best = item;
+            }
+        }
+        Some(best)
+    }
+
+    /// The items added up; zero when there are none.
+    fn sum(self) -> Item
+        where
+        Item: Add<Item, Output = Item> + Zero,
+    {
+        self.sum_from(zero_of())
+    }
+
+    /// The items added up with `+`, starting from `start`.
+    fn sum_from(mut self, start: Item) -> Item
+        where
+        Item: Add<Item, Output = Item>,
+    {
+        let mut total = start;
+        while let Some(item) = self.next() {
+            total = total + item;
+        }
+        total
+    }
+
+    /// The items, gathered into a collection: `let v: Vec<i32> = it.collect();`,
+    /// `it.collect::<Set<_>>()`. Any type with `FromIterator` will do.
+    fn collect<C: FromIterator<Item>>(self) -> C {
+        C::from_iter(self)
+    }
+}
+
+/// What `collect` can make: a `Vec`, a `Map` of pairs, a `Set`, a `String` of `char`s or
+/// `str`s, a `Deque`, a `Heap`. `Set::from_iter(items)` works too.
+pub trait FromIterator<A> {
+    /// The collection of every item of `items`, in the order they come. Takes `items` and
+    /// runs it to the end.
+    fn from_iter<I: Iterator<Item = A>>(items: I) -> Self;
+}
+
+/// What `Iterator::map` gives: the items of `inner`, each passed through `f`.
+pub struct Mapped<I, A, B> {
+    inner: I,
+    f: |A| -> B,
+}
+
+impl<I: Iterator<Item = A>, A, B> Iterator for Mapped<I, A, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        let item = self.inner.next()?;
+        Some((self.f)(item))
+    }
+}
+
+/// What `Iterator::zip` gives: pairs of an item of `a` and one of `b`.
+pub struct Zipped<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: Iterator, B: Iterator> Iterator for Zipped<A, B> {
+    type Item = (A::Item, B::Item);
+    fn next(&mut self) -> Option<(A::Item, B::Item)> {
+        let x = self.a.next()?;
+        let y = self.b.next()?;
+        Some((x, y))
+    }
+}
+
+/// What `Iterator::take` gives: at most `left` more items of `inner`.
+pub struct Taken<I> {
+    inner: I,
+    left: usize,
+}
+
+impl<I: Iterator> Iterator for Taken<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.inner.next()
+    }
+}
+
+/// What `Iterator::skip` gives: the items of `inner` after the first `skip`.
+pub struct Skipped<I> {
+    inner: I,
+    skip: usize,
+}
+
+impl<I: Iterator> Iterator for Skipped<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        while self.skip > 0 {
+            self.skip -= 1;
+            self.inner.next()?;
+        }
+        self.inner.next()
+    }
+}
+
+/// What `Iterator::step_by` gives: the first item of `inner` and every `step`th after it.
+pub struct SteppedBy<I> {
+    inner: I,
+    step: usize,
+    first: bool,
+}
+
+impl<I: Iterator> Iterator for SteppedBy<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        if self.first {
+            self.first = false;
+            return self.inner.next();
+        }
+        let mut i = 1;
+        while i < self.step {
+            self.inner.next()?;
+            i += 1;
+        }
+        self.inner.next()
+    }
+}
+
+/// What `Iterator::chain` gives: the items of `a`, then those of `b`.
+pub struct Chained<A, B> {
+    a: A,
+    b: B,
+    first_done: bool,
+}
+
+impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chained<A, B> {
+    type Item = A::Item;
+    fn next(&mut self) -> Option<A::Item> {
+        if !self.first_done {
+            match self.a.next() {
+                Some(item) => {
+                    return Some(item);
+                }
+                None => {
+                    self.first_done = true;
+                }
+            }
+        }
+        self.b.next()
+    }
+}
+
+/// What `Iterator::flat_map` gives: the items of each iterator `f` makes, in turn.
+pub struct FlatMapped<I, A, J> {
+    inner: I,
+    f: |A| -> J,
+    current: Option<J>,
+}
+
+impl<I: Iterator<Item = A>, A, J: Iterator> Iterator for FlatMapped<I, A, J> {
+    type Item = J::Item;
+    fn next(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(current) = &mut self.current {
+                if let Some(item) = current.next() {
+                    return Some(item);
+                }
+            }
+            let outer = self.inner.next()?;
+            self.current = Some((self.f)(outer));
+        }
+    }
+}
+
+/// What `Iterator::take_while` gives: the items of `inner` up to the first `test` says no to.
+pub struct TakenWhile<I, A> {
+    inner: I,
+    test: |&A| -> bool,
+    done: bool,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for TakenWhile<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        if self.done {
+            return None;
+        }
+        let item = self.inner.next()?;
+        if (self.test)(&item) {
+            Some(item)
+        } else {
+            self.done = true;
+            None
+        }
+    }
+}
+
+/// What `Iterator::peekable` gives: the items of `inner`, with `peek` to look ahead.
+pub struct Peekable<I, A> {
+    inner: I,
+    /// `Some` once `peek` has asked `inner`: what it said.
+    peeked: Option<Option<A>>,
+}
+
+impl<I: Iterator<Item = A>, A> Peekable<I, A> {
+    /// The next item, without taking it.
+    pub fn peek(&mut self) -> Option<&A> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.inner.next());
+        }
+        match &self.peeked {
+            Some(Some(item)) => Some(item),
+            _ => None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Peekable<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        match self.peeked.take() {
+            Some(item) => item,
+            None => self.inner.next(),
+        }
+    }
+}
+
+/// What `Iterator::filter` gives: the items of `inner` that `keep` says yes to.
+pub struct Filtered<I, A> {
+    inner: I,
+    keep: |&A| -> bool,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Filtered<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        loop {
+            let item = self.inner.next()?;
+            if (self.keep)(&item) {
+                return Some(item);
+            }
+        }
+    }
+}
+
+/// What `Iterator::enumerate` gives: the items of `inner`, each with its position.
+pub struct Enumerated<I> {
+    inner: I,
+    index: usize,
+}
+
+impl<I: Iterator> Iterator for Enumerated<I> {
+    type Item = (usize, I::Item);
+    fn next(&mut self) -> Option<(usize, I::Item)> {
+        let item = self.inner.next()?;
+        self.index += 1;
+        Some((self.index - 1, item))
+    }
+}
+
+/// The elements of a `Vec`, an array or a `[T]`, by reference. `Vec::iter` makes one.
+/// The references are only good while the elements stay where they are.
+pub struct SliceIter<T> {
+    at: *T,
+    left: usize,
+}
+
+impl<T> SliceIter<T> {
+    /// An iterator over the elements of a view: `SliceIter::over(array.as_slice())`.
+    pub fn over(view: [T]) -> SliceIter<T> {
+        SliceIter { at: view.ptr(), left: view.len() }
+    }
+}
+
+impl<T> SliceIter<T> {
+    /// The elements from the last to the first.
+    pub fn rev(self) -> SliceRevIter<T> {
+        SliceRevIter { start: self.at, left: self.left }
+    }
+}
+
+/// What `SliceIter::rev` gives: the elements of a view, last first, by reference.
+pub struct SliceRevIter<T> {
+    start: *T,
+    left: usize,
+}
+
+impl<T> Iterator for SliceRevIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        unchecked { Some(&*self.start.add(self.left)) }
+    }
+}
+
+impl<T> Iterator for SliceIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        unchecked {
+            let item = &*self.at;
+            self.at = self.at.add(1);
+            Some(item)
+        }
+    }
+}
+
+/// The elements of a `Vec` by mutable reference. `Vec::iter_mut` makes one.
+pub struct SliceIterMut<T> {
+    at: *T,
+    left: usize,
+}
+
+impl<T> Iterator for SliceIterMut<T> {
+    type Item = &mut T;
+    fn next(&mut self) -> Option<&mut T> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        unchecked {
+            let item = &mut *self.at;
+            self.at = self.at.add(1);
+            Some(item)
+        }
+    }
+}
+
+/// The elements of a `Vec` that was given up for them. `Vec::into_iter` makes one. What is
+/// not taken out by the time the iterator is dropped is dropped with it.
+pub struct VecIntoIter<T> {
+    buffer: *T,
+    at: usize,
+    len: usize,
+}
+
+impl<T> Iterator for VecIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.at == self.len {
+            return None;
+        }
+        self.at += 1;
+        Some(unchecked { self.buffer.add(self.at - 1).read() })
+    }
+}
+
+impl<T> Drop for VecIntoIter<T> {
+    fn drop(&mut self) {
+        while self.at < self.len {
+            unchecked {
+                self.buffer.add(self.at).read();
+            }
+            self.at += 1;
+        }
+        unchecked {
+            dealloc(self.buffer);
+        }
+    }
+}
+
+unchecked impl<T: Send> Send for VecIntoIter<T> {}
+
+/// The entries of a `Map`, each as a key and its value, both by reference. `Map::iter`
+/// makes one. The order is not the order of insertion.
+pub struct MapIter<K, V> {
+    keys: *K,
+    values: *V,
+    states: *u8,
+    at: usize,
+    cap: usize,
+}
+
+impl<K, V> Iterator for MapIter<K, V> {
+    type Item = (&K, &V);
+    fn next(&mut self) -> Option<(&K, &V)> {
+        while self.at < self.cap {
+            let i = self.at;
+            self.at += 1;
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    return Some((&*self.keys.add(i), &*self.values.add(i)));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The entries of a `Map`, each as a key by reference and its value by mutable reference.
+/// `Map::iter_mut` makes one.
+pub struct MapIterMut<K, V> {
+    keys: *K,
+    values: *V,
+    states: *u8,
+    at: usize,
+    cap: usize,
+}
+
+impl<K, V> Iterator for MapIterMut<K, V> {
+    type Item = (&K, &mut V);
+    fn next(&mut self) -> Option<(&K, &mut V)> {
+        while self.at < self.cap {
+            let i = self.at;
+            self.at += 1;
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    return Some((&*self.keys.add(i), &mut *self.values.add(i)));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The values of a `Map` by mutable reference. `Map::values_mut` makes one.
+pub struct MapValuesMut<K, V> {
+    inner: MapIterMut<K, V>,
+}
+
+impl<K, V> Iterator for MapValuesMut<K, V> {
+    type Item = &mut V;
+    fn next(&mut self) -> Option<&mut V> {
+        let (_key, value) = self.inner.next()?;
+        Some(value)
+    }
+}
+
+/// What `Iterator::filter_map` gives.
+pub struct FilterMapped<I, A, B> {
+    inner: I,
+    f: |A| -> Option<B>,
+}
+
+impl<I: Iterator<Item = A>, A, B> Iterator for FilterMapped<I, A, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        loop {
+            let item = self.inner.next()?;
+            if let Some(value) = (self.f)(item) {
+                return Some(value);
+            }
+        }
+    }
+}
+
+/// What `Iterator::flatten` gives.
+pub struct Flattened<I, J> {
+    inner: I,
+    current: Option<J>,
+}
+
+impl<I: Iterator<Item = J>, J: Iterator> Iterator for Flattened<I, J> {
+    type Item = J::Item;
+    fn next(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(current) = &mut self.current {
+                if let Some(item) = current.next() {
+                    return Some(item);
+                }
+            }
+            self.current = Some(self.inner.next()?);
+        }
+    }
+}
+
+/// What `Iterator::skip_while` gives.
+pub struct SkippedWhile<I, A> {
+    inner: I,
+    test: |&A| -> bool,
+    skipping: bool,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for SkippedWhile<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        loop {
+            let item = self.inner.next()?;
+            if self.skipping && (self.test)(&item) {
+                continue;
+            }
+            self.skipping = false;
+            return Some(item);
+        }
+    }
+}
+
+/// What `Iterator::map_while` gives.
+pub struct MappedWhile<I, A, B> {
+    inner: I,
+    f: |A| -> Option<B>,
+    done: bool,
+}
+
+impl<I: Iterator<Item = A>, A, B> Iterator for MappedWhile<I, A, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        if self.done {
+            return None;
+        }
+        let item = self.inner.next()?;
+        let value = (self.f)(item);
+        if value.is_none() {
+            self.done = true;
+        }
+        value
+    }
+}
+
+/// What `Iterator::scan` gives.
+pub struct Scanned<I, A, S, B> {
+    inner: I,
+    state: S,
+    f: |&mut S, A| -> Option<B>,
+    done: bool,
+}
+
+impl<I: Iterator<Item = A>, A, S, B> Iterator for Scanned<I, A, S, B> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> {
+        if self.done {
+            return None;
+        }
+        let item = self.inner.next()?;
+        let value = (self.f)(&mut self.state, item);
+        if value.is_none() {
+            self.done = true;
+        }
+        value
+    }
+}
+
+/// What `Iterator::inspect` gives.
+pub struct Inspected<I, A> {
+    inner: I,
+    f: |&A|,
+}
+
+impl<I: Iterator<Item = A>, A> Iterator for Inspected<I, A> {
+    type Item = A;
+    fn next(&mut self) -> Option<A> {
+        let item = self.inner.next()?;
+        (self.f)(&item);
+        Some(item)
+    }
+}
+
+/// What `Iterator::cycle` gives.
+pub struct Cycled<I> {
+    start: I,
+    current: I,
+}
+
+impl<I: Iterator> Iterator for Cycled<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        if let Some(item) = self.current.next() {
+            return Some(item);
+        }
+        self.current = self.start.clone();
+        self.current.next()
+    }
+}
+
+/// The pairs an iterator hands out, as two lists: the first of each, and the second.
+pub fn unzip<I: Iterator<Item = (A, B)>, A, B>(mut items: I) -> (Vec<A>, Vec<B>) {
+    let mut firsts = Vec::new();
+    let mut seconds = Vec::new();
+    while let Some((a, b)) = items.next() {
+        firsts.push(a);
+        seconds.push(b);
+    }
+    (firsts, seconds)
+}

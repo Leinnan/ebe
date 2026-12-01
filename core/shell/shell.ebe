@@ -1,0 +1,147 @@
+//! Shell words: splitting a command line as a POSIX shell does, and quoting arguments so
+//! that a shell reads them back as they are.
+//!
+//! [split] turns a line into words by the quoting rules of `sh`, [quote] writes one
+//! argument so that a shell reads it back unchanged, and [join] does that for a whole
+//! command line. Nothing is ever expanded or run: `$HOME`, `*` and `~` stay as they are.
+//!
+//! No shell is needed to start a program: [core::process::Command] passes each argument to
+//! it as it is, and [core::process::Command::from_line] splits a line with [split] first.
+//! Quote only text that a shell will really read, such as a line written into a script or
+//! shown to a person to copy. The rules are those of POSIX shells, not of `cmd.exe` or
+//! PowerShell on Windows.
+
+use core::io::{Error, ErrorKind};
+
+/// The words of `line`, as `sh` splits them before running a command: spaces separate
+/// words, `'...'` keeps everything in it as it is, `"..."` keeps everything but `\"`, `\\`,
+/// `` \` `` and `\$`, a backslash outside quotes keeps the next character, and a `#` that
+/// starts a word starts a comment. Nothing is expanded: `$HOME` and `*` stay as they are.
+///
+/// ```
+/// shell::split("grep -n 'two words' \"a \\\"b\\\"\" # comment")
+/// // ["grep", "-n", "two words", "a \"b\""]
+/// ```
+///
+/// A quote that is not closed is `ErrorKind::InvalidInput`.
+pub fn split(line: str) -> Result<Vec<String>, Error> {
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if in_word {
+                words.push(word);
+                word = String::new();
+                in_word = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' && !in_word {
+            // a comment, to the end of the line
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        in_word = true;
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                if chars[i + 1] != '\n' {
+                    word.push_char(chars[i + 1]);
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                word.push_char(chars[i]);
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Err(Error::new(ErrorKind::InvalidInput, "a ' that is not closed"));
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    let next = chars[i + 1];
+                    if next == '"' || next == '\\' || next == '$' || next == '`' {
+                        word.push_char(next);
+                        i += 2;
+                        continue;
+                    }
+                    if next == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                }
+                word.push_char(chars[i]);
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Err(Error::new(ErrorKind::InvalidInput, "a \" that is not closed"));
+            }
+            i += 1;
+            continue;
+        }
+        word.push_char(c);
+        i += 1;
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// `arg` written so that a shell reads it back as it is: as it is when it has only letters,
+/// digits and `_ @ % + = : , . / -`, in single quotes otherwise.
+///
+/// ```
+/// shell::quote("notes.txt")        // notes.txt
+/// shell::quote("my file")          // 'my file'
+/// shell::quote("it's")             // 'it'\''s'
+/// ```
+pub fn quote(arg: str) -> String {
+    if arg.is_empty() {
+        return String::from("''");
+    }
+    let mut plain = true;
+    for c in arg.chars() {
+        let safe = c.is_alphanumeric() && (c as u32) < 128;
+        if !safe && c != '_' && c != '@' && c != '%' && c != '+' && c != '=' && c != ':' && c != ',' && c != '.' && c != '/' && c != '-' {
+            plain = false;
+        }
+    }
+    if plain {
+        return String::from(arg);
+    }
+    let mut out = String::from("'");
+    out.push_str(arg.replace("'", "'\\''").as_str());
+    out.push_str("'");
+    out
+}
+
+/// The words quoted and joined with spaces: a command line that `split` and a shell read
+/// back as the same words.
+pub fn join(args: [str]) -> String {
+    let mut out = String::new();
+    for arg in args {
+        if !out.is_empty() {
+            out.push_str(" ");
+        }
+        out.push_str(quote(arg).as_str());
+    }
+    out
+}

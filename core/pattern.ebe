@@ -1,0 +1,348 @@
+//! What the searching methods of `str` look for ([Pattern][core::Pattern]: a `str` or a
+//! `char`), and the iterators its splitting methods give: [Chars], [Split], [Lines],
+//! [SplitWhitespace] and the rest. Each iterator hands out views of the text it came from.
+
+/// What `find`, `contains`, `split`, `starts_with`, `trim_matches` and the like look for in a
+/// `str`: a `str` or a `char`.
+pub trait Pattern {
+    /// The first match that starts at or after `from`: where it starts and where it ends.
+    fn next_in(&self, text: str, from: usize) -> Option<(usize, usize)>;
+    /// The last match that ends at or before `end`.
+    fn prev_in(&self, text: str, end: usize) -> Option<(usize, usize)>;
+    /// How long the match at the start of `text` is, when there is one there.
+    fn prefix_of(&self, text: str) -> Option<usize>;
+    /// How long the match at the end of `text` is, when there is one there.
+    fn suffix_of(&self, text: str) -> Option<usize>;
+}
+
+impl Pattern for str {
+    fn next_in(&self, text: str, from: usize) -> Option<(usize, usize)> {
+        let needle = *self;
+        if from > text.len() || needle.len() > text.len() - from {
+            return None;
+        }
+        let last = text.len() - needle.len();
+        let mut i = from;
+        while i <= last {
+            if text.matches_at(i, needle) {
+                return Some((i, i + needle.len()));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn prev_in(&self, text: str, end: usize) -> Option<(usize, usize)> {
+        let needle = *self;
+        if end > text.len() || needle.len() > end {
+            return None;
+        }
+        let mut i = end - needle.len();
+        loop {
+            if text.matches_at(i, needle) {
+                return Some((i, i + needle.len()));
+            }
+            if i == 0 {
+                return None;
+            }
+            i -= 1;
+        }
+    }
+
+    fn prefix_of(&self, text: str) -> Option<usize> {
+        let needle = *self;
+        if needle.len() <= text.len() && text.matches_at(0, needle) { Some(needle.len()) } else { None }
+    }
+
+    fn suffix_of(&self, text: str) -> Option<usize> {
+        let needle = *self;
+        if needle.len() <= text.len() && text.matches_at(text.len() - needle.len(), needle) {
+            Some(needle.len())
+        } else {
+            None
+        }
+    }
+}
+
+impl Pattern for char {
+    fn next_in(&self, text: str, from: usize) -> Option<(usize, usize)> {
+        let (bytes, n) = utf8_of(*self);
+        let needle = unchecked { str_from_raw(bytes.as_slice().ptr(), n) };
+        needle.next_in(text, from)
+    }
+
+    fn prev_in(&self, text: str, end: usize) -> Option<(usize, usize)> {
+        let (bytes, n) = utf8_of(*self);
+        let needle = unchecked { str_from_raw(bytes.as_slice().ptr(), n) };
+        needle.prev_in(text, end)
+    }
+
+    fn prefix_of(&self, text: str) -> Option<usize> {
+        let (bytes, n) = utf8_of(*self);
+        let needle = unchecked { str_from_raw(bytes.as_slice().ptr(), n) };
+        needle.prefix_of(text)
+    }
+
+    fn suffix_of(&self, text: str) -> Option<usize> {
+        let (bytes, n) = utf8_of(*self);
+        let needle = unchecked { str_from_raw(bytes.as_slice().ptr(), n) };
+        needle.suffix_of(text)
+    }
+}
+
+/// The UTF-8 bytes of `c`, and how many of the four there are.
+fn utf8_of(c: char) -> ([u8; 4], usize) {
+    let code = c as u32;
+    if code < 0x80 {
+        ([code as u8, 0, 0, 0], 1)
+    } else if code < 0x800 {
+        ([(0xC0 | (code >> 6)) as u8, (0x80 | (code & 0x3F)) as u8, 0, 0], 2)
+    } else if code < 0x10000 {
+        ([(0xE0 | (code >> 12)) as u8, (0x80 | ((code >> 6) & 0x3F)) as u8, (0x80 | (code & 0x3F)) as u8, 0], 3)
+    } else {
+        (
+            [
+                (0xF0 | (code >> 18)) as u8,
+                (0x80 | ((code >> 12) & 0x3F)) as u8,
+                (0x80 | ((code >> 6) & 0x3F)) as u8,
+                (0x80 | (code & 0x3F)) as u8,
+            ],
+            4,
+        )
+    }
+}
+
+/// The character that starts at byte `at` of `bytes`, and how many bytes it takes. Bytes
+/// that are not UTF-8 decode to U+FFFD, one at a time.
+fn decode_at(bytes: [u8], at: usize) -> (char, usize) {
+    let (width, valid) = utf8_sequence(bytes, at);
+    if !valid {
+        return (char_from(0xFFFD), width);
+    }
+    let lead = bytes[at] as u32;
+    let code = match width {
+        1 => lead,
+        2 => ((lead & 0x1F) << 6) | ((bytes[at + 1] as u32) & 0x3F),
+        3 => ((lead & 0x0F) << 12) | (((bytes[at + 1] as u32) & 0x3F) << 6) | ((bytes[at + 2] as u32) & 0x3F),
+        _ => {
+            ((lead & 0x07) << 18) | (((bytes[at + 1] as u32) & 0x3F) << 12) | (((bytes[at + 2] as u32) & 0x3F) << 6)
+                | ((bytes[at + 3] as u32) & 0x3F)
+        }
+    };
+    (char_from(code), width)
+}
+
+/// The character that ends just before byte `end` of `bytes`, and where it starts.
+fn decode_before(bytes: [u8], end: usize) -> (char, usize) {
+    let mut start = end - 1;
+    while start > 0 && end - start < 4 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let (c, width) = decode_at(bytes, start);
+    if start + width == end { (c, start) } else { (char_from(0xFFFD), end - 1) }
+}
+
+/// What `str::chars` gives: the characters of the text, one at a time.
+pub struct Chars {
+    text: str,
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Chars {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        if self.at >= self.end {
+            return None;
+        }
+        let (c, width) = decode_at(self.text.bytes(), self.at);
+        self.at += width;
+        Some(c)
+    }
+}
+
+impl Chars {
+    /// The characters from the last to the first.
+    pub fn rev(self) -> CharsRev {
+        CharsRev { text: self.text, start: self.at, end: self.end }
+    }
+
+    /// The text that is left.
+    pub fn rest(&self) -> str {
+        unchecked { str_from_raw(self.text.ptr().add(self.at), self.end - self.at) }
+    }
+}
+
+/// What `Chars::rev` gives: the characters from the last to the first.
+pub struct CharsRev {
+    text: str,
+    start: usize,
+    end: usize,
+}
+
+impl Iterator for CharsRev {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        if self.end <= self.start {
+            return None;
+        }
+        let (c, at) = decode_before(self.text.bytes(), self.end);
+        self.end = if at < self.start { self.start } else { at };
+        Some(c)
+    }
+}
+
+/// What `str::char_indices` gives: each character with the byte offset it starts at.
+pub struct CharIndices {
+    text: str,
+    at: usize,
+}
+
+impl Iterator for CharIndices {
+    type Item = (usize, char);
+    fn next(&mut self) -> Option<(usize, char)> {
+        if self.at >= self.text.len() {
+            return None;
+        }
+        let start = self.at;
+        let (c, width) = decode_at(self.text.bytes(), start);
+        self.at += width;
+        Some((start, c))
+    }
+}
+
+/// What `str::split` gives: the pieces between the matches of a pattern.
+pub struct Split<P> {
+    rest: str,
+    sep: P,
+    done: bool,
+}
+
+impl<P: Pattern> Iterator for Split<P> {
+    type Item = str;
+    fn next(&mut self) -> Option<str> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        match self.sep.next_in(rest, 0) {
+            Some((start, end)) if end > start => {
+                self.rest = rest.slice(end, rest.len());
+                Some(rest.slice(0, start))
+            }
+            _ => {
+                self.done = true;
+                Some(rest)
+            }
+        }
+    }
+}
+
+/// What `str::splitn` gives: at most `n` pieces, the last one the rest of the text.
+pub struct SplitN<P> {
+    rest: str,
+    sep: P,
+    left: usize,
+}
+
+impl<P: Pattern> Iterator for SplitN<P> {
+    type Item = str;
+    fn next(&mut self) -> Option<str> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let rest = self.rest;
+        if self.left > 0 {
+            match self.sep.next_in(rest, 0) {
+                Some((start, end)) if end > start => {
+                    self.rest = rest.slice(end, rest.len());
+                    return Some(rest.slice(0, start));
+                }
+                _ => {}
+            }
+        }
+        self.left = 0;
+        Some(rest)
+    }
+}
+
+/// What `str::rsplit` gives: the pieces between the matches of a pattern, from the last.
+pub struct RSplit<P> {
+    rest: str,
+    sep: P,
+    done: bool,
+}
+
+impl<P: Pattern> Iterator for RSplit<P> {
+    type Item = str;
+    fn next(&mut self) -> Option<str> {
+        if self.done {
+            return None;
+        }
+        let rest = self.rest;
+        match self.sep.prev_in(rest, rest.len()) {
+            Some((start, end)) if end > start => {
+                self.rest = rest.slice(0, start);
+                Some(rest.slice(end, rest.len()))
+            }
+            _ => {
+                self.done = true;
+                Some(rest)
+            }
+        }
+    }
+}
+
+/// What `str::lines` gives: the lines of the text, without `\n` or `\r\n`.
+pub struct Lines {
+    rest: str,
+}
+
+impl Iterator for Lines {
+    type Item = str;
+    fn next(&mut self) -> Option<str> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let line = match rest.find('\n') {
+            Some(at) => {
+                self.rest = rest.slice(at + 1, rest.len());
+                rest.slice(0, at)
+            }
+            None => {
+                self.rest = rest.slice(rest.len(), rest.len());
+                rest
+            }
+        };
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+}
+
+/// What `str::split_whitespace` gives: the words of the text.
+pub struct SplitWhitespace {
+    rest: str,
+}
+
+impl Iterator for SplitWhitespace {
+    type Item = str;
+    fn next(&mut self) -> Option<str> {
+        let text = self.rest;
+        let bytes = text.bytes();
+        let mut start = 0;
+        while start < bytes.len() && is_space(bytes[start]) {
+            start += 1;
+        }
+        if start == bytes.len() {
+            self.rest = text.slice(start, start);
+            return None;
+        }
+        let mut end = start;
+        while end < bytes.len() && !is_space(bytes[end]) {
+            end += 1;
+        }
+        self.rest = text.slice(end, text.len());
+        Some(text.slice(start, end))
+    }
+}

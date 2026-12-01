@@ -1,0 +1,423 @@
+//! What the rest of `core` needs from the operating system below files and sockets: the
+//! code of the last failed call ([errno]), owned descriptors ([Fd]), the error codes
+//! (`ENOENT`, `EAGAIN`, ...) and C strings ([cstring], [c_bytes]).
+//!
+//! Most programs use [core::io], [core::fs] and [core::net] instead, which are built on
+//! this package and turn its codes into a [core::io::Error]; this is for code that calls
+//! the system itself through `extern "C"`. Failures here are the bare `i32` code.
+//!
+//! Error codes keep the names and numbers of Unix on every system: on Windows they are
+//! numbered as on Linux, and the system's own errors are translated to them, so code
+//! shared between systems can compare them. An `Fd` on Windows holds a handle or a socket
+//! in the same 32 bits, and has a few extra methods, such as `handle` and `is_socket`.
+
+extern "C" {
+    fn strlen(s: *u8) -> usize;
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn read(fd: i32, buffer: *u8, count: usize) -> isize;
+    fn write(fd: i32, bytes: *u8, count: usize) -> isize;
+}
+
+#[cfg(os = "macos")]
+extern "C" {
+    #[link_name("__error")]
+    fn errno_location() -> *i32;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    #[link_name("__errno_location")]
+    fn errno_location() -> *i32;
+}
+
+/// The error code of the last call into the system that failed, on this thread.
+#[cfg(family = "unix")]
+pub fn errno() -> i32 {
+    unchecked { errno_location().read() }
+}
+
+/// Set the error code, for calls that only report a failure through it.
+#[cfg(family = "unix")]
+pub fn set_errno(code: i32) {
+    unchecked {
+        errno_location().write(code);
+    }
+}
+
+// Error codes. The first ones are the same on every system Ebe runs on.
+
+/// Operation not permitted: the caller lacks the privilege.
+pub const EPERM: i32 = 1;
+/// No such file or directory.
+pub const ENOENT: i32 = 2;
+/// A signal interrupted the call before it finished.
+pub const EINTR: i32 = 4;
+/// Input/output error.
+pub const EIO: i32 = 5;
+/// Not an open descriptor, or not open for what was asked.
+pub const EBADF: i32 = 9;
+/// Permission denied.
+pub const EACCES: i32 = 13;
+/// The file exists already.
+pub const EEXIST: i32 = 17;
+/// A part of the path is not a directory.
+pub const ENOTDIR: i32 = 20;
+/// The path is a directory.
+pub const EISDIR: i32 = 21;
+/// An argument is invalid.
+pub const EINVAL: i32 = 22;
+/// No space left on the device.
+pub const ENOSPC: i32 = 28;
+/// The other end of the pipe or socket is closed.
+pub const EPIPE: i32 = 32;
+/// The result does not fit.
+pub const ERANGE: i32 = 34;
+
+/// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
+#[cfg(os = "macos")]
+pub const EAGAIN: i32 = 35;
+/// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
+#[cfg(os = "linux")]
+pub const EAGAIN: i32 = 11;
+/// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
+#[cfg(os = "windows")]
+pub const EAGAIN: i32 = 11;
+
+/// A nonblocking connect has started and not finished yet. Numbered per system.
+#[cfg(os = "macos")]
+pub const EINPROGRESS: i32 = 36;
+/// A nonblocking connect has started and not finished yet. Numbered per system.
+#[cfg(os = "linux")]
+pub const EINPROGRESS: i32 = 115;
+/// A nonblocking connect has started and not finished yet. Numbered per system.
+#[cfg(os = "windows")]
+pub const EINPROGRESS: i32 = 115;
+
+/// The address is in use already. Numbered per system.
+#[cfg(os = "macos")]
+pub const EADDRINUSE: i32 = 48;
+/// The address is in use already. Numbered per system.
+#[cfg(os = "linux")]
+pub const EADDRINUSE: i32 = 98;
+/// The address is in use already. Numbered per system.
+#[cfg(os = "windows")]
+pub const EADDRINUSE: i32 = 98;
+
+/// The address is not one of this machine's. Numbered per system.
+#[cfg(os = "macos")]
+pub const EADDRNOTAVAIL: i32 = 49;
+/// The address is not one of this machine's. Numbered per system.
+#[cfg(os = "linux")]
+pub const EADDRNOTAVAIL: i32 = 99;
+/// The address is not one of this machine's. Numbered per system.
+#[cfg(os = "windows")]
+pub const EADDRNOTAVAIL: i32 = 99;
+
+/// No route to the network. Numbered per system.
+#[cfg(os = "macos")]
+pub const ENETUNREACH: i32 = 51;
+/// No route to the network. Numbered per system.
+#[cfg(os = "linux")]
+pub const ENETUNREACH: i32 = 101;
+/// No route to the network. Numbered per system.
+#[cfg(os = "windows")]
+pub const ENETUNREACH: i32 = 101;
+
+/// The connection was aborted on this side. Numbered per system.
+#[cfg(os = "macos")]
+pub const ECONNABORTED: i32 = 53;
+/// The connection was aborted on this side. Numbered per system.
+#[cfg(os = "linux")]
+pub const ECONNABORTED: i32 = 103;
+/// The connection was aborted on this side. Numbered per system.
+#[cfg(os = "windows")]
+pub const ECONNABORTED: i32 = 103;
+
+/// The other side reset the connection. Numbered per system.
+#[cfg(os = "macos")]
+pub const ECONNRESET: i32 = 54;
+/// The other side reset the connection. Numbered per system.
+#[cfg(os = "linux")]
+pub const ECONNRESET: i32 = 104;
+/// The other side reset the connection. Numbered per system.
+#[cfg(os = "windows")]
+pub const ECONNRESET: i32 = 104;
+
+/// The socket is not connected. Numbered per system.
+#[cfg(os = "macos")]
+pub const ENOTCONN: i32 = 57;
+/// The socket is not connected. Numbered per system.
+#[cfg(os = "linux")]
+pub const ENOTCONN: i32 = 107;
+/// The socket is not connected. Numbered per system.
+#[cfg(os = "windows")]
+pub const ENOTCONN: i32 = 107;
+
+/// The operation timed out. Numbered per system.
+#[cfg(os = "macos")]
+pub const ETIMEDOUT: i32 = 60;
+/// The operation timed out. Numbered per system.
+#[cfg(os = "linux")]
+pub const ETIMEDOUT: i32 = 110;
+/// The operation timed out. Numbered per system.
+#[cfg(os = "windows")]
+pub const ETIMEDOUT: i32 = 110;
+
+/// Nothing listens at the address. Numbered per system.
+#[cfg(os = "macos")]
+pub const ECONNREFUSED: i32 = 61;
+/// Nothing listens at the address. Numbered per system.
+#[cfg(os = "linux")]
+pub const ECONNREFUSED: i32 = 111;
+/// Nothing listens at the address. Numbered per system.
+#[cfg(os = "windows")]
+pub const ECONNREFUSED: i32 = 111;
+
+/// No route to the host. Numbered per system.
+#[cfg(os = "macos")]
+pub const EHOSTUNREACH: i32 = 65;
+/// No route to the host. Numbered per system.
+#[cfg(os = "linux")]
+pub const EHOSTUNREACH: i32 = 113;
+/// No route to the host. Numbered per system.
+#[cfg(os = "windows")]
+pub const EHOSTUNREACH: i32 = 113;
+
+/// The directory is not empty. Numbered per system.
+#[cfg(os = "macos")]
+pub const ENOTEMPTY: i32 = 66;
+/// The directory is not empty. Numbered per system.
+#[cfg(os = "linux")]
+pub const ENOTEMPTY: i32 = 39;
+/// The directory is not empty. Numbered per system.
+#[cfg(os = "windows")]
+pub const ENOTEMPTY: i32 = 39;
+
+/// The descriptor is not a terminal.
+pub const ENOTTY: i32 = 25;
+/// Out of memory.
+pub const ENOMEM: i32 = 12;
+/// The two paths are on different file systems.
+pub const EXDEV: i32 = 18;
+/// The process has too many descriptors open.
+pub const EMFILE: i32 = 24;
+
+/// The operation is not supported. Numbered per system.
+#[cfg(os = "macos")]
+pub const EOPNOTSUPP: i32 = 102;
+/// The operation is not supported. Numbered per system.
+#[cfg(os = "linux")]
+pub const EOPNOTSUPP: i32 = 95;
+/// The operation is not supported. Numbered per system.
+#[cfg(os = "windows")]
+pub const EOPNOTSUPP: i32 = 95;
+
+// Codes only Windows needs a name for here: its errors are translated to these.
+/// The name is too long. Windows only.
+#[cfg(os = "windows")]
+pub const ENAMETOOLONG: i32 = 36;
+/// Too many symbolic links in the path. Windows only.
+#[cfg(os = "windows")]
+pub const ELOOP: i32 = 40;
+/// The message is too long for the socket. Windows only.
+#[cfg(os = "windows")]
+pub const EMSGSIZE: i32 = 90;
+/// The address family is not supported. Windows only.
+#[cfg(os = "windows")]
+pub const EAFNOSUPPORT: i32 = 97;
+/// The network is down. Windows only.
+#[cfg(os = "windows")]
+pub const ENETDOWN: i32 = 100;
+/// The network dropped the connection. Windows only.
+#[cfg(os = "windows")]
+pub const ENETRESET: i32 = 102;
+/// The socket is connected already. Windows only.
+#[cfg(os = "windows")]
+pub const EISCONN: i32 = 106;
+/// A nonblocking connect is in progress already. Windows only.
+#[cfg(os = "windows")]
+pub const EALREADY: i32 = 114;
+
+#[cfg(family = "unix")]
+const F_GETFD: i32 = 1;
+#[cfg(family = "unix")]
+const F_SETFD: i32 = 2;
+#[cfg(family = "unix")]
+const F_GETFL: i32 = 3;
+#[cfg(family = "unix")]
+const F_SETFL: i32 = 4;
+#[cfg(family = "unix")]
+const FD_CLOEXEC: i32 = 1;
+
+#[cfg(os = "macos")]
+const O_NONBLOCK: i32 = 4;
+#[cfg(os = "linux")]
+const O_NONBLOCK: i32 = 2048;
+
+#[cfg(os = "macos")]
+const F_DUPFD_CLOEXEC: i32 = 67;
+#[cfg(os = "linux")]
+const F_DUPFD_CLOEXEC: i32 = 1030;
+
+/// Turn a flag of a descriptor's status (`F_GETFL`) or of the descriptor (`F_GETFD`) on or
+/// off.
+#[cfg(family = "unix")]
+fn set_flag(fd: i32, get: i32, set: i32, flag: i32, on: bool) -> Result<(), i32> {
+    let flags = unchecked { fcntl(fd, get) };
+    if flags < 0 {
+        return Err(errno());
+    }
+    let wanted = if on { flags | flag } else { flags & !flag };
+    if wanted != flags && unchecked { fcntl(fd, set, wanted) } < 0 {
+        return Err(errno());
+    }
+    Ok(())
+}
+
+/// `text` with a NUL byte after it, for a C function that takes a `char *`; `None` when
+/// `text` has a NUL byte in it already, which C would take for its end.
+pub fn cstring(text: str) -> Option<String> {
+    if text.contains("\0") {
+        return None;
+    }
+    let mut owned = String::with_capacity(text.len() + 1);
+    owned.push_str(text);
+    owned.push_byte(0);
+    Some(owned)
+}
+
+/// The bytes of a C string up to its NUL.
+pub unchecked fn c_bytes(text: *u8) -> [u8] {
+    slice_from_raw(text, strlen(text))
+}
+
+/// A descriptor of the operating system that this value owns: a file, a socket, a pipe.
+/// It is closed when the value is dropped.
+#[cfg(family = "unix")]
+pub struct Fd {
+    raw: i32,
+}
+
+#[cfg(family = "unix")]
+impl Fd {
+    /// Own a descriptor that the system handed out. Nothing else may close it.
+    pub fn from_raw(raw: i32) -> Fd {
+        Fd { raw }
+    }
+
+    /// The number the system knows the descriptor by.
+    pub fn raw(&self) -> i32 {
+        self.raw
+    }
+
+    /// Give up ownership: the descriptor stays open and is the caller's to close.
+    pub fn into_raw(self) -> i32 {
+        let mut fd = self;
+        let raw = fd.raw;
+        fd.raw = -1;
+        raw
+    }
+
+    /// A second descriptor for the same file or socket, which programs this one starts
+    /// do not inherit. The result is the error code.
+    pub fn try_clone(&self) -> Result<Fd, i32> {
+        let copy = unchecked { fcntl(self.raw, F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(errno());
+        }
+        Ok(Fd { raw: copy })
+    }
+
+    /// Whether a read or write that cannot be done right away fails with `EAGAIN` instead
+    /// of waiting.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), i32> {
+        set_flag(self.raw, F_GETFL, F_SETFL, O_NONBLOCK, on)
+    }
+
+    /// Whether the descriptor is nonblocking, as `set_nonblocking` leaves it.
+    pub fn is_nonblocking(&self) -> bool {
+        let flags = unchecked { fcntl(self.raw, F_GETFL) };
+        flags >= 0 && flags & O_NONBLOCK != 0
+    }
+
+    /// Whether programs this one starts lose the descriptor. `core` sets this on every
+    /// descriptor it makes.
+    pub fn set_cloexec(&self, on: bool) -> Result<(), i32> {
+        set_flag(self.raw, F_GETFD, F_SETFD, FD_CLOEXEC, on)
+    }
+
+    /// Read into `buffer`, trying again when a signal interrupts the call. Zero is the
+    /// end; an error is the system's code.
+    pub fn read(&self, buffer: [mut u8]) -> Result<usize, i32> {
+        if buffer.len() == 0 {
+            return Ok(0);
+        }
+        loop {
+            let count = unchecked { read(self.raw, buffer.ptr(), buffer.len()) };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let code = errno();
+            if code != EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    /// Write some of `bytes`, trying again when a signal interrupts the call. The result
+    /// is how many were written.
+    pub fn write(&self, bytes: [u8]) -> Result<usize, i32> {
+        if bytes.len() == 0 {
+            return Ok(0);
+        }
+        loop {
+            let count = unchecked { write(self.raw, bytes.ptr(), bytes.len()) };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let code = errno();
+            if code != EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    /// Write all of `bytes`.
+    pub fn write_all(&self, bytes: [u8]) -> Result<(), i32> {
+        let mut done = 0;
+        while done < bytes.len() {
+            let count = self.write(bytes[done..bytes.len()])?;
+            if count == 0 {
+                return Err(EIO);
+            }
+            done += count;
+        }
+        Ok(())
+    }
+
+    /// Close the descriptor now and say whether the system reported an error, which for a
+    /// file can be a write that failed late.
+    pub fn close(self) -> Result<(), i32> {
+        let raw = self.into_raw();
+        if unchecked { close(raw) } != 0 {
+            return Err(errno());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(family = "unix")]
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.raw >= 0 {
+            unchecked {
+                close(self.raw);
+            }
+        }
+    }
+}

@@ -1,0 +1,95 @@
+//! Memory on top of the C allocator: [alloc], [grow] and [dealloc] for unchecked code that
+//! manages room for values itself, as `Vec` does; [swap] and [replace], which move values
+//! in and out of places safely; and [SendPtr], a raw pointer allowed to cross threads.
+
+extern "C" {
+    fn malloc(size: usize) -> *u8;
+    fn realloc(ptr: *u8, size: usize) -> *u8;
+    fn free(ptr: *u8);
+    fn memcpy(dst: *u8, src: *u8, n: usize) -> *u8;
+    fn memmove(dst: *u8, src: *u8, n: usize) -> *u8;
+    fn memcmp(a: *u8, b: *u8, n: usize) -> i32;
+    fn abort() -> !;
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn write(fd: i32, buf: *u8, n: usize) -> isize;
+}
+
+/// Size in bytes of `count` values of type `T`. Panics rather than wrap around: a wrapped
+/// size would allocate less room than the caller goes on to use.
+fn array_bytes<T>(count: usize) -> usize {
+    let size = size_of::<T>();
+    if size != 0 && count > isize::MAX as usize / size {
+        panic("capacity overflow");
+    }
+    count * size
+}
+
+/// Allocate uninitialised room for `count` values of type `T`.
+pub unchecked fn alloc<T>(count: usize) -> *T {
+    let bytes = array_bytes::<T>(count);
+    if bytes == 0 {
+        return null::<T>();
+    }
+    let p = malloc(bytes);
+    if p.is_null() {
+        panic("out of memory");
+    }
+    p as *T
+}
+
+/// Resize an allocation made by `alloc` to hold `count` values.
+pub unchecked fn grow<T>(ptr: *T, count: usize) -> *T {
+    let bytes = array_bytes::<T>(count);
+    if bytes == 0 {
+        return ptr;
+    }
+    let p = realloc(ptr as *u8, bytes);
+    if p.is_null() {
+        panic("out of memory");
+    }
+    p as *T
+}
+
+/// Release an allocation made by `alloc`. Null pointers are ignored.
+pub unchecked fn dealloc<T>(ptr: *T) {
+    if !ptr.is_null() {
+        free(ptr as *u8);
+    }
+}
+
+/// Exchange two values.
+pub fn swap<T>(a: &mut T, b: &mut T) {
+    unchecked {
+        let pa = a as *T;
+        let pb = b as *T;
+        let first = pa.read();
+        pa.write(pb.read());
+        pb.write(first);
+    }
+}
+
+/// Put `value` in `dest` and return what was there.
+pub fn replace<T>(dest: &mut T, value: T) -> T {
+    unchecked {
+        let slot = dest as *T;
+        let old = slot.read();
+        slot.write(value);
+        old
+    }
+}
+
+/// A raw pointer that can cross between threads, on the word of whoever makes one: the
+/// way for unchecked code that shares memory between threads to say that it knows what it
+/// is doing. Nothing is checked about what happens through it.
+#[copy]
+pub struct SendPtr<T> {
+    /// The pointer itself.
+    pub ptr: *T,
+}
+
+unchecked impl<T> Send for SendPtr<T> {}
+
+unchecked impl<T> Sync for SendPtr<T> {}

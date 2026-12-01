@@ -1,0 +1,137 @@
+//! Box3D on raylib. [RaylibDraw] is a `box3d::DebugDraw` that draws a physics world with
+//! raylib's 3D primitives: call `world.draw(&mut draw, &options)` between
+//! `raylib::begin_mode_3d` and `raylib::end_mode_3d`, then [RaylibDraw::draw_labels] after
+//! it for the text. [vector3], [vec3], [quaternion] and [quat] convert between the two
+//! packages' vectors and rotations, which have the same layout but other names.
+
+use box3d;
+use box3d::{AABB, DebugDraw, Quat, Shape, Transform, Vec3};
+use raylib;
+use raylib::{BoundingBox, Camera3D, Color, Quaternion, Vector2, Vector3};
+
+/// A Box3D vector as raylib's.
+pub fn vector3(v: Vec3) -> Vector3 {
+    Vector3::new(v.x, v.y, v.z)
+}
+
+/// A raylib vector as Box3D's.
+pub fn vec3(v: Vector3) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+/// A Box3D rotation as raylib's quaternion.
+pub fn quaternion(q: Quat) -> Quaternion {
+    Quaternion { x: q.x, y: q.y, z: q.z, w: q.w }
+}
+
+/// A raylib quaternion as Box3D's rotation.
+pub fn quat(q: Quaternion) -> Quat {
+    Quat { x: q.x, y: q.y, z: q.z, w: q.w }
+}
+
+/// A Box3D color (`0xRRGGBB`) as raylib's, `alpha` opaque (0 to 1).
+pub fn color(rgb: u32, alpha: f32) -> Color {
+    let mut c = Color::hex(rgb & 0xFFFFFF);
+    c.a = (alpha.max(0.0).min(1.0) * 255.0) as u8;
+    c
+}
+
+/// Rotate and move what is drawn next by `transform`, until [pop_transform].
+pub fn push_transform(transform: Transform) {
+    let q = transform.q.normalize();
+    let w = q.w.max(-1.0).min(1.0);
+    let angle = 2.0 * w.acos();
+    let s = (1.0 - w * w).sqrt();
+    unchecked {
+        raylib::rlPushMatrix();
+        raylib::rlTranslatef(transform.p.x, transform.p.y, transform.p.z);
+        if s > 1.0e-6 {
+            raylib::rlRotatef(angle * 57.29578, q.x / s, q.y / s, q.z / s);
+        }
+    }
+}
+
+/// Undo [push_transform].
+pub fn pop_transform() {
+    unchecked {
+        raylib::rlPopMatrix();
+    }
+}
+
+/// Draws a Box3D world with raylib. Solids are drawn see-through by Box3D's alpha with their
+/// outlines; text is collected while drawing and drawn by [RaylibDraw::draw_labels].
+pub struct RaylibDraw {
+    /// The camera the world is drawn with, which places the text.
+    pub camera: Camera3D,
+    /// How long the axes of a transform are drawn.
+    pub axis_length: f32,
+    labels: Vec<(Vector2, String, Color)>,
+}
+
+impl RaylibDraw {
+    /// A drawer for the world as `camera` sees it.
+    pub fn new(camera: Camera3D) -> RaylibDraw {
+        RaylibDraw { camera, axis_length: 0.3, labels: Vec::new() }
+    }
+
+    /// Draw the text collected since the last call, in 2D: after `raylib::end_mode_3d`.
+    pub fn draw_labels(&mut self) {
+        for (at, text, c) in self.labels.iter() {
+            raylib::draw_text(text.as_str(), at.x as i32, at.y as i32, 16, *c);
+        }
+        self.labels.clear();
+    }
+}
+
+impl DebugDraw for RaylibDraw {
+    fn segment(&mut self, p1: Vec3, p2: Vec3, c: u32) {
+        raylib::draw_line_3d(vector3(p1), vector3(p2), color(c, 1.0));
+    }
+
+    fn transform(&mut self, t: Transform) {
+        let o = vector3(t.p);
+        let l = self.axis_length;
+        raylib::draw_line_3d(o, vector3(t.apply(Vec3::new(l, 0.0, 0.0))), Color::rgb(230, 41, 55));
+        raylib::draw_line_3d(o, vector3(t.apply(Vec3::new(0.0, l, 0.0))), Color::rgb(0, 228, 48));
+        raylib::draw_line_3d(o, vector3(t.apply(Vec3::new(0.0, 0.0, l))), Color::rgb(0, 121, 241));
+    }
+
+    fn point(&mut self, p: Vec3, size: f32, c: u32) {
+        unchecked {
+            raylib::DrawSphereEx(vector3(p), size * 0.005, 4, 6, color(c, 1.0));
+        }
+    }
+
+    fn sphere(&mut self, center: Vec3, radius: f32, c: u32, alpha: f32) {
+        unchecked {
+            raylib::DrawSphereEx(vector3(center), radius, 10, 14, color(c, alpha * 0.5));
+            raylib::DrawSphereWires(vector3(center), radius, 10, 14, color(c, 1.0));
+        }
+    }
+
+    fn capsule(&mut self, p1: Vec3, p2: Vec3, radius: f32, c: u32, alpha: f32) {
+        unchecked {
+            raylib::DrawCapsule(vector3(p1), vector3(p2), radius, 8, 12, color(c, alpha * 0.5));
+            raylib::DrawCapsuleWires(vector3(p1), vector3(p2), radius, 8, 12, color(c, 1.0));
+        }
+    }
+
+    fn bounds(&mut self, aabb: AABB, c: u32) {
+        raylib::draw_bounding_box(BoundingBox { min: vector3(aabb.lower), max: vector3(aabb.upper) }, color(c, 1.0));
+    }
+
+    fn cuboid(&mut self, extents: Vec3, t: Transform, c: u32) {
+        push_transform(t);
+        raylib::draw_cube_wires(Vector3::zero(), extents.x * 2.0, extents.y * 2.0, extents.z * 2.0, color(c, 1.0));
+        pop_transform();
+    }
+
+    fn text(&mut self, p: Vec3, text: str, c: u32) {
+        let at = unchecked { raylib::GetWorldToScreen(vector3(p), self.camera) };
+        self.labels.push((at, text.to_string(), color(c, 1.0)));
+    }
+
+    fn shape(&mut self, shape: Shape, t: Transform, c: u32) {
+        box3d::draw_shape(self, shape, t, c);
+    }
+}

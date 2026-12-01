@@ -1,0 +1,170 @@
+//! Audio: streams of samples to the speakers, and WAV files.
+
+use sdl3::sys;
+
+/// The format of samples: `format` is `AUDIO_F32` (floats from -1.0 to 1.0), `AUDIO_S16`
+/// (16-bit integers), `AUDIO_U8`, ...; `channels` 1 for mono, 2 for stereo; `freq` samples
+/// a second for each channel, such as 48000.
+#[copy]
+#[reflect]
+pub struct AudioSpec {
+    /// The sample format: `AUDIO_F32`, `AUDIO_S16`, `AUDIO_U8`, ...
+    pub format: i32,
+    /// The number of channels: 1 for mono, 2 for stereo.
+    pub channels: i32,
+    /// Samples a second for each channel, such as 48000.
+    pub freq: i32,
+}
+
+impl AudioSpec {
+    /// A format of `format` samples, `channels` channels and `freq` samples a second.
+    pub fn new(format: i32, channels: i32, freq: i32) -> AudioSpec {
+        AudioSpec { format: format, channels: channels, freq: freq }
+    }
+
+    /// Bytes in a sample of one channel.
+    pub fn sample_size(self) -> i32 {
+        (self.format & 0xFF) / 8
+    }
+
+    /// Bytes in one sample of every channel.
+    pub fn frame_size(self) -> i32 {
+        self.sample_size() * self.channels
+    }
+}
+
+/// Samples on their way, converted from the format they are put in to the one they are
+/// taken out in. One opened with `open_playback` plays what is put in on the speakers. A
+/// handle: destroy it once with `destroy`.
+#[copy]
+pub struct AudioStream {
+    raw: *sys::SDL_AudioStream,
+}
+
+fn no_stream_callback() -> fn(*u8, *sys::SDL_AudioStream, i32, i32) {
+    unchecked { null::<u8>() as fn(*u8, *sys::SDL_AudioStream, i32, i32) }
+}
+
+impl AudioStream {
+    /// A stream to the default speakers, for samples in `spec`. It starts paused: put some
+    /// samples in, then `resume`. Needs `INIT_AUDIO`.
+    pub fn open_playback(spec: AudioSpec) -> Result<AudioStream, String> {
+        let raw = unchecked {
+            sys::SDL_OpenAudioDeviceStream(AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec as *AudioSpec as *sys::SDL_AudioSpec, no_stream_callback(), null::<u8>())
+        };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(AudioStream { raw: raw }) }
+    }
+
+    /// A stream from the default microphone, in `spec`; take what it heard with `get`.
+    pub fn open_recording(spec: AudioSpec) -> Result<AudioStream, String> {
+        let raw = unchecked {
+            sys::SDL_OpenAudioDeviceStream(AUDIO_DEVICE_DEFAULT_RECORDING, &spec as *AudioSpec as *sys::SDL_AudioSpec, no_stream_callback(), null::<u8>())
+        };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(AudioStream { raw: raw }) }
+    }
+
+    /// A stream that converts samples from `from` to `to`, on no device.
+    pub fn new(from: AudioSpec, to: AudioSpec) -> Result<AudioStream, String> {
+        let raw = unchecked { sys::SDL_CreateAudioStream(&from as *AudioSpec as *sys::SDL_AudioSpec, &to as *AudioSpec as *sys::SDL_AudioSpec) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(AudioStream { raw: raw }) }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_AudioStream {
+        self.raw
+    }
+
+    /// Add samples, in the stream's input format, as bytes.
+    pub fn put(self, bytes: [u8]) -> bool {
+        unchecked { sys::SDL_PutAudioStreamData(self.raw, bytes.ptr(), bytes.len() as i32) }
+    }
+
+    /// Add float samples (for `AUDIO_F32`), the channels of each frame side by side.
+    pub fn put_f32(self, samples: [f32]) -> bool {
+        unchecked { sys::SDL_PutAudioStreamData(self.raw, samples.ptr() as *u8, (samples.len() * 4) as i32) }
+    }
+
+    /// Add 16-bit samples (for `AUDIO_S16`).
+    pub fn put_i16(self, samples: [i16]) -> bool {
+        unchecked { sys::SDL_PutAudioStreamData(self.raw, samples.ptr() as *u8, (samples.len() * 2) as i32) }
+    }
+
+    /// Take up to `max` bytes of converted samples.
+    pub fn get(self, max: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        unchecked {
+            let buf = core::alloc::<u8>(max as usize);
+            let got = sys::SDL_GetAudioStreamData(self.raw, buf, max);
+            let mut i = 0;
+            while i < got {
+                out.push(buf.add(i as usize).read());
+                i += 1;
+            }
+            core::dealloc(buf);
+        }
+        out
+    }
+
+    /// Bytes put in that have not been played (or taken out) yet.
+    pub fn queued(self) -> i32 {
+        unchecked { sys::SDL_GetAudioStreamQueued(self.raw) }
+    }
+
+    /// Bytes of converted samples ready to be taken out.
+    pub fn available(self) -> i32 {
+        unchecked { sys::SDL_GetAudioStreamAvailable(self.raw) }
+    }
+
+    /// Convert what is left, though it is not enough for a whole block.
+    pub fn flush(self) -> bool {
+        unchecked { sys::SDL_FlushAudioStream(self.raw) }
+    }
+
+    /// Drop what is queued.
+    pub fn clear(self) -> bool {
+        unchecked { sys::SDL_ClearAudioStream(self.raw) }
+    }
+
+    /// Start playing (or recording).
+    pub fn resume(self) -> bool {
+        unchecked { sys::SDL_ResumeAudioStreamDevice(self.raw) }
+    }
+
+    /// Stop playing (or recording) until `resume`; what is queued stays.
+    pub fn pause(self) -> bool {
+        unchecked { sys::SDL_PauseAudioStreamDevice(self.raw) }
+    }
+
+    /// Loudness, 1.0 as the samples are.
+    pub fn set_gain(self, gain: f32) -> bool {
+        unchecked { sys::SDL_SetAudioStreamGain(self.raw, gain) }
+    }
+
+    /// Close the stream (and its device, for one from `open_playback`).
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroyAudioStream(self.raw);
+        }
+    }
+}
+
+/// A WAV file: its format and its samples.
+pub fn load_wav(path: str) -> Result<(AudioSpec, Vec<u8>), String> {
+    let mut spec = AudioSpec::new(0, 0, 0);
+    let mut buf = null::<u8>();
+    let mut len: u32 = 0;
+    let ok = unchecked { sys::SDL_LoadWAV(cstr(path), &mut spec as *AudioSpec as *sys::SDL_AudioSpec, &mut buf as **u8, &mut len as *u32) };
+    if !ok {
+        return Err(error());
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    unchecked {
+        let mut i: u32 = 0;
+        while i < len {
+            out.push(buf.add(i as usize).read());
+            i += 1;
+        }
+        sys::SDL_free(buf);
+    }
+    Ok((spec, out))
+}

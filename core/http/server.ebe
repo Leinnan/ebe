@@ -1,0 +1,225 @@
+//! Answering clients: a [Server] that reads requests and writes what a handler answers, on
+//! a pool of threads. [serve_connection] and [write_response] are the pieces it is made of,
+//! for servers that accept connections their own way.
+
+use core::io;
+use core::io::{BufReader, ErrorKind, Read, Write};
+use core::net::{SocketAddr, TcpListener, TcpStream};
+use core::sync::Arc;
+use core::thread::Pool;
+use core::time;
+use core::time::Duration;
+use core::url::Url;
+
+/// An HTTP/1.1 server: it accepts connections, and a pool of threads reads their requests
+/// and writes what the handler answers.
+///
+/// ```
+/// let server = Server::bind("127.0.0.1", 8080)?;
+/// server.serve(8, |request| {
+///     if request.path() == "/" {
+///         return Response::text(200, "hello");
+///     }
+///     Response::text(404, "nothing here")
+/// })?;
+/// ```
+pub struct Server {
+    listener: TcpListener,
+    limits: Limits,
+    timeout: Option<Duration>,
+}
+
+impl Server {
+    /// Listen on a port; see `TcpListener::bind` for `host` and port 0.
+    pub fn bind(host: str, port: u16) -> Result<Server, io::Error> {
+        Ok(Server::from_listener(TcpListener::bind(host, port)?))
+    }
+
+    /// A server on a listener made elsewhere, which it takes.
+    pub fn from_listener(listener: TcpListener) -> Server {
+        Server { listener, limits: Limits::standard(), timeout: Some(Duration::from_secs(30)) }
+    }
+
+    /// The port the server is on: the one the system picked, for port 0.
+    pub fn port(&self) -> u16 {
+        self.listener.port()
+    }
+
+    /// The address the server is on.
+    pub fn local_addr(&self) -> Result<SocketAddr, io::Error> {
+        self.listener.local_addr()
+    }
+
+    /// The server, with other limits for what clients send.
+    pub fn limits(self, limits: Limits) -> Server {
+        let mut server = self;
+        server.limits = limits;
+        server
+    }
+
+    /// The server, closing a connection that sends nothing for `limit`.
+    pub fn timeout(self, limit: Option<Duration>) -> Server {
+        let mut server = self;
+        server.timeout = limit;
+        server
+    }
+
+    /// Answer requests with `handler` on `threads` threads, for as long as the program
+    /// runs. A connection carries one request after another, each answered in turn.
+    pub fn serve(&self, threads: usize, handler: sync |&Request| -> Response) -> Result<(), io::Error> {
+        let handler = Arc::new(handler);
+        let pool = Pool::new(threads);
+        let limits = self.limits;
+        let timeout = self.timeout;
+        loop {
+            let stream = match self.listener.accept() {
+                Ok(stream) => stream,
+                Err(e) => {
+                    // out of descriptors, most likely: wait for some to come back
+                    if e.kind == ErrorKind::Other || e.kind == ErrorKind::ConnectionAborted {
+                        time::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            let job = Job { stream, handler: handler.clone() };
+            pool.run_with(job, |job| {
+                    let Job { stream, handler } = job;
+                    let _ = stream.set_timeout(timeout);
+                    let _ = serve_connection(stream, limits, &*handler);
+                });
+        }
+    }
+}
+
+/// A connection, and the handler that answers it.
+struct Job {
+    stream: TcpStream,
+    handler: Arc<sync |&Request| -> Response>,
+}
+
+/// Answer the requests that come on one connection with `handler`, until the client closes
+/// it or asks to. For servers that accept connections their own way.
+pub fn serve_connection<S: Read + Write>(stream: S, limits: Limits, handler: &sync |&Request| -> Response) -> Result<(), Error> {
+    let mut connection = BufReader::new(stream);
+    loop {
+        let head = match read_request_head(&mut connection, limits) {
+            Ok(Some(head)) => head,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                answer_failure(&mut connection, &e);
+                return Err(e);
+            }
+        };
+        let framing = match request_framing(&head.headers) {
+            Ok(framing) => framing,
+            Err(e) => {
+                answer_failure(&mut connection, &e);
+                return Err(e);
+            }
+        };
+        if head.headers.has_token("Expect", "100-continue") {
+            if let Err(e) = connection.write_str("HTTP/1.1 100 Continue\r\n\r\n") {
+                return Err(Error::Io(e));
+            }
+        }
+        let mut reader = BodyReader::new(connection, framing);
+        let body = read_body(&mut reader, limits.body_bytes);
+        connection = reader.into_inner();
+        let body = match body {
+            Ok(body) => body,
+            Err(e) => {
+                answer_failure(&mut connection, &e);
+                return Err(e);
+            }
+        };
+        let url = match request_url(&head) {
+            Ok(url) => url,
+            Err(e) => {
+                answer_failure(&mut connection, &e);
+                return Err(e);
+            }
+        };
+        let keep = if head.minor_version == 1 { !head.headers.has_token("Connection", "close") } else { head.headers.has_token("Connection", "keep-alive") };
+        let RequestHead { method, target: _, minor_version: _, headers } = head;
+        let request = Request { method, url, headers, body };
+        let response = handler(&request);
+        let keep = keep && !response.headers.has_token("Connection", "close");
+        let head_only = match request.method {
+            Method::Head => true,
+            _ => false,
+        };
+        if let Err(e) = write_response(&mut connection, &response, head_only, keep) {
+            return Err(Error::Io(e));
+        }
+        if !keep {
+            return Ok(());
+        }
+    }
+}
+
+/// The URL a request asks for: its target, on the host its `Host` header names.
+fn request_url(head: &RequestHead) -> Result<Url, Error> {
+    let target = head.target.as_str();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return match Url::parse(target) {
+            Ok(url) => Ok(url),
+            Err(e) => Err(bad_url(e)),
+        };
+    }
+    if !target.starts_with("/") && target != "*" {
+        return Err(malformed(format("`{}` is not a request target", target).as_str()));
+    }
+    let host = match head.headers.get("Host") {
+        Some(host) => host,
+        None => {
+            if head.minor_version == 1 {
+                return Err(malformed("a request without a Host header"));
+            }
+            "localhost"
+        }
+    };
+    let path = if target == "*" { "/" } else { target };
+    match Url::parse(format("http://{}{}", host, path).as_str()) {
+        Ok(url) => Ok(url),
+        Err(e) => Err(bad_url(e)),
+    }
+}
+
+/// Tell the client why its request is not answered, as far as the connection still works.
+fn answer_failure<W: Write>(out: &mut W, error: &Error) {
+    let status = match error {
+        Error::TooLarge(what) => if what.contains("head") || what.contains("headers") { 431 } else { 413 },
+        Error::Unsupported(_) => 501,
+        Error::Io(_) => return,
+        _ => 400,
+    };
+    let response = Response::text(status, format("{}\n", error).as_str());
+    let _ = write_response(out, &response, false, false);
+}
+
+/// Write `response` on a connection: its status line, the headers a server adds (`Date`,
+/// `Content-Length`, `Connection: close` when `keep` is false), its own headers and, unless
+/// `head_only`, its body.
+pub fn write_response<W: Write>(out: &mut W, response: &Response, head_only: bool, keep: bool) -> Result<(), io::Error> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(format("HTTP/1.1 {} {}\r\n", response.status, response.reason).as_str().bytes());
+    if !response.headers.contains("Date") {
+        bytes.extend_from_slice(format("Date: {}\r\n", format_date(time::unix_seconds())).as_str().bytes());
+    }
+    let bodiless = (response.status >= 100 && response.status < 200) || response.status == 204 || response.status == 304;
+    if !bodiless && !response.headers.contains("Content-Length") && !response.headers.contains("Transfer-Encoding") {
+        bytes.extend_from_slice(format("Content-Length: {}\r\n", response.body.len()).as_str().bytes());
+    }
+    if !keep && !response.headers.contains("Connection") {
+        bytes.extend_from_slice("Connection: close\r\n".bytes());
+    }
+    response.headers.write_to(&mut bytes);
+    bytes.extend_from_slice("\r\n".bytes());
+    if !head_only && !bodiless {
+        bytes.extend_from_slice(response.body.as_slice());
+    }
+    out.write_all(bytes.as_slice())?;
+    out.flush()
+}

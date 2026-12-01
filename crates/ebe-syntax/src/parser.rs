@@ -1,0 +1,2011 @@
+//! Hand-written recursive-descent parser with error recovery.
+//!
+//! The parser builds a rowan green tree directly. Trivia (whitespace and comments) is attached
+//! lazily: it is flushed right before the next significant token is added or a node is started,
+//! so nodes never begin with trivia and trailing trivia ends up in the parent.
+
+use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
+
+use crate::SyntaxError;
+use crate::kind::SyntaxKind::{self, *};
+use crate::lexer::{Token, lex};
+
+pub(crate) fn parse_source(text: &str) -> (GreenNode, Vec<SyntaxError>) {
+    let tokens = lex(text);
+    let mut p = Parser::new(text, &tokens);
+    p.builder.start_node(SOURCE_FILE.into());
+    p.starts.push(0);
+    while !p.at(EOF) {
+        item(&mut p);
+    }
+    p.eat_trivia();
+    p.builder.finish_node();
+    (p.builder.finish(), p.errors)
+}
+
+/// How tall a syntax tree may grow, in nodes from the root to the deepest leaf. Everything
+/// after the parser (the checker, the lowering, the cache's encoding) walks the tree
+/// recursively, and this keeps the walks within the stacks of the compiler's threads. Real
+/// code stays far below it.
+pub const MAX_DEPTH: usize = 512;
+
+struct Parser<'a> {
+    text: &'a str,
+    tokens: &'a [Token],
+    /// Start offset of each token.
+    offsets: Vec<u32>,
+    pos: usize,
+    builder: GreenNodeBuilder<'static>,
+    errors: Vec<SyntaxError>,
+    /// The heights of the finished children of the nodes being built, all in one list:
+    /// those of the innermost node come last, from `starts.last()` on.
+    heights: Vec<u32>,
+    /// Where in `heights` the children of each node being built begin.
+    starts: Vec<usize>,
+    /// The rest of a construct nested more deeply than `MAX_DEPTH`, hidden from the parser
+    /// until that construct's node is finished. Meanwhile the parser sees the end of the file.
+    deep: Option<Deep>,
+    /// How many of the parser's recursive functions are running.
+    nesting: usize,
+    /// How many types are being parsed, one inside the other.
+    types: usize,
+    /// The first token of the last construct found too deep. What encloses it is as deep
+    /// only because of it, and is not reported again.
+    reported: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Deep {
+    /// When the construct that went too deep has been left.
+    until: Until,
+    /// The first token of the construct that went too deep.
+    from: usize,
+    /// It is in a type, where `<` and `>` are brackets too.
+    angles: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Until {
+    /// Fewer nodes are being built than this, which counted the one that went too deep.
+    Nodes(usize),
+    /// The parser is nested less deeply than this.
+    Nesting(usize),
+}
+
+/// A place to wrap what is parsed after it in a node, with `start_at`.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    tree: rowan::Checkpoint,
+    /// The first token after the place.
+    pos: usize,
+    /// How many children the node being built had at the place.
+    children: usize,
+}
+
+const ITEM_START: &[SyntaxKind] =
+    &[FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, CONST_KW, STATIC_KW, USE_KW, PUB_KW, EXTERN_KW, HASH];
+
+/// Tokens at which expression/statement level recovery stops skipping.
+const STMT_RECOVERY: &[SyntaxKind] = &[
+    R_BRACE, SEMI, R_PAREN, R_BRACK, COMMA, EOF, LET_KW, FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW,
+    TRAIT_KW, USE_KW, PUB_KW, EXTERN_KW,
+];
+
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, tokens: &'a [Token]) -> Self {
+        let mut offsets = Vec::with_capacity(tokens.len() + 1);
+        let mut off = 0;
+        for t in tokens {
+            offsets.push(off);
+            off += t.len;
+        }
+        offsets.push(off);
+        Parser {
+            text,
+            tokens,
+            offsets,
+            pos: 0,
+            builder: GreenNodeBuilder::new(),
+            errors: Vec::new(),
+            heights: Vec::new(),
+            starts: Vec::new(),
+            deep: None,
+            nesting: 0,
+            types: 0,
+            reported: None,
+        }
+    }
+
+    // --- token inspection -------------------------------------------------------------------
+
+    /// Index of the n-th significant token at or after `pos`.
+    fn nth_index(&self, mut n: usize) -> Option<usize> {
+        if self.deep.is_some() {
+            return None;
+        }
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            if !self.tokens[i].kind.is_trivia() {
+                if n == 0 {
+                    return Some(i);
+                }
+                n -= 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn nth(&self, n: usize) -> SyntaxKind {
+        self.nth_index(n).map_or(EOF, |i| self.tokens[i].kind)
+    }
+
+    fn current(&self) -> SyntaxKind {
+        self.nth(0)
+    }
+
+    fn at(&self, kind: SyntaxKind) -> bool {
+        self.current() == kind
+    }
+
+    fn at_any(&self, kinds: &[SyntaxKind]) -> bool {
+        kinds.contains(&self.current())
+    }
+
+    /// True when the current token and the next one are adjacent `>` `>` (a shift operator).
+    fn at_shr(&self) -> bool {
+        match (self.nth_index(0), self.nth_index(1)) {
+            (Some(a), Some(b)) => {
+                b == a + 1 && self.tokens[a].kind == GT && self.tokens[b].kind == GT
+            }
+            _ => false,
+        }
+    }
+
+    /// True at `>>=`: three adjacent tokens, for the reason given at `at_ge`.
+    fn at_shr_assign(&self) -> bool {
+        match (self.nth_index(0), self.nth_index(1), self.nth_index(2)) {
+            (Some(a), Some(b), Some(c)) => {
+                b == a + 1
+                    && c == b + 1
+                    && self.tokens[a].kind == GT
+                    && self.tokens[b].kind == GT
+                    && self.tokens[c].kind == EQ
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the current token is `>` directly followed by `=`. The lexer never joins
+    /// them so that `Vec<i32>=` still closes the generic argument list.
+    fn at_ge(&self) -> bool {
+        match (self.nth_index(0), self.nth_index(1)) {
+            (Some(a), Some(b)) => {
+                b == a + 1 && self.tokens[a].kind == GT && self.tokens[b].kind == EQ
+            }
+            _ => false,
+        }
+    }
+
+    /// True at an identifier spelled `text`: a word that is only a keyword in one place.
+    fn at_word(&self, text: &str) -> bool {
+        self.nth_index(0).is_some_and(|i| {
+            let start = self.offsets[i] as usize;
+            self.tokens[i].kind == IDENT && &self.text[start..start + self.tokens[i].len as usize] == text
+        })
+    }
+
+    fn current_range(&self) -> TextRange {
+        match self.nth_index(0) {
+            Some(i) => TextRange::new(
+                TextSize::from(self.offsets[i]),
+                TextSize::from(self.offsets[i] + self.tokens[i].len),
+            ),
+            None => {
+                // Point at the end of the last significant token.
+                let mut end = 0;
+                for (i, t) in self.tokens.iter().enumerate() {
+                    if !t.kind.is_trivia() {
+                        end = self.offsets[i] + t.len;
+                    }
+                }
+                TextRange::empty(TextSize::from(end))
+            }
+        }
+    }
+
+    /// Range right after the previous significant token (for "expected `;`" style errors).
+    fn prev_end_range(&self) -> TextRange {
+        let mut i = self.pos;
+        while i > 0 {
+            i -= 1;
+            if !self.tokens[i].kind.is_trivia() {
+                let end = self.offsets[i] + self.tokens[i].len;
+                return TextRange::empty(TextSize::from(end));
+            }
+        }
+        TextRange::empty(TextSize::from(0))
+    }
+
+    // --- tree building ----------------------------------------------------------------------
+
+    fn eat_trivia(&mut self) {
+        if self.deep.is_some() {
+            return;
+        }
+        while self.pos < self.tokens.len() && self.tokens[self.pos].kind.is_trivia() {
+            self.push_token();
+        }
+    }
+
+    fn push_token(&mut self) {
+        let t = self.tokens[self.pos];
+        let start = self.offsets[self.pos] as usize;
+        self.builder.token(t.kind.into(), &self.text[start..start + t.len as usize]);
+        self.pos += 1;
+    }
+
+    fn bump(&mut self) {
+        self.eat_trivia();
+        if self.pos < self.tokens.len() && self.deep.is_none() {
+            self.push_token();
+        }
+    }
+
+    fn eat(&mut self, kind: SyntaxKind) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, kind: SyntaxKind) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+        if self.deep.is_some() {
+            return false;
+        }
+        let range = if matches!(kind, SEMI | COMMA | R_PAREN | R_BRACE | R_BRACK) {
+            self.prev_end_range()
+        } else {
+            self.current_range()
+        };
+        self.error_at(range, format!("expected {}", kind.describe()));
+        false
+    }
+
+    fn start(&mut self, kind: SyntaxKind) {
+        self.eat_trivia();
+        self.builder.start_node(kind.into());
+        self.starts.push(self.heights.len());
+        if self.starts.len() > MAX_DEPTH {
+            self.too_deep(self.pos, Until::Nodes(self.starts.len()));
+        }
+    }
+
+    fn finish(&mut self) {
+        self.builder.finish_node();
+        let start = self.starts.pop().expect("a node to finish");
+        let height = self.heights[start..].iter().max().map_or(1, |h| h + 1);
+        self.heights.truncate(start);
+        self.heights.push(height);
+        if let Some(deep @ Deep { until: Until::Nodes(depth), .. }) = self.deep
+            && self.starts.len() < depth
+        {
+            self.deep = None;
+            self.skip_deep(deep);
+        }
+    }
+
+    /// Enter one of the functions that call themselves through others, for as deep as the
+    /// source nests: some of them wrap what they parsed in a node only afterwards.
+    fn enter(&mut self) {
+        self.nesting += 1;
+        if self.nesting > MAX_DEPTH {
+            self.too_deep(self.pos, Until::Nesting(self.nesting));
+        }
+    }
+
+    fn leave(&mut self) {
+        self.nesting -= 1;
+        if let Some(deep @ Deep { until: Until::Nesting(nesting), .. }) = self.deep
+            && self.nesting < nesting
+        {
+            self.deep = None;
+            self.skip_deep(deep);
+        }
+    }
+
+    fn checkpoint(&mut self) -> Checkpoint {
+        self.eat_trivia();
+        Checkpoint { tree: self.builder.checkpoint(), pos: self.pos, children: self.heights.len() }
+    }
+
+    /// Start a node that holds what was parsed since `cp`.
+    fn start_at(&mut self, cp: Checkpoint, kind: SyntaxKind) {
+        self.builder.start_node_at(cp.tree, kind.into());
+        let tallest = self.heights[cp.children..].iter().max().copied().unwrap_or(0) as usize;
+        self.starts.push(cp.children);
+        // a chain such as `a + b + c` or `x.f().g()` grows taller at every link without
+        // nesting any deeper in the parser
+        if self.starts.len() + tallest > MAX_DEPTH {
+            self.too_deep(cp.pos, Until::Nodes(self.starts.len()));
+        }
+    }
+
+    /// The construct that starts at token `from` is nested too deeply: say so once, and hide
+    /// the rest of it until its node is finished.
+    fn too_deep(&mut self, from: usize, until: Until) {
+        if self.deep.is_some() || self.reported.is_some_and(|inner| from <= inner) {
+            return;
+        }
+        self.reported = Some(from);
+        let range = self.current_range();
+        self.errors.push(SyntaxError {
+            message: format!(
+                "this is nested too deeply for the compiler (more than {MAX_DEPTH} levels); split it into smaller parts"
+            ),
+            range,
+        });
+        self.deep = Some(Deep { until, from, angles: self.types > 0 });
+    }
+
+    /// Put the tokens hidden after a construct that went too deep into one error node: up to
+    /// where the brackets it opened are closed, or else up to the end of the expression.
+    fn skip_deep(&mut self, Deep { from, angles, .. }: Deep) {
+        let opens = |k: SyntaxKind| matches!(k, L_PAREN | L_BRACK | L_BRACE) || (angles && k == LT);
+        let closes = |k: SyntaxKind| matches!(k, R_PAREN | R_BRACK | R_BRACE) || (angles && k == GT);
+        let mut level: i64 = self.tokens[from..self.pos]
+            .iter()
+            .map(|t| if opens(t.kind) { 1 } else if closes(t.kind) { -1 } else { 0 })
+            .sum::<i64>()
+            .max(0);
+        let inside = level > 0;
+        let mut started = false;
+        loop {
+            let kind = self.current();
+            let stop = kind == EOF
+                || (!inside && level == 0 && (closes(kind) || matches!(kind, SEMI | COMMA)));
+            if stop {
+                break;
+            }
+            if !started {
+                // not `start`, which counts the node against the limit it is recovering from
+                self.eat_trivia();
+                self.builder.start_node(ERROR.into());
+                started = true;
+            }
+            if opens(kind) {
+                level += 1;
+            } else if closes(kind) {
+                level -= 1;
+            }
+            self.bump();
+            if inside && level == 0 {
+                break;
+            }
+        }
+        if started {
+            self.builder.finish_node();
+            self.heights.push(1);
+        }
+    }
+
+    fn error(&mut self, message: impl Into<String>) {
+        if self.deep.is_some() {
+            return;
+        }
+        let range = self.current_range();
+        self.error_at(range, message);
+    }
+
+    fn error_at(&mut self, range: TextRange, message: impl Into<String>) {
+        if self.deep.is_some() {
+            return;
+        }
+        // Avoid cascades: at most one error per position.
+        if self.errors.last().is_some_and(|e| e.range == range) {
+            return;
+        }
+        self.errors.push(SyntaxError { message: message.into(), range });
+    }
+
+    /// Report an error and, unless the current token is a recovery point, skip it.
+    fn error_recover(&mut self, message: impl Into<String>, recovery: &[SyntaxKind]) {
+        self.error(message);
+        if !self.at_any(recovery) && !self.at(EOF) {
+            self.start(ERROR);
+            self.bump();
+            self.finish();
+        }
+    }
+
+    fn name(&mut self) -> bool {
+        if self.at(IDENT) {
+            self.start(NAME);
+            self.bump();
+            self.finish();
+            true
+        } else if self.at(ASYNC_KW) || self.at(AWAIT_KW) {
+            self.error("`async` and `await` are reserved for a later version of the language and cannot be names");
+            false
+        } else {
+            self.error("expected a name");
+            false
+        }
+    }
+
+    fn name_ref(&mut self) -> bool {
+        if self.at(IDENT) {
+            self.start(NAME_REF);
+            self.bump();
+            self.finish();
+            true
+        } else {
+            self.error("expected a name");
+            false
+        }
+    }
+}
+
+// --- items ----------------------------------------------------------------------------------
+
+fn item(p: &mut Parser) {
+    p.enter();
+    item_nested(p);
+    p.leave();
+}
+
+fn item_nested(p: &mut Parser) {
+    let cp = p.checkpoint();
+    let mut has_prefix = false;
+    while p.at(HASH) {
+        attr(p);
+        has_prefix = true;
+    }
+    if p.at(PUB_KW) {
+        p.start(VISIBILITY);
+        p.bump();
+        p.finish();
+        has_prefix = true;
+    }
+    match p.current() {
+        FN_KW => fn_(p, cp, true),
+        UNCHECKED_KW if p.nth(1) == FN_KW => fn_(p, cp, true),
+        STRUCT_KW => struct_(p, cp),
+        ENUM_KW => enum_(p, cp),
+        IMPL_KW => impl_(p, cp),
+        UNCHECKED_KW if p.nth(1) == IMPL_KW => impl_(p, cp),
+        TRAIT_KW => trait_(p, cp),
+        CONST_KW => const_(p, cp),
+        STATIC_KW => static_(p, cp),
+        USE_KW => use_(p, cp),
+        EXTERN_KW => extern_block(p, cp),
+        _ => {
+            p.error(
+                "expected an item (`fn`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `use` or `extern`)",
+            );
+            if has_prefix {
+                p.start_at(cp, ERROR);
+                p.finish();
+            }
+            if !p.at(EOF) && !p.at_any(ITEM_START) {
+                p.start(ERROR);
+                p.bump();
+                p.finish();
+            }
+        }
+    }
+}
+
+fn attr(p: &mut Parser) {
+    p.start(ATTR);
+    p.bump(); // #
+    if p.expect(L_BRACK) {
+        p.name_ref();
+        if p.at(L_PAREN) {
+            let mut depth = 0;
+            loop {
+                match p.current() {
+                    L_PAREN => depth += 1,
+                    R_PAREN => {
+                        depth -= 1;
+                        if depth == 0 {
+                            p.bump();
+                            break;
+                        }
+                    }
+                    EOF | R_BRACK | L_BRACE | R_BRACE => break,
+                    _ => {}
+                }
+                p.bump();
+            }
+        }
+        p.expect(R_BRACK);
+    }
+    p.finish();
+}
+
+fn generic_params(p: &mut Parser) {
+    if !p.at(LT) {
+        return;
+    }
+    p.start(GENERIC_PARAMS);
+    p.bump();
+    while !p.at(GT) && !p.at(EOF) {
+        if p.at(IDENT) {
+            p.start(GENERIC_PARAM);
+            p.name();
+            if p.eat(COLON) {
+                bounds(p);
+            }
+            p.finish();
+        } else {
+            p.error("expected a type parameter name");
+            break;
+        }
+        if !p.eat(COMMA) {
+            break;
+        }
+    }
+    p.expect(GT);
+    p.finish();
+}
+
+/// `A + B<X, Item = Y>`: what a type has to implement.
+fn bounds(p: &mut Parser) {
+    p.start(TYPE_BOUND_LIST);
+    loop {
+        if !bound(p) {
+            break;
+        }
+        if !p.eat(PLUS) {
+            break;
+        }
+    }
+    p.finish();
+}
+
+/// One trait of a bound. `?Sized` lifts the rule that a type parameter has a known size.
+fn bound(p: &mut Parser) -> bool {
+    if !p.at(IDENT) && !p.at(QUESTION) {
+        p.error("expected a trait");
+        return false;
+    }
+    p.start(TYPE_BOUND);
+    p.eat(QUESTION);
+    if p.at(IDENT) {
+        path(p, PathMode::Type);
+    } else {
+        p.error("expected a trait");
+    }
+    p.finish();
+    true
+}
+
+/// `where T: A, U: B`
+fn where_clause(p: &mut Parser) {
+    if !p.at(WHERE_KW) {
+        return;
+    }
+    p.start(WHERE_CLAUSE);
+    p.bump();
+    while !p.at(L_BRACE) && !p.at(SEMI) && !p.at(EOF) {
+        p.start(WHERE_PRED);
+        let ok = type_(p);
+        if ok && p.expect(COLON) {
+            bounds(p);
+        }
+        p.finish();
+        if !ok || !p.eat(COMMA) {
+            break;
+        }
+    }
+    p.finish();
+}
+
+/// `type Item;` in a trait, `type Item = i32;` in an impl. `type` is a keyword only here.
+fn assoc_type(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, ASSOC_TYPE);
+    p.bump(); // type
+    p.name();
+    // `type Target: ?Sized;`
+    if p.eat(COLON) {
+        bounds(p);
+    }
+    if p.eat(EQ) {
+        type_(p);
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
+/// The members between the braces of a trait or an impl.
+fn members(p: &mut Parser, what: &str) {
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        let cp = p.checkpoint();
+        while p.at(HASH) {
+            attr(p);
+        }
+        if p.at(PUB_KW) {
+            p.start(VISIBILITY);
+            p.bump();
+            p.finish();
+        }
+        if p.at(FN_KW) || (p.at(UNCHECKED_KW) && p.nth(1) == FN_KW) {
+            fn_(p, cp, true);
+        } else if p.at_word("type") && p.nth(1) == IDENT {
+            assoc_type(p, cp);
+        } else {
+            if p.at_any(&[STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, EXTERN_KW]) {
+                break;
+            }
+            p.error_recover(what, &[R_BRACE]);
+        }
+    }
+}
+
+fn trait_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, TRAIT);
+    p.bump();
+    p.name();
+    generic_params(p);
+    if p.eat(COLON) {
+        bounds(p);
+    }
+    where_clause(p);
+    if p.eat(L_BRACE) {
+        members(p, "expected a method (`fn`) or an associated type (`type`)");
+        p.expect(R_BRACE);
+    } else {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+fn fn_(p: &mut Parser, cp: Checkpoint, allow_body: bool) {
+    p.start_at(cp, FN);
+    p.eat(UNCHECKED_KW);
+    p.bump(); // fn
+    p.name();
+    generic_params(p);
+    if p.at(L_PAREN) {
+        param_list(p);
+    } else {
+        p.error("expected a parameter list");
+    }
+    if p.at(ARROW) {
+        p.start(RET_TYPE);
+        p.bump();
+        type_(p);
+        p.finish();
+    }
+    where_clause(p);
+    if p.at(L_BRACE) {
+        if !allow_body {
+            p.error("functions in `extern` blocks cannot have a body");
+        }
+        block(p);
+    } else if !p.eat(SEMI) {
+        p.error_at(p.prev_end_range(), "expected a function body");
+    }
+    p.finish();
+}
+
+fn param_list(p: &mut Parser) {
+    p.start(PARAM_LIST);
+    p.bump(); // (
+    while !p.at(R_PAREN) && !p.at(EOF) {
+        let is_self = p.at(SELF_KW)
+            || (p.at(AMP) && (p.nth(1) == SELF_KW || (p.nth(1) == MUT_KW && p.nth(2) == SELF_KW)))
+            || (p.at(MUT_KW) && p.nth(1) == SELF_KW);
+        if is_self {
+            p.start(SELF_PARAM);
+            p.eat(AMP);
+            p.eat(MUT_KW);
+            p.bump(); // self
+            p.finish();
+        } else if p.at(DOT2) && p.nth(1) == DOT {
+            // `...`: a C function that takes more arguments than it names
+            p.start(VARIADIC_PARAM);
+            p.bump();
+            p.bump();
+            p.finish();
+        } else if p.at(IDENT) || p.at(MUT_KW) {
+            p.start(PARAM);
+            p.eat(MUT_KW);
+            p.name();
+            if p.expect(COLON) {
+                type_(p);
+            }
+            p.finish();
+        } else {
+            p.error("expected a parameter");
+            if p.at_any(&[L_BRACE, ARROW, SEMI]) || p.at_any(ITEM_START) {
+                break;
+            }
+            p.start(ERROR);
+            p.bump();
+            p.finish();
+            continue;
+        }
+        if !p.eat(COMMA) && !p.at(R_PAREN) {
+            p.error_at(p.prev_end_range(), "expected `,` or `)`");
+            if !p.at(IDENT) && !p.at(MUT_KW) {
+                break;
+            }
+        }
+    }
+    p.expect(R_PAREN);
+    p.finish();
+}
+
+fn struct_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, STRUCT);
+    p.bump();
+    p.name();
+    generic_params(p);
+    if p.at(L_BRACE) {
+        field_list(p);
+    } else if !p.eat(SEMI) {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+fn field_list(p: &mut Parser) {
+    p.start(FIELD_LIST);
+    p.bump(); // {
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        if p.at(HASH) || p.at(IDENT) || (p.at(PUB_KW) && p.nth(1) == IDENT) {
+            p.start(FIELD);
+            while p.at(HASH) {
+                attr(p);
+            }
+            if p.at(PUB_KW) {
+                p.start(VISIBILITY);
+                p.bump();
+                p.finish();
+            }
+            p.name();
+            if p.expect(COLON) {
+                type_(p);
+            }
+            p.finish();
+        } else {
+            if p.at_any(ITEM_START) && !p.at(PUB_KW) {
+                break;
+            }
+            p.error_recover(
+                "expected a field",
+                &[R_BRACE, FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW],
+            );
+            if p.at_any(&[FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW]) {
+                break;
+            }
+            continue;
+        }
+        if !p.eat(COMMA) && !p.at(R_BRACE) {
+            p.error_at(p.prev_end_range(), "expected `,`");
+        }
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+fn enum_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, ENUM);
+    p.bump();
+    p.name();
+    generic_params(p);
+    if p.at(L_BRACE) {
+        p.start(VARIANT_LIST);
+        p.bump();
+        while !p.at(R_BRACE) && !p.at(EOF) {
+            if p.at(IDENT) || p.at(HASH) {
+                p.start(VARIANT);
+                while p.at(HASH) {
+                    attr(p);
+                }
+                p.name();
+                if p.at(L_PAREN) {
+                    p.start(TUPLE_FIELD_LIST);
+                    p.bump();
+                    while !p.at(R_PAREN) && !p.at(EOF) {
+                        p.start(TUPLE_FIELD);
+                        let ok = type_(p);
+                        p.finish();
+                        if !ok || (!p.eat(COMMA) && !p.at(R_PAREN)) {
+                            break;
+                        }
+                    }
+                    p.expect(R_PAREN);
+                    p.finish();
+                } else if p.at(L_BRACE) {
+                    field_list(p);
+                }
+                if p.eat(EQ) {
+                    expr(p);
+                }
+                p.finish();
+            } else {
+                if p.at_any(ITEM_START) {
+                    break;
+                }
+                p.error_recover("expected a variant", &[R_BRACE]);
+                continue;
+            }
+            if !p.eat(COMMA) && !p.at(R_BRACE) {
+                p.error_at(p.prev_end_range(), "expected `,`");
+            }
+        }
+        p.expect(R_BRACE);
+        p.finish();
+    } else {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+fn impl_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, IMPL);
+    // `unchecked impl Send for Type {}`: a promise the compiler takes on trust
+    p.eat(UNCHECKED_KW);
+    p.bump();
+    generic_params(p);
+    // `impl !Sync for Type {}`: the type is not what its fields would make it. Read here,
+    // since a `!` where a type starts is the type of what never returns.
+    if p.at(BANG) && p.nth(1) != FOR_KW && p.nth(1) != L_BRACE {
+        p.bump();
+    }
+    // `impl Trait for Type`: what was read as the type turns out to be the trait
+    let first = p.checkpoint();
+    type_(p);
+    if p.at(FOR_KW) {
+        p.start_at(first, TRAIT_REF);
+        p.finish();
+        p.bump();
+        type_(p);
+    }
+    where_clause(p);
+    if p.eat(L_BRACE) {
+        members(p, "expected a method (`fn`)");
+        p.expect(R_BRACE);
+    } else {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+/// `static NAME: Type = value;`: a value that lives as long as the program does.
+fn static_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, STATIC);
+    p.bump();
+    p.name();
+    if p.expect(COLON) {
+        type_(p);
+    }
+    if p.expect(EQ) {
+        expr(p);
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
+fn const_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, CONST);
+    p.bump();
+    p.name();
+    if p.expect(COLON) {
+        type_(p);
+    }
+    if p.expect(EQ) {
+        expr(p);
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
+fn use_(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, USE);
+    p.bump();
+    use_tree(p);
+    p.expect(SEMI);
+    p.finish();
+}
+
+fn use_tree(p: &mut Parser) {
+    p.enter();
+    use_tree_nested(p);
+    p.leave();
+}
+
+fn use_tree_nested(p: &mut Parser) {
+    p.start(USE_TREE);
+    if p.at(IDENT) {
+        path(p, PathMode::Plain);
+        if p.at(COLON2) && p.nth(1) == L_BRACE {
+            p.bump();
+            p.start(USE_TREE_LIST);
+            p.bump();
+            while !p.at(R_BRACE) && !p.at(EOF) {
+                if !p.at(IDENT) {
+                    p.error_recover("expected a name", &[R_BRACE, SEMI]);
+                    if p.at(SEMI) {
+                        break;
+                    }
+                    continue;
+                }
+                use_tree(p);
+                if !p.eat(COMMA) && !p.at(R_BRACE) {
+                    p.error_at(p.prev_end_range(), "expected `,`");
+                    break;
+                }
+            }
+            p.expect(R_BRACE);
+            p.finish();
+        } else if p.eat(AS_KW) {
+            p.name();
+        }
+    } else {
+        p.error("expected a path");
+    }
+    p.finish();
+}
+
+fn extern_block(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, EXTERN_BLOCK);
+    p.bump();
+    if !p.eat(STRING) {
+        p.error("expected an ABI string such as \"C\"");
+    }
+    if p.eat(L_BRACE) {
+        while !p.at(R_BRACE) && !p.at(EOF) {
+            let cp = p.checkpoint();
+            while p.at(HASH) {
+                attr(p);
+            }
+            if p.at(PUB_KW) {
+                p.start(VISIBILITY);
+                p.bump();
+                p.finish();
+            }
+            if p.at(FN_KW) {
+                fn_(p, cp, false);
+            } else {
+                if p.at_any(&[STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, EXTERN_KW]) {
+                    break;
+                }
+                p.error_recover("expected a function declaration", &[R_BRACE]);
+            }
+        }
+        p.expect(R_BRACE);
+    } else {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+// --- paths and types ------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum PathMode {
+    /// `a::b::C`, no generic arguments (use declarations).
+    Plain,
+    /// `Vec<T>`: generic arguments directly after a segment.
+    Type,
+    /// `Vec::<T>::new`: generic arguments need the turbofish.
+    Expr,
+}
+
+fn path(p: &mut Parser, mode: PathMode) {
+    p.start(PATH);
+    loop {
+        p.start(PATH_SEGMENT);
+        match p.current() {
+            IDENT => {
+                p.name_ref();
+            }
+            SELF_KW | SELF_TYPE_KW => p.bump(),
+            _ => p.error("expected a name"),
+        }
+        match mode {
+            PathMode::Type if p.at(LT) => generic_args(p),
+            PathMode::Expr if p.at(COLON2) && p.nth(1) == LT => {
+                p.bump();
+                generic_args(p);
+            }
+            _ => {}
+        }
+        p.finish();
+        if p.at(COLON2) && matches!(p.nth(1), IDENT | SELF_KW | SELF_TYPE_KW) {
+            p.bump();
+        } else {
+            break;
+        }
+    }
+    p.finish();
+}
+
+fn generic_args(p: &mut Parser) {
+    p.start(GENERIC_ARGS);
+    p.bump(); // <
+    while !p.at(GT) && !p.at(EOF) {
+        if p.at(IDENT) && p.nth(1) == EQ {
+            // `Item = i32`: what an associated type of the trait has to be
+            p.start(ASSOC_TYPE_ARG);
+            p.name_ref();
+            p.bump();
+            let ok = type_(p);
+            p.finish();
+            if !ok {
+                break;
+            }
+        } else if !type_(p) {
+            break;
+        }
+        if !p.eat(COMMA) {
+            break;
+        }
+    }
+    p.expect(GT);
+    p.finish();
+}
+
+fn type_(p: &mut Parser) -> bool {
+    p.enter();
+    p.types += 1;
+    let result = type_nested(p);
+    p.types -= 1;
+    p.leave();
+    result
+}
+
+fn type_nested(p: &mut Parser) -> bool {
+    match p.current() {
+        AMP => {
+            p.start(REF_TYPE);
+            p.bump();
+            p.eat(MUT_KW);
+            type_(p);
+            p.finish();
+        }
+        // `&&T`, which the lexer reads as one token: a reference to a reference
+        AMP2 => {
+            p.start(REF_TYPE);
+            p.start(REF_TYPE);
+            p.bump();
+            p.eat(MUT_KW);
+            type_(p);
+            p.finish();
+            p.finish();
+        }
+        STAR => {
+            p.start(PTR_TYPE);
+            p.bump();
+            type_(p);
+            p.finish();
+        }
+        L_BRACK => {
+            let cp = p.checkpoint();
+            p.bump();
+            // `[mut T]`: a view that can be written through
+            p.eat(MUT_KW);
+            type_(p);
+            if p.eat(SEMI) {
+                expr(p);
+                p.expect(R_BRACK);
+                p.start_at(cp, ARRAY_TYPE);
+            } else {
+                p.expect(R_BRACK);
+                p.start_at(cp, SLICE_TYPE);
+            }
+            p.finish();
+        }
+        FN_KW => {
+            p.start(FN_PTR_TYPE);
+            p.bump();
+            if p.expect(L_PAREN) {
+                while !p.at(R_PAREN) && !p.at(EOF) {
+                    if !type_(p) {
+                        break;
+                    }
+                    if !p.eat(COMMA) {
+                        break;
+                    }
+                }
+                p.expect(R_PAREN);
+            }
+            if p.at(ARROW) {
+                p.start(RET_TYPE);
+                p.bump();
+                type_(p);
+                p.finish();
+            }
+            p.finish();
+        }
+        L_PAREN if p.nth(1) == R_PAREN => {
+            p.start(UNIT_TYPE);
+            p.bump();
+            p.bump();
+            p.finish();
+        }
+        L_PAREN => {
+            p.start(TUPLE_TYPE);
+            p.bump();
+            while !p.at(R_PAREN) && !p.at(EOF) {
+                if !type_(p) {
+                    break;
+                }
+                if !p.eat(COMMA) {
+                    break;
+                }
+            }
+            p.expect(R_PAREN);
+            p.finish();
+        }
+        // `|A, B| -> R`: a closure taking an `A` and a `B`; `send |A| -> R` and
+        // `sync |A| -> R` are closures that can cross between threads. The two words are
+        // names like any other everywhere else.
+        PIPE | PIPE2 | IDENT
+            if matches!(p.current(), PIPE | PIPE2)
+                || ((p.at_word("send") || p.at_word("sync")) && matches!(p.nth(1), PIPE | PIPE2)) =>
+        {
+            p.start(CLOSURE_TYPE);
+            if p.at(IDENT) {
+                p.bump();
+            }
+            if !p.eat(PIPE2) {
+                p.bump();
+                while !p.at(PIPE) && !p.at(EOF) {
+                    if !type_(p) {
+                        break;
+                    }
+                    if !p.eat(COMMA) {
+                        break;
+                    }
+                }
+                p.expect(PIPE);
+            }
+            if p.at(ARROW) {
+                p.start(RET_TYPE);
+                p.bump();
+                type_(p);
+                p.finish();
+            }
+            p.finish();
+        }
+        BANG => {
+            p.start(NEVER_TYPE);
+            p.bump();
+            p.finish();
+        }
+        // `_`: a type to be worked out, as in `let v: Vec<_> = ..`
+        UNDERSCORE => {
+            p.start(INFER_TYPE);
+            p.bump();
+            p.finish();
+        }
+        DYN_KW => {
+            p.start(DYN_TYPE);
+            p.bump();
+            bound(p);
+            p.finish();
+        }
+        IDENT | SELF_TYPE_KW => {
+            p.start(PATH_TYPE);
+            path(p, PathMode::Type);
+            p.finish();
+        }
+        _ => {
+            p.error("expected a type");
+            return false;
+        }
+    }
+    true
+}
+
+// --- statements and blocks ------------------------------------------------------------------
+
+fn block(p: &mut Parser) {
+    p.enter();
+    block_nested(p);
+    p.leave();
+}
+
+fn block_nested(p: &mut Parser) {
+    debug_assert!(p.at(L_BRACE));
+    p.start(BLOCK_EXPR);
+    p.bump();
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        // An item keyword at statement level means the block was never closed.
+        if p.at_any(&[FN_KW, STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, PUB_KW, EXTERN_KW, HASH])
+            || (p.at(UNCHECKED_KW) && p.nth(1) == FN_KW)
+        {
+            break;
+        }
+        stmt(p);
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+fn is_block_like(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        BLOCK_EXPR | UNCHECKED_EXPR | IF_EXPR | MATCH_EXPR | WHILE_EXPR | LOOP_EXPR | FOR_EXPR
+    )
+}
+
+fn stmt(p: &mut Parser) {
+    match p.current() {
+        SEMI => {
+            // stray semicolon: keep it as an empty expression statement
+            p.start(EXPR_STMT);
+            p.bump();
+            p.finish();
+        }
+        LET_KW => {
+            p.start(LET_STMT);
+            p.bump();
+            pattern(p);
+            if p.eat(COLON) {
+                type_(p);
+            }
+            if p.eat(EQ) {
+                expr(p);
+                // `let pattern = value else { .. };`
+                if p.eat(ELSE_KW) {
+                    block_or_error(p);
+                }
+            }
+            p.expect(SEMI);
+            p.finish();
+        }
+        DEFER_KW => {
+            p.start(DEFER_STMT);
+            p.bump();
+            let kind = expr(p);
+            if !kind.is_some_and(is_block_like) || p.at(SEMI) {
+                p.expect(SEMI);
+            }
+            p.finish();
+        }
+        _ => {
+            let cp = p.checkpoint();
+            let starts_block_like = matches!(
+                p.current(),
+                L_BRACE | IF_KW | MATCH_KW | WHILE_KW | LOOP_KW | FOR_KW
+            ) || (p.at(UNCHECKED_KW) && p.nth(1) == L_BRACE)
+                || (p.at(LABEL) && p.nth(1) == COLON);
+            let kind = if starts_block_like {
+                // A block-like expression at statement level ends the statement; it does not
+                // continue into a binary expression on the next line.
+                atom(p, Restrictions::default())
+            } else {
+                expr(p)
+            };
+            let Some(kind) = kind else {
+                // No expression could be parsed. Skip the offending token unless the block
+                // loop knows how to continue from it, so that we always make progress.
+                let resumable = p.at_any(STMT_RECOVERY) && !p.at_any(&[R_PAREN, R_BRACK, COMMA]);
+                if !resumable {
+                    p.start(ERROR);
+                    p.bump();
+                    p.finish();
+                }
+                return;
+            };
+            if p.at(R_BRACE) {
+                // tail expression: stays a bare expression child of the block
+                return;
+            }
+            p.start_at(cp, EXPR_STMT);
+            if is_block_like(kind) {
+                p.eat(SEMI);
+            } else {
+                p.expect(SEMI);
+            }
+            p.finish();
+        }
+    }
+}
+
+// --- expressions ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct Restrictions {
+    /// Struct literals are not allowed (condition of `if`, `while`, `match`, `for`).
+    no_struct: bool,
+}
+
+fn expr(p: &mut Parser) -> Option<SyntaxKind> {
+    expr_bp(p, 0, Restrictions::default())
+}
+
+fn expr_no_struct(p: &mut Parser) -> Option<SyntaxKind> {
+    expr_bp(p, 0, Restrictions { no_struct: true })
+}
+
+/// Returns (left binding power, right binding power, number of tokens in the operator).
+fn binary_op(p: &Parser) -> Option<(u8, u8, usize)> {
+    Some(match p.current() {
+        EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ | AMPEQ | PIPEEQ | CARETEQ
+        | SHLEQ => (2, 1, 1),
+        GT if p.at_shr_assign() => (2, 1, 3),
+        PIPE2 => (5, 6, 1),
+        AMP2 => (7, 8, 1),
+        EQ2 | NEQ | LT | LE | GE => (9, 10, 1),
+        GT if p.at_shr() => (17, 18, 2),
+        GT if p.at_ge() => (9, 10, 2),
+        GT => (9, 10, 1),
+        PIPE => (11, 12, 1),
+        CARET => (13, 14, 1),
+        AMP => (15, 16, 1),
+        SHL => (17, 18, 1),
+        PLUS | MINUS => (19, 20, 1),
+        STAR | SLASH | PERCENT => (21, 22, 1),
+        _ => return None,
+    })
+}
+
+const RANGE_BP: (u8, u8) = (3, 4);
+const CAST_BP: u8 = 23;
+const PREFIX_BP: u8 = 25;
+
+fn expr_bp(p: &mut Parser, min_bp: u8, r: Restrictions) -> Option<SyntaxKind> {
+    p.enter();
+    let result = expr_bp_nested(p, min_bp, r);
+    p.leave();
+    result
+}
+
+fn expr_bp_nested(p: &mut Parser, min_bp: u8, r: Restrictions) -> Option<SyntaxKind> {
+    let cp = p.checkpoint();
+    let mut kind = unary(p, r)?;
+    loop {
+        if p.at(AS_KW) {
+            if CAST_BP < min_bp {
+                break;
+            }
+            p.start_at(cp, CAST_EXPR);
+            p.bump();
+            type_(p);
+            p.finish();
+            kind = CAST_EXPR;
+            continue;
+        }
+        if p.at(DOT2) || p.at(DOT2EQ) {
+            if RANGE_BP.0 < min_bp {
+                break;
+            }
+            p.start_at(cp, RANGE_EXPR);
+            p.bump();
+            // `a[n..]` has no end
+            if !p.at(R_BRACK) {
+                expr_bp(p, RANGE_BP.1, r);
+            }
+            p.finish();
+            kind = RANGE_EXPR;
+            continue;
+        }
+        let Some((l_bp, r_bp, n_tokens)) = binary_op(p) else { break };
+        if l_bp < min_bp {
+            break;
+        }
+        p.start_at(cp, BIN_EXPR);
+        for _ in 0..n_tokens {
+            p.bump();
+        }
+        if expr_bp(p, r_bp, r).is_none() {
+            // error already reported by `atom`
+        }
+        p.finish();
+        kind = BIN_EXPR;
+    }
+    Some(kind)
+}
+
+fn unary(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
+    match p.current() {
+        MINUS | BANG | STAR => {
+            p.start(PREFIX_EXPR);
+            p.bump();
+            expr_bp(p, PREFIX_BP, r);
+            p.finish();
+            Some(PREFIX_EXPR)
+        }
+        AMP => {
+            p.start(REF_EXPR);
+            p.bump();
+            p.eat(MUT_KW);
+            expr_bp(p, PREFIX_BP, r);
+            p.finish();
+            Some(REF_EXPR)
+        }
+        // `&&x`, which the lexer reads as one token: a reference to a reference
+        AMP2 => {
+            p.start(REF_EXPR);
+            p.start(REF_EXPR);
+            p.bump();
+            p.eat(MUT_KW);
+            expr_bp(p, PREFIX_BP, r);
+            p.finish();
+            p.finish();
+            Some(REF_EXPR)
+        }
+        _ => postfix(p, r),
+    }
+}
+
+fn postfix(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
+    let cp = p.checkpoint();
+    let mut kind = atom(p, r)?;
+    loop {
+        match p.current() {
+            L_PAREN => {
+                p.start_at(cp, CALL_EXPR);
+                arg_list(p);
+                p.finish();
+                kind = CALL_EXPR;
+            }
+            DOT => {
+                let is_method = p.nth(1) == IDENT
+                    && (p.nth(2) == L_PAREN || (p.nth(2) == COLON2 && p.nth(3) == LT));
+                if is_method {
+                    p.start_at(cp, METHOD_CALL_EXPR);
+                    p.bump();
+                    p.name_ref();
+                    if p.at(COLON2) {
+                        p.bump();
+                        generic_args(p);
+                    }
+                    if p.at(L_PAREN) {
+                        arg_list(p);
+                    } else {
+                        p.error("expected an argument list");
+                    }
+                    p.finish();
+                    kind = METHOD_CALL_EXPR;
+                } else {
+                    p.start_at(cp, FIELD_EXPR);
+                    p.bump();
+                    if p.at(IDENT) {
+                        p.name_ref();
+                    } else if p.at(INT) {
+                        // `pair.0`
+                        p.start(NAME_REF);
+                        p.bump();
+                        p.finish();
+                    } else {
+                        p.error("expected a field or method name");
+                    }
+                    p.finish();
+                    kind = FIELD_EXPR;
+                }
+            }
+            L_BRACK => {
+                p.start_at(cp, INDEX_EXPR);
+                p.bump();
+                if p.at(DOT2) || p.at(DOT2EQ) {
+                    // `a[..n]` has no start
+                    p.start(RANGE_EXPR);
+                    p.bump();
+                    if !p.at(R_BRACK) {
+                        expr_bp(p, RANGE_BP.1, Restrictions::default());
+                    }
+                    p.finish();
+                } else {
+                    expr(p);
+                }
+                p.expect(R_BRACK);
+                p.finish();
+                kind = INDEX_EXPR;
+            }
+            QUESTION => {
+                p.start_at(cp, TRY_EXPR);
+                p.bump();
+                p.finish();
+                kind = TRY_EXPR;
+            }
+            _ => break,
+        }
+    }
+    Some(kind)
+}
+
+fn arg_list(p: &mut Parser) {
+    p.start(ARG_LIST);
+    p.bump(); // (
+    while !p.at(R_PAREN) && !p.at(EOF) {
+        if expr(p).is_none() {
+            break;
+        }
+        if !p.eat(COMMA) && !p.at(R_PAREN) {
+            p.error_at(p.prev_end_range(), "expected `,` or `)`");
+            break;
+        }
+    }
+    p.expect(R_PAREN);
+    p.finish();
+}
+
+fn looks_like_struct_literal(p: &Parser) -> bool {
+    debug_assert!(p.at(L_BRACE));
+    p.nth(1) == R_BRACE || (p.nth(1) == IDENT && matches!(p.nth(2), COLON | COMMA | R_BRACE))
+}
+
+fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
+    let kind = match p.current() {
+        INT | FLOAT | STRING | CSTRING | CHAR | BYTE | TRUE_KW | FALSE_KW => {
+            p.start(LITERAL);
+            p.bump();
+            p.finish();
+            LITERAL
+        }
+        IDENT | SELF_KW | SELF_TYPE_KW => {
+            let cp = p.checkpoint();
+            p.start(PATH_EXPR);
+            path(p, PathMode::Expr);
+            p.finish();
+            if p.at(L_BRACE) && !r.no_struct && looks_like_struct_literal(p) {
+                p.start_at(cp, STRUCT_EXPR);
+                struct_expr_fields(p);
+                p.finish();
+                STRUCT_EXPR
+            } else {
+                PATH_EXPR
+            }
+        }
+        L_PAREN => {
+            if p.nth(1) == R_PAREN {
+                p.start(UNIT_EXPR);
+                p.bump();
+                p.bump();
+                p.finish();
+                UNIT_EXPR
+            } else {
+                let cp = p.checkpoint();
+                p.bump();
+                expr(p);
+                let mut kind = PAREN_EXPR;
+                // a comma makes it a tuple: `(a, b)`
+                while p.eat(COMMA) {
+                    kind = TUPLE_EXPR;
+                    if p.at(R_PAREN) {
+                        break;
+                    }
+                    if expr(p).is_none() {
+                        break;
+                    }
+                }
+                p.expect(R_PAREN);
+                p.start_at(cp, kind);
+                p.finish();
+                kind
+            }
+        }
+        // `|a, b| a + b`
+        PIPE | PIPE2 => {
+            p.start(CLOSURE_EXPR);
+            if !p.eat(PIPE2) {
+                p.bump();
+                while !p.at(PIPE) && !p.at(EOF) {
+                    p.start(CLOSURE_PARAM);
+                    p.eat(MUT_KW);
+                    let named = p.name();
+                    if p.eat(COLON) {
+                        type_(p);
+                    }
+                    p.finish();
+                    if !named || !p.eat(COMMA) {
+                        break;
+                    }
+                }
+                p.expect(PIPE);
+            }
+            if p.at(ARROW) {
+                // a stated result type needs a block for the body
+                p.start(RET_TYPE);
+                p.bump();
+                type_(p);
+                p.finish();
+                block_or_error(p);
+            } else {
+                expr_bp(p, 0, r);
+            }
+            p.finish();
+            CLOSURE_EXPR
+        }
+        L_BRACK => {
+            p.start(ARRAY_EXPR);
+            p.bump();
+            while !p.at(R_BRACK) && !p.at(EOF) {
+                if expr(p).is_none() {
+                    break;
+                }
+                if p.eat(SEMI) {
+                    expr(p);
+                    break;
+                }
+                if !p.eat(COMMA) && !p.at(R_BRACK) {
+                    p.error_at(p.prev_end_range(), "expected `,` or `]`");
+                    break;
+                }
+            }
+            p.expect(R_BRACK);
+            p.finish();
+            ARRAY_EXPR
+        }
+        L_BRACE => {
+            block(p);
+            BLOCK_EXPR
+        }
+        UNCHECKED_KW if p.nth(1) == L_BRACE => {
+            p.start(UNCHECKED_EXPR);
+            p.bump();
+            block(p);
+            p.finish();
+            UNCHECKED_EXPR
+        }
+        IF_KW => {
+            if_expr(p);
+            IF_EXPR
+        }
+        MATCH_KW => {
+            match_expr(p);
+            MATCH_EXPR
+        }
+        WHILE_KW | LOOP_KW | FOR_KW => loop_expr(p),
+        LABEL if p.nth(1) == COLON && matches!(p.nth(2), WHILE_KW | LOOP_KW | FOR_KW) => loop_expr(p),
+        LABEL => {
+            p.error("a label goes before `loop`, `while` or `for`: `'outer: loop { .. }`");
+            p.start(ERROR);
+            p.bump();
+            p.eat(COLON);
+            p.finish();
+            return None;
+        }
+        RETURN_KW => {
+            p.start(RETURN_EXPR);
+            p.bump();
+            if !p.at_any(&[SEMI, R_BRACE, R_PAREN, R_BRACK, COMMA, EOF]) {
+                expr_bp(p, 0, r);
+            }
+            p.finish();
+            RETURN_EXPR
+        }
+        BREAK_KW => {
+            p.start(BREAK_EXPR);
+            p.bump();
+            p.eat(LABEL);
+            // `break value`, out of a `loop`
+            if !p.at_any(&[SEMI, R_BRACE, R_PAREN, R_BRACK, COMMA, FAT_ARROW, EOF]) {
+                expr_bp(p, 0, r);
+            }
+            p.finish();
+            BREAK_EXPR
+        }
+        CONTINUE_KW => {
+            p.start(CONTINUE_EXPR);
+            p.bump();
+            p.eat(LABEL);
+            p.finish();
+            CONTINUE_EXPR
+        }
+        _ => {
+            p.error("expected an expression");
+            return None;
+        }
+    };
+    Some(kind)
+}
+
+/// `loop`, `while` and `for`, each with a label in front if it has one: `'outer: loop { .. }`.
+fn loop_expr(p: &mut Parser) -> SyntaxKind {
+    let keyword = if p.at(LABEL) { p.nth(2) } else { p.current() };
+    let kind = match keyword {
+        WHILE_KW => WHILE_EXPR,
+        FOR_KW => FOR_EXPR,
+        _ => LOOP_EXPR,
+    };
+    p.start(kind);
+    if p.eat(LABEL) {
+        p.expect(COLON);
+    }
+    p.bump();
+    match kind {
+        WHILE_EXPR => {
+            if p.at(LET_KW) {
+                p.start(LET_COND);
+                p.bump();
+                pattern(p);
+                if p.expect(EQ) {
+                    expr_no_struct(p);
+                }
+                p.finish();
+            } else {
+                expr_no_struct(p);
+            }
+        }
+        FOR_EXPR => {
+            pattern(p);
+            if p.expect(IN_KW) {
+                expr_no_struct(p);
+            }
+        }
+        _ => {}
+    }
+    block_or_error(p);
+    p.finish();
+    kind
+}
+
+fn block_or_error(p: &mut Parser) {
+    if p.at(L_BRACE) {
+        block(p);
+    } else {
+        p.error("expected `{`");
+    }
+}
+
+fn if_expr(p: &mut Parser) {
+    p.start(IF_EXPR);
+    p.bump(); // if
+    if p.at(LET_KW) {
+        p.start(LET_COND);
+        p.bump();
+        pattern(p);
+        if p.expect(EQ) {
+            expr_no_struct(p);
+        }
+        p.finish();
+    } else {
+        expr_no_struct(p);
+    }
+    block_or_error(p);
+    if p.eat(ELSE_KW) {
+        if p.at(IF_KW) {
+            if_expr(p);
+        } else {
+            block_or_error(p);
+        }
+    }
+    p.finish();
+}
+
+fn match_expr(p: &mut Parser) {
+    p.start(MATCH_EXPR);
+    p.bump(); // match
+    expr_no_struct(p);
+    if p.at(L_BRACE) {
+        p.start(MATCH_ARM_LIST);
+        p.bump();
+        while !p.at(R_BRACE) && !p.at(EOF) {
+            if p.at_any(ITEM_START) || p.at(LET_KW) {
+                break;
+            }
+            p.start(MATCH_ARM);
+            let pat_ok = pattern(p);
+            if !pat_ok && !p.at(FAT_ARROW) {
+                p.finish();
+                if !p.at_any(STMT_RECOVERY) {
+                    p.start(ERROR);
+                    p.bump();
+                    p.finish();
+                    continue;
+                }
+                if p.at(COMMA) || p.at(SEMI) {
+                    p.start(ERROR);
+                    p.bump();
+                    p.finish();
+                    continue;
+                }
+                break;
+            }
+            if p.at(IF_KW) {
+                p.start(MATCH_GUARD);
+                p.bump();
+                expr(p);
+                p.finish();
+            }
+            let mut body = None;
+            if p.expect(FAT_ARROW) {
+                body = expr(p);
+            }
+            let has_comma = p.eat(COMMA);
+            p.finish();
+            if !has_comma && !p.at(R_BRACE) && !body.is_some_and(is_block_like) {
+                p.error_at(p.prev_end_range(), "expected `,`");
+                if body.is_none() {
+                    break;
+                }
+            }
+        }
+        p.expect(R_BRACE);
+        p.finish();
+    } else {
+        p.error("expected `{`");
+    }
+    p.finish();
+}
+
+fn struct_expr_fields(p: &mut Parser) {
+    p.start(STRUCT_EXPR_FIELD_LIST);
+    p.bump(); // {
+    while !p.at(R_BRACE) && !p.at(EOF) {
+        if !p.at(IDENT) {
+            p.error_recover("expected a field name", STMT_RECOVERY);
+            break;
+        }
+        p.start(STRUCT_EXPR_FIELD);
+        p.name_ref();
+        if p.eat(COLON) {
+            expr(p);
+        }
+        p.finish();
+        if !p.eat(COMMA) && !p.at(R_BRACE) {
+            p.error_at(p.prev_end_range(), "expected `,` or `}`");
+            break;
+        }
+    }
+    p.expect(R_BRACE);
+    p.finish();
+}
+
+// --- patterns -------------------------------------------------------------------------------
+
+/// A pattern, or several alternatives separated by `|`.
+fn pattern(p: &mut Parser) -> bool {
+    let cp = p.checkpoint();
+    if !single_pattern(p) {
+        return false;
+    }
+    if p.at(PIPE) {
+        while p.eat(PIPE) {
+            if !single_pattern(p) {
+                break;
+            }
+        }
+        p.start_at(cp, OR_PAT);
+        p.finish();
+    }
+    true
+}
+
+/// A literal in a pattern, with its sign. Returns false when there is none here.
+fn literal_pattern(p: &mut Parser) -> bool {
+    match p.current() {
+        INT | FLOAT | STRING | CHAR | BYTE | TRUE_KW | FALSE_KW => {
+            p.start(LITERAL_PAT);
+            p.bump();
+            p.finish();
+            true
+        }
+        MINUS if matches!(p.nth(1), INT | FLOAT) => {
+            p.start(LITERAL_PAT);
+            p.bump();
+            p.bump();
+            p.finish();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn single_pattern(p: &mut Parser) -> bool {
+    p.enter();
+    let result = single_pattern_nested(p);
+    p.leave();
+    result
+}
+
+fn single_pattern_nested(p: &mut Parser) -> bool {
+    match p.current() {
+        UNDERSCORE => {
+            p.start(WILDCARD_PAT);
+            p.bump();
+            p.finish();
+        }
+        L_PAREN => {
+            p.start(TUPLE_PAT);
+            p.bump();
+            while !p.at(R_PAREN) && !p.at(EOF) {
+                if !pattern(p) {
+                    break;
+                }
+                if !p.eat(COMMA) && !p.at(R_PAREN) {
+                    p.error_at(p.prev_end_range(), "expected `,` or `)`");
+                    break;
+                }
+            }
+            p.expect(R_PAREN);
+            p.finish();
+        }
+        INT | FLOAT | STRING | CHAR | BYTE | TRUE_KW | FALSE_KW | MINUS => {
+            let cp = p.checkpoint();
+            if !literal_pattern(p) {
+                p.error("expected a pattern");
+                return false;
+            }
+            // `1..=9`, `'a'..'z'`
+            if p.at(DOT2) || p.at(DOT2EQ) {
+                p.bump();
+                if !literal_pattern(p) {
+                    p.error("expected the end of the range");
+                }
+                p.start_at(cp, RANGE_PAT);
+                p.finish();
+            }
+        }
+        MUT_KW => {
+            p.start(IDENT_PAT);
+            p.bump();
+            p.name();
+            p.finish();
+        }
+        IDENT | SELF_TYPE_KW => {
+            let simple = p.at(IDENT) && !matches!(p.nth(1), COLON2 | L_PAREN | L_BRACE);
+            if simple {
+                p.start(IDENT_PAT);
+                p.name();
+                p.finish();
+                return true;
+            }
+            let cp = p.checkpoint();
+            path(p, PathMode::Plain);
+            if p.at(L_PAREN) {
+                p.start_at(cp, TUPLE_STRUCT_PAT);
+                p.bump();
+                while !p.at(R_PAREN) && !p.at(EOF) {
+                    if !pattern(p) {
+                        break;
+                    }
+                    if !p.eat(COMMA) && !p.at(R_PAREN) {
+                        p.error_at(p.prev_end_range(), "expected `,` or `)`");
+                        break;
+                    }
+                }
+                p.expect(R_PAREN);
+                p.finish();
+            } else if p.at(L_BRACE) {
+                p.start_at(cp, RECORD_PAT);
+                p.bump();
+                while !p.at(R_BRACE) && !p.at(EOF) {
+                    if p.at(DOT2) {
+                        p.start(REST_PAT);
+                        p.bump();
+                        p.finish();
+                    } else if p.at(IDENT) {
+                        p.start(RECORD_PAT_FIELD);
+                        p.name_ref();
+                        if p.eat(COLON) {
+                            pattern(p);
+                        }
+                        p.finish();
+                    } else {
+                        p.error("expected a field pattern");
+                        break;
+                    }
+                    if !p.eat(COMMA) && !p.at(R_BRACE) {
+                        p.error_at(p.prev_end_range(), "expected `,` or `}`");
+                        break;
+                    }
+                }
+                p.expect(R_BRACE);
+                p.finish();
+            } else {
+                p.start_at(cp, PATH_PAT);
+                p.finish();
+            }
+        }
+        _ => {
+            p.error("expected a pattern");
+            return false;
+        }
+    }
+    true
+}

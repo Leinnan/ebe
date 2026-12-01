@@ -1,0 +1,143 @@
+// A small HTTP client for the command line, in the manner of curl:
+//
+//     ebe run -- https://example.com/
+//     ebe run -- -i -H "Accept: text/plain" http://localhost:8080/notes
+//     ebe run -- -X POST -d "a note" http://localhost:8080/notes
+//     ebe run -- -o page.html http://example.com/
+//
+// The body is copied to standard output, or to a file, as it arrives: a download need not
+// fit in memory. `https:` goes through vendor/tls, which needs OpenSSL to build.
+
+use core::http;
+use core::http::{Client, Method, Request};
+use core::io;
+use core::fs::File;
+use core::io::Write;
+use core::process::ExitCode;
+use core::time::Duration;
+use tls;
+
+struct Options {
+    url: String,
+    method: Method,
+    headers: Vec<(String, String)>,
+    data: Option<String>,
+    output: Option<String>,
+    include: bool,
+    head_only: bool,
+}
+
+const USAGE: str = "usage: fetch [-i] [-I] [-X METHOD] [-H 'Name: value'] [-d DATA] [-o FILE] URL";
+
+fn parse(args: Vec<String>) -> Result<Options, String> {
+    let mut options = Options { url: String::new(), method: Method::Get, headers: Vec::new(), data: None, output: None, include: false, head_only: false };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let takes_value = arg == "-X" || arg == "-H" || arg == "-d" || arg == "-o";
+        if takes_value && i + 1 >= args.len() {
+            return Err(format("{} needs a value\n{}", arg, USAGE));
+        }
+        if arg == "-i" {
+            options.include = true;
+        } else if arg == "-I" {
+            options.head_only = true;
+            options.method = Method::Head;
+        } else if arg == "-X" {
+            options.method = Method::parse(args[i + 1].as_str());
+        } else if arg == "-H" {
+            match args[i + 1].as_str().split_once(":") {
+                Some((name, value)) => options.headers.push((String::from(name.trim()), String::from(value.trim()))),
+                None => return Err(format("`{}` is not a header", args[i + 1])),
+            }
+        } else if arg == "-d" {
+            options.data = Some(args[i + 1].clone());
+            if !takes_method(&options.method) {
+                options.method = Method::Post;
+            }
+        } else if arg == "-o" {
+            options.output = Some(args[i + 1].clone());
+        } else if arg.starts_with("-") {
+            return Err(format("unknown option {}\n{}", arg, USAGE));
+        } else {
+            options.url = String::from(arg);
+        }
+        i += if takes_value { 2 } else { 1 };
+    }
+    if options.url.is_empty() {
+        return Err(String::from(USAGE));
+    }
+    Ok(options)
+}
+
+fn takes_method(method: &Method) -> bool {
+    match method {
+        Method::Get => false,
+        _ => true,
+    }
+}
+
+fn run(options: Options) -> Result<ExitCode, http::Error> {
+    let mut request = Request::to(options.method.clone(), options.url.as_str())?;
+    for header in options.headers.iter() {
+        request.headers.add(header.0.as_str(), header.1.as_str());
+    }
+    if let Some(data) = &options.data {
+        request = request.body_str(data.as_str());
+    }
+    let client = Client::new().timeout(Some(Duration::from_secs(60))).connector(tls::https()?);
+    let mut response = client.open(request)?;
+    let mut err = io::stderr();
+    if options.include || options.head_only {
+        let mut head = format("HTTP/1.1 {} {}\n", response.status, response.reason);
+        head.push_str(format("{}", response.headers).as_str());
+        head.push_str("\n");
+        if options.output.is_some() {
+            err.write_str(head.as_str())?;
+        } else {
+            print("{}", head);
+        }
+    }
+    if options.head_only {
+        return Ok(ExitCode::success());
+    }
+    let copied = match &options.output {
+        Some(path) => {
+            let mut file = File::create(path.as_str())?;
+            let n = io::copy(&mut response, &mut file)?;
+            file.close()?;
+            n
+        }
+        None => {
+            let mut out = io::stdout();
+            let n = io::copy(&mut response, &mut out)?;
+            out.flush()?;
+            n
+        }
+    };
+    if !response.headers.contains("Content-Length") && options.output.is_some() {
+        err.write_str(format("{} bytes\n", copied).as_str())?;
+    }
+    if response.status >= 400 {
+        err.write_str(format("fetch: {} {}\n", response.status, response.reason).as_str())?;
+        return Ok(ExitCode::new(22));
+    }
+    Ok(ExitCode::success())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let options = match parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln("{}", message);
+            return ExitCode::new(2);
+        }
+    };
+    match run(options) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln("fetch: {}", e);
+            ExitCode::failure()
+        }
+    }
+}

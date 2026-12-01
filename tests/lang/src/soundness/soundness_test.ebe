@@ -1,0 +1,153 @@
+//! Programs that used to corrupt memory or silently compute the wrong thing. Each test pins
+//! the behaviour that closes the hole; the diagnostics that close others are tested in
+//! `crates/ebe-engine/tests/soundness.rs`.
+
+use core::sync::Mutex;
+
+/// What the values below did, in order.
+static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn event(text: String) {
+    EVENTS.lock().push(text);
+}
+
+fn events() -> String {
+    let events = EVENTS.lock();
+    let mut all = String::new();
+    for e in events.iter() {
+        if !all.is_empty() {
+            all.push_str(", ");
+        }
+        all.push_str(e.as_str());
+    }
+    all
+}
+
+struct Counted {
+    id: i32,
+}
+
+impl Clone for Counted {
+    fn clone(&self) -> Counted {
+        event(format("clone {}", self.id));
+        Counted { id: self.id + 100 }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        event(format("drop {}", self.id));
+    }
+}
+
+struct Holder {
+    c: Counted,
+}
+
+fn dup<T>(x: &T) -> T {
+    x.clone()
+}
+
+fn clone_and_drop() -> (i32, i32) {
+    let mut v: Vec<Counted> = Vec::new();
+    v.push(Counted { id: 1 });
+    let w = v.clone();
+    let h = Holder { c: Counted { id: 2 } };
+    let k = dup(&h);
+    (w[0].id, k.c.id)
+}
+
+#[test]
+fn a_destructor_type_is_cloned_with_its_own_clone_method() {
+    assert_eq(clone_and_drop(), (101, 102));
+    assert_eq(events(), "clone 1, clone 2, drop 102, drop 2, drop 101, drop 1");
+}
+
+#[test(panics = "capacity overflow")]
+fn allocation_sizes_do_not_wrap_in_with_capacity() {
+    // 0x2000000000000001 * 8 wraps to 8
+    let v: Vec<u64> = Vec::with_capacity(0x2000000000000001);
+    println("unreachable {}", v.len());
+}
+
+#[test(panics = "capacity overflow")]
+fn allocation_sizes_do_not_wrap_in_reserve() {
+    let mut v: Vec<u8> = Vec::new();
+    v.push(1u8);
+    v.reserve(0xffffffffffffffff);
+    println("unreachable {}", v.len());
+}
+
+#[test]
+fn the_smallest_integers_can_be_written() {
+    let a: i8 = -128;
+    let b = -2147483648;
+    let c: i64 = -9223372036854775808;
+    let d = -128i8;
+    let e = -(5);
+    assert_eq(a, i8::MIN);
+    assert_eq(b, i32::MIN);
+    assert_eq(c, i64::MIN);
+    assert_eq(d, i8::MIN);
+    assert_eq(format("{} {} {} {} {}", a, b, c, d, e), "-128 -2147483648 -9223372036854775808 -128 -5");
+}
+
+#[test]
+fn c_strings_hold_raw_bytes() {
+    let p = c"\xff\x41é";
+    let mut bytes: Vec<u8> = Vec::new();
+    unchecked {
+        for i in 0..5 {
+            bytes.push(p.add(i).read());
+        }
+    }
+    assert_eq(bytes.as_slice(), [255u8, 65, 195, 169, 0].as_slice());
+}
+
+#[test]
+fn an_inclusive_range_can_end_at_the_maximum() {
+    let mut n = 0;
+    for _i in 250u8..=255u8 {
+        n += 1;
+        if n > 10 {
+            break;
+        }
+    }
+    let mut skipped = 0;
+    for i in 0u8..=255u8 {
+        if i % 2u8 == 0u8 {
+            continue;
+        }
+        skipped += 1;
+    }
+    let mut none = 0;
+    for _i in 5..=4 {
+        none += 1;
+    }
+    assert_eq(n, 6);
+    assert_eq(skipped, 128);
+    assert_eq(none, 0);
+}
+
+struct Marker;
+
+#[copy]
+struct Unit;
+
+fn describe(u: Unit) -> str {
+    match u {
+        Unit => "unit",
+    }
+}
+
+#[test]
+fn a_unit_struct_is_a_value_and_a_pattern() {
+    let m = Marker;
+    let other = 7;
+    let seen = match m {
+        Marker => format("marker {}", other),
+    };
+    assert_eq(seen, "marker 7");
+    assert_eq(describe(Unit), "unit");
+    assert_eq(format("{}", Unit), "Unit");
+}

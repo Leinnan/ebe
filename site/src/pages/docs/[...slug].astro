@@ -1,0 +1,55 @@
+---
+import { getCollection, render } from 'astro:content';
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import { MOVED_SOURCES, docPath, getDocMeta } from '../../docs.manifest';
+import { buildAnchorIndex, markdownHeadings, movedSectionTarget } from '../../lib/doc-links';
+import { withBase } from '../../lib/url';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('docs');
+  return entries.map((entry) => {
+    const meta = getDocMeta(entry.id);
+    if (!meta) {
+      throw new Error(`Missing manifest entry in docs.manifest.ts for "${entry.id}"`);
+    }
+    return {
+      params: { slug: entry.id },
+      props: { entry, meta },
+    };
+  });
+}
+
+const { entry, meta } = Astro.props;
+const { Content, headings } = await render(entry);
+
+// A page that took over the sections of a moved file (the language reference's index, for
+// the old single-page docs/language.md) sends that file's anchors on to the chapters.
+let movedAnchors: Record<string, string> | undefined;
+if (Object.values(MOVED_SOURCES).includes(meta.slug)) {
+  const chapters = await getCollection('docs', (e) => getDocMeta(e.id)?.parent === meta.slug);
+  for (const chapter of chapters) {
+    // The links rewritten in markdown and llms-full.txt compute anchors themselves: they
+    // have to be the ones Astro gives the headings.
+    const ours = markdownHeadings(chapter.body ?? '')
+      .filter((h) => h.depth > 1)
+      .map((h) => h.slug);
+    const astros = (await render(chapter)).headings.map((h) => h.slug);
+    if (ours.join('\n') !== astros.join('\n')) {
+      throw new Error(
+        `Heading anchors of ${chapter.id} differ from Astro's.\n  ours:  ${ours.join(' ')}\n  Astro: ${astros.join(' ')}`,
+      );
+    }
+  }
+  const index = buildAnchorIndex((doc) => chapters.find((c) => c.id === doc.slug)?.body);
+  movedAnchors = Object.fromEntries(
+    [...(index.get(meta.slug)?.keys() ?? [])].map((anchor) => {
+      const target = movedSectionTarget(meta.slug, anchor, index);
+      return [anchor, withBase(docPath(target.slug)) + target.fragment];
+    }),
+  );
+}
+---
+
+<DocsLayout doc={meta} headings={headings} movedAnchors={movedAnchors}>
+  <Content />
+</DocsLayout>

@@ -1,0 +1,647 @@
+use super::*;
+use super::build::is_maybe_sized;
+
+
+/// Result of resolving the head of a path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Res {
+    Package(String),
+    Adt(DefId),
+    /// A function or constant.
+    Value(DefId),
+    Variant(DefId, u32),
+}
+
+/// Name lookup for one file. Used both while building a package scope (where the package's
+/// own tables are still local) and by the type checker.
+#[derive(Clone, Copy)]
+pub struct Resolver<'a> {
+    pub env: &'a Env,
+    pub pkg: &'a str,
+    /// Present when resolving within a finished scope.
+    pub(super) file: Option<FileId>,
+    pub types: &'a BTreeMap<String, DefId>,
+    pub values: &'a BTreeMap<String, DefId>,
+    pub imports: Option<&'a BTreeMap<String, Import>>,
+    /// Generic arity of ADTs of the package under construction.
+    pub own_arity: Option<&'a HashMap<DefId, usize>>,
+    /// Constants of the package being built; a finished package's are in its scope.
+    pub own_consts: Option<&'a BTreeMap<DefId, ConstSig>>,
+    /// Traits of the package under construction, with how many type parameters each takes.
+    pub own_traits: Option<&'a BTreeMap<DefId, usize>>,
+    /// The same traits once they are resolved: later than their names.
+    pub own_trait_defs: Option<&'a BTreeMap<DefId, TraitDef>>,
+    /// The `?Sized` type parameters of the structs and enums of the package under
+    /// construction.
+    pub own_unsized: Option<&'a HashMap<DefId, Vec<u32>>>,
+}
+
+pub struct TyCx<'a> {
+    pub generics: &'a [String],
+    pub self_ty: Option<&'a Ty>,
+    /// The bounds in scope with what they imply: they say what `T::Item` is.
+    pub bounds: &'a [Bound],
+    /// The associated types of the trait or impl around, which can be named as they are
+    /// and as `Self::Name`.
+    pub assoc: &'a [(String, Ty)],
+    /// `_` may stand for a type to be worked out: in a body, not in a signature.
+    pub holes: bool,
+}
+
+/// What `_` resolves to where a body allows it: the checker puts a fresh inference variable
+/// in its place.
+pub const HOLE: Ty = Ty::Infer(u32::MAX);
+
+impl<'a> TyCx<'a> {
+    pub fn new(generics: &'a [String], self_ty: Option<&'a Ty>) -> TyCx<'a> {
+        TyCx { generics, self_ty, bounds: &[], assoc: &[], holes: false }
+    }
+}
+
+impl<'a> Resolver<'a> {
+    pub fn for_file(env: &'a Env, scope: &'a PackageScope, file: FileId) -> Resolver<'a> {
+        Resolver {
+            env,
+            pkg: &scope.path,
+            file: Some(file),
+            types: &scope.types,
+            values: &scope.values,
+            imports: scope.imports.get(&file),
+            own_arity: None,
+            own_consts: None,
+            own_traits: None,
+            own_trait_defs: None,
+            own_unsized: None,
+        }
+    }
+
+    fn import(&self, name: &str) -> Option<&'a Import> {
+        match self.file {
+            Some(file) => self.env.import(file, name),
+            None => self.imports.and_then(|i| i.get(name)),
+        }
+    }
+
+    fn local_named(&self, name: &str, ty: bool) -> Option<DefId> {
+        if self.file.is_some() {
+            return self.env.named(self.pkg, name, ty);
+        }
+        (if ty { self.types } else { self.values }).get(name).copied()
+    }
+
+    pub fn package(&self, name: &str) -> Option<String> {
+        if let Some(p) = self.import(name).and_then(|i| i.package.clone()) {
+            return Some(p);
+        }
+        (name == CORE && self.env.has_package(CORE)).then(|| CORE.to_string())
+    }
+
+    pub fn type_named(&self, name: &str) -> Option<DefId> {
+        if let Some(id) = self.local_named(name, true) {
+            return Some(id);
+        }
+        if let Some(id) = self.import(name).and_then(|i| i.ty) {
+            return Some(id);
+        }
+        if (PRELUDE_TYPES.contains(&name) || PRELUDE_TRAITS.contains(&name)) && self.pkg != CORE {
+            return self.env.core_type(name);
+        }
+        None
+    }
+
+    pub fn value_named(&self, name: &str) -> Option<Res> {
+        if let Some(id) = self.local_named(name, false) {
+            return Some(Res::Value(id));
+        }
+        if let Some(id) = self.import(name).and_then(|i| i.value) {
+            return Some(Res::Value(id));
+        }
+        // prelude variants
+        let (ty, variant) = match name {
+            "Some" => ("Option", 0),
+            "None" => ("Option", 1),
+            "Ok" => ("Result", 0),
+            "Err" => ("Result", 1),
+            _ => return None,
+        };
+        let id = if self.pkg == CORE { self.local_named(ty, true) } else { self.env.core_type(ty) };
+        id.map(|id| Res::Variant(id, variant))
+    }
+
+    /// Look up `name` inside another package, honouring visibility.
+    pub fn in_package(&self, pkg: &str, name: &str, want_type: bool) -> Result<Option<DefId>, String> {
+        if pkg == self.pkg {
+            return Ok(self.local_named(name, want_type));
+        }
+        if !self.env.has_scope(pkg) {
+            if self.env.in_cycle(pkg) {
+                return Err(crate::ty::CUT_BY_CYCLE.to_string());
+            }
+            return Err(format!("package `{}` is not imported", pkg.replace('/', "::")));
+        }
+        let Some(id) = self.env.named(pkg, name, want_type) else { return Ok(None) };
+        let is_pub = self.env.adt(id).is_some_and(|a| a.is_pub)
+            || self.env.fn_sig(id).is_some_and(|f| f.is_pub)
+            || self.env.const_sig(id).is_some_and(|c| c.is_pub)
+            || self.env.trait_def(id).is_some_and(|t| t.is_pub);
+        if !is_pub {
+            return Err(format!("`{name}` is private to package `{}`", pkg.replace('/', "::")));
+        }
+        Ok(Some(id))
+    }
+
+    /// Resolve the leading package segments of a path. Returns the package and the number of
+    /// segments consumed (0 when the path does not start with a package).
+    pub fn package_prefix(&self, segments: &[String]) -> (Option<String>, usize) {
+        let Some(first) = segments.first() else { return (None, 0) };
+        let Some(mut pkg) = self.package(first) else { return (None, 0) };
+        let mut used = 1;
+        while used < segments.len() {
+            let next = format!("{pkg}/{}", segments[used]);
+            if self.env.has_scope(&next) {
+                pkg = next;
+                used += 1;
+            } else {
+                break;
+            }
+        }
+        (Some(pkg), used)
+    }
+
+    fn arity(&self, id: DefId) -> usize {
+        if let Some(n) = self.own_arity.and_then(|m| m.get(&id)) {
+            return *n;
+        }
+        self.env.adt(id).map_or(0, |a| a.generics.len())
+    }
+
+    /// How many type parameters a trait takes, or `None` when `id` is not a trait.
+    pub fn trait_arity(&self, id: DefId) -> Option<usize> {
+        if let Some(n) = self.own_traits.and_then(|m| m.get(&id)) {
+            return Some(*n);
+        }
+        self.env.trait_def(id).map(|t| t.generics.len() - 1)
+    }
+
+    /// The trait a bound or the head of an impl names.
+    pub fn resolve_trait_ref(
+        &self,
+        bound: &TraitBoundRef,
+        cx: &TyCx,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<TraitRef> {
+        if bound.path.is_empty() {
+            diags.push(Diagnostic::error(bound.span, "expected the name of a trait"));
+            return None;
+        }
+        let shown = bound.path.join("::");
+        let id = match self.resolve_type_path(&bound.path) {
+            Ok(id) => id,
+            Err(msg) => {
+                // the lookup speaks of types; a trait was asked for
+                let msg = msg.replacen("cannot find type", "cannot find trait", 1);
+                diags.push(Diagnostic::error(bound.span, msg));
+                return None;
+            }
+        };
+        let Some(arity) = self.trait_arity(id) else {
+            diags.push(Diagnostic::error(bound.span, format!("`{shown}` is a type, not a trait")));
+            return None;
+        };
+        if bound.args.len() != arity {
+            diags.push(Diagnostic::error(
+                bound.span,
+                format!(
+                    "trait `{shown}` takes {arity} type argument{} but {} {} supplied",
+                    if arity == 1 { "" } else { "s" },
+                    bound.args.len(),
+                    if bound.args.len() == 1 { "was" } else { "were" },
+                ),
+            ));
+            return None;
+        }
+        let args = bound.args.iter().map(|a| self.resolve_type(a, cx, diags)).collect();
+        Some(TraitRef { trait_id: id, args })
+    }
+
+    /// `dyn Trait<Item = X>`: the trait as a type. Every associated type of the trait has
+    /// to be said, since nothing else says what it is.
+    pub(super) fn resolve_dyn(&self, bound: &TraitBoundRef, cx: &TyCx, diags: &mut Vec<Diagnostic>) -> Ty {
+        if bound.maybe {
+            diags.push(Diagnostic::error(bound.span, "expected the name of a trait"));
+            return Ty::Error;
+        }
+        let Some(trait_ref) = self.resolve_trait_ref(bound, cx, diags) else { return Ty::Error };
+        let names: Vec<String> =
+            self.trait_info(trait_ref.trait_id).map(|t| t.assoc_types.clone()).unwrap_or_default();
+        let shown = bound.path.join("::");
+        let mut assoc = vec![None; names.len()];
+        for (name, value) in &bound.assoc {
+            match names.iter().position(|n| n == name) {
+                Some(i) => assoc[i] = Some(self.resolve_type(value, cx, diags)),
+                None => {
+                    let hint = crate::ty::did_you_mean(name, names.iter().map(String::as_str));
+                    diags.push(Diagnostic::error(
+                        bound.span,
+                        format!("trait `{shown}` has no associated type `{name}`{hint}"),
+                    ));
+                }
+            }
+        }
+        if let Some(missing) = assoc.iter().position(Option::is_none) {
+            let name = &names[missing];
+            diags.push(Diagnostic::error(
+                bound.span,
+                format!("`dyn {shown}` has to say what `{name}` is: `dyn {shown}<{name} = ..>`"),
+            ));
+            return Ty::Error;
+        }
+        Ty::Dyn(Box::new(DynTy { trait_ref, assoc: assoc.into_iter().flatten().collect() }))
+    }
+
+    /// The associated type `subject::name`, which a bound on `subject` gives it.
+    fn projection(&self, subject: &Ty, name: &str, cx: &TyCx, span: Span, diags: &mut Vec<Diagnostic>) -> Ty {
+        let mut found: Vec<Ty> = Vec::new();
+        for bound in cx.bounds.iter().filter(|b| b.ty == *subject) {
+            let Some(tr) = self.trait_info(bound.trait_ref.trait_id) else { continue };
+            let Some(index) = tr.assoc_types.iter().position(|a| a == name) else { continue };
+            // a bound that says what the type is settles it; otherwise it is whatever the
+            // impl for the type says, once the type is known
+            let ty = match bound.assoc_eq.iter().find(|(i, _)| *i == index as u32) {
+                Some((_, ty)) => ty.clone(),
+                None => Ty::Proj(Box::new(Proj {
+                    self_ty: subject.clone(),
+                    trait_ref: bound.trait_ref.clone(),
+                    assoc: index as u32,
+                })),
+            };
+            if !found.contains(&ty) {
+                found.push(ty);
+            }
+        }
+        let shown = self.env.display(subject, cx.generics);
+        match found.len() {
+            1 => found.remove(0),
+            0 => {
+                diags.push(Diagnostic::error(
+                    span,
+                    format!(
+                        "`{shown}` has no associated type `{name}`: no bound on `{shown}` names a \
+                         trait that declares one"
+                    ),
+                ));
+                Ty::Error
+            }
+            _ => {
+                diags.push(Diagnostic::error(
+                    span,
+                    format!(
+                        "`{shown}::{name}` could be the associated type of more than one of the \
+                         traits `{shown}` is bound by"
+                    ),
+                ));
+                Ty::Error
+            }
+        }
+    }
+
+    /// A trait, also one of the package under construction once it is resolved.
+    pub fn trait_info(&self, id: DefId) -> Option<&'a TraitDef> {
+        self.own_trait_defs.and_then(|m| m.get(&id)).or_else(|| self.env.trait_def(id))
+    }
+
+    /// Bounds with the supertraits they bring with them.
+    pub fn elaborate(&self, bounds: &[Bound]) -> Vec<Bound> {
+        crate::traits::elaborate_with(|id| self.trait_info(id), bounds)
+    }
+
+    /// One bound of `ty`: the trait, and what it says the trait's associated types are.
+    fn resolve_bound(
+        &self,
+        ty: &Ty,
+        bound: &TraitBoundRef,
+        cx: &TyCx,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<Bound> {
+        if bound.maybe {
+            if !is_maybe_sized(bound) || !matches!(ty, Ty::Param(_)) {
+                diags.push(Diagnostic::error(
+                    bound.span,
+                    "`?` is only written in `T: ?Sized`, which lets a type parameter stand for a \
+                     `dyn` type",
+                ));
+            }
+            return None;
+        }
+        let trait_ref = self.resolve_trait_ref(bound, cx, diags)?;
+        let mut assoc_eq: Vec<(u32, Ty)> = Vec::new();
+        for (name, value) in &bound.assoc {
+            let names = self.trait_info(trait_ref.trait_id).map(|t| t.assoc_types.as_slice());
+            let Some(index) = names.and_then(|n| n.iter().position(|a| a == name)) else {
+                let hint = crate::ty::did_you_mean(name, names.unwrap_or(&[]).iter().map(String::as_str));
+                diags.push(Diagnostic::error(
+                    bound.span,
+                    format!("trait `{}` has no associated type `{name}`{hint}", bound.path.join("::")),
+                ));
+                continue;
+            };
+            let value = self.resolve_type(value, cx, diags);
+            if assoc_eq.iter().any(|(i, _)| *i == index as u32) {
+                diags.push(Diagnostic::error(bound.span, format!("`{name}` is given more than once")));
+            } else {
+                assoc_eq.push((index as u32, value));
+            }
+        }
+        assoc_eq.sort();
+        Some(Bound { ty: ty.clone(), trait_ref, assoc_eq })
+    }
+
+    /// What a generic parameter list and a `where` clause ask for, in the order they are
+    /// written: a bound can speak of what the ones before it bring, as in
+    /// `where I: Iterator, I::Item: Shape`. `outer` are the bounds already in scope.
+    pub fn resolve_bounds(
+        &self,
+        preds: &[WherePred],
+        cx: &TyCx,
+        outer: &[Bound],
+        diags: &mut Vec<Diagnostic>,
+    ) -> Vec<Bound> {
+        let mut out: Vec<Bound> = Vec::new();
+        let mut known: Vec<Bound> = self.elaborate(outer);
+        for pred in preds {
+            let cx = TyCx { bounds: &known, ..*cx };
+            let ty = self.resolve_type(&pred.subject, &cx, diags);
+            if !matches!(ty, Ty::Param(_) | Ty::Proj(_) | Ty::Error) {
+                diags.push(Diagnostic::error(
+                    pred.span,
+                    "a bound is written on a type parameter, as in `T: Shape`, or on an \
+                     associated type of one, as in `T::Item: Shape`",
+                ));
+                continue;
+            }
+            let mut added = false;
+            for bound in &pred.bounds {
+                if let Some(bound) = self.resolve_bound(&ty, bound, &cx, diags)
+                    && ty != Ty::Error
+                    && !out.contains(&bound)
+                {
+                    out.push(bound);
+                    added = true;
+                }
+            }
+            if added {
+                let all: Vec<Bound> = outer.iter().chain(&out).cloned().collect();
+                known = self.elaborate(&all);
+            }
+        }
+        out
+    }
+
+    /// The constant a path names.
+    pub fn const_id(&self, path: &[String]) -> Result<DefId, String> {
+        let shown = path.join("::");
+        let (pkg, used) = self.package_prefix(path);
+        let id = match (pkg, &path[used..]) {
+            (None, [name]) => match self.value_named(name) {
+                Some(Res::Value(id)) => Some(id),
+                _ => None,
+            },
+            (Some(pkg), [name]) => self.in_package(&pkg, name, false)?,
+            _ => None,
+        };
+        id.ok_or_else(|| format!("cannot find constant `{shown}`"))
+    }
+
+    /// The value of a constant that has been evaluated already.
+    pub fn const_value(&self, path: &[String]) -> Result<Lit, String> {
+        let id = self.const_id(path)?;
+        self.own_consts
+            .and_then(|consts| consts.get(&id))
+            .or_else(|| self.env.const_sig(id))
+            .map(|c| c.value.clone())
+            .ok_or_else(|| format!("`{}` is not a constant", path.join("::")))
+    }
+
+    /// The value of a constant expression that only refers to finished constants.
+    pub fn eval_const(&self, expr: &ConstExpr) -> Result<Lit, String> {
+        consteval::eval(expr, &mut |path| self.const_value(path))
+    }
+
+    /// The length an array type or `[value; N]` expression gives.
+    pub fn array_len(&self, expr: &ConstExpr) -> Result<u64, String> {
+        match self.eval_const(expr)? {
+            Lit::Int(n) => u64::try_from(n).map_err(|_| "an array length cannot be negative".to_string()),
+            _ => Err("an array length must be an integer".to_string()),
+        }
+    }
+
+    /// Resolve a type path to an ADT id.
+    pub fn resolve_type_path(&self, segments: &[String]) -> Result<DefId, String> {
+        let (pkg, used) = self.package_prefix(segments);
+        let rest = &segments[used..];
+        match (pkg, rest) {
+            (None, [name]) => self.type_named(name).ok_or_else(|| {
+                self.env.read_interface(self.pkg);
+                let prelude = ["Option", "Result", "Vec", "String", "Map", "str", "bool", "char"];
+                let known = self.types.keys().map(String::as_str).chain(prelude);
+                format!("cannot find type `{name}`{}", crate::ty::did_you_mean(name, known))
+            }),
+            (Some(pkg), [name]) => self
+                .in_package(&pkg, name, true)?
+                .ok_or_else(|| format!("cannot find type `{name}` in `{}`", pkg.replace('/', "::"))),
+            _ => Err(format!("cannot find type `{}`", segments.join("::"))),
+        }
+    }
+
+    pub fn resolve_type(&self, tr: &TypeRef, cx: &TyCx, diags: &mut Vec<Diagnostic>) -> Ty {
+        match tr {
+            TypeRef::Path { segments, args, span } => {
+                if let [name] = segments.as_slice() {
+                    if let Some(i) = cx.generics.iter().position(|g| g == name) {
+                        return Ty::Param(i as u32);
+                    }
+                    if name == "Self" {
+                        return match cx.self_ty {
+                            Some(t) => t.clone(),
+                            None => {
+                                diags.push(Diagnostic::error(
+                                    *span,
+                                    "`Self` is only available inside an `impl` block",
+                                ));
+                                Ty::Error
+                            }
+                        };
+                    }
+                    if args.is_empty()
+                        && let Some((_, ty)) = cx.assoc.iter().find(|(n, _)| n == name)
+                    {
+                        return ty.clone();
+                    }
+                    if let Some(prim) = primitive_type(name)
+                        && self.type_named(name).is_none() {
+                            return prim;
+                        }
+                }
+                // `T::Item`, `Self::Item`: an associated type
+                if let [first, name] = segments.as_slice()
+                    && args.is_empty()
+                {
+                    let subject = match cx.generics.iter().position(|g| g == first) {
+                        Some(i) => Some(Ty::Param(i as u32)),
+                        None if first == "Self" => cx.self_ty.cloned(),
+                        None => None,
+                    };
+                    if let Some(subject) = subject {
+                        if first == "Self"
+                            && let Some((_, ty)) = cx.assoc.iter().find(|(n, _)| n == name)
+                        {
+                            return ty.clone();
+                        }
+                        return self.projection(&subject, name, cx, *span, diags);
+                    }
+                }
+                let id = match self.resolve_type_path(segments) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        diags.push(Diagnostic::error(*span, msg));
+                        return Ty::Error;
+                    }
+                };
+                if self.trait_arity(id).is_some() {
+                    diags.push(Diagnostic::error(
+                        *span,
+                        format!(
+                            "`{}` is a trait, not a type; a trait says what a type can do and is \
+                             used as a bound",
+                            segments.join("::")
+                        ),
+                    ));
+                    return Ty::Error;
+                }
+                let arity = self.arity(id);
+                if args.len() != arity {
+                    diags.push(Diagnostic::error(
+                        *span,
+                        format!(
+                            "type `{}` takes {arity} generic argument{} but {} {} supplied",
+                            segments.join("::"),
+                            if arity == 1 { "" } else { "s" },
+                            args.len(),
+                            if args.len() == 1 { "was" } else { "were" },
+                        ),
+                    ));
+                    return Ty::Error;
+                }
+                // a `dyn` type can be the argument of a `?Sized` type parameter: `Box<dyn Shape>`
+                let unsized_params = self
+                    .own_unsized
+                    .and_then(|m| m.get(&id))
+                    .or_else(|| self.env.adt(id).map(|a| &a.maybe_unsized));
+                let resolved = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| match a {
+                        TypeRef::Dyn(bound) if unsized_params.is_some_and(|u| u.contains(&(i as u32))) => {
+                            self.resolve_dyn(bound, cx, diags)
+                        }
+                        other => self.resolve_type(other, cx, diags),
+                    })
+                    .collect();
+                Ty::Adt(id, resolved)
+            }
+            // behind a pointer is where a `dyn` value lives
+            TypeRef::Ref(t, m) => match &**t {
+                TypeRef::Dyn(bound) => Ty::Ref(Box::new(self.resolve_dyn(bound, cx, diags)), *m),
+                other => Ty::Ref(Box::new(self.resolve_type(other, cx, diags)), *m),
+            },
+            TypeRef::Ptr(t) => match &**t {
+                TypeRef::Dyn(bound) => Ty::Ptr(Box::new(self.resolve_dyn(bound, cx, diags))),
+                other => Ty::Ptr(Box::new(self.resolve_type(other, cx, diags))),
+            },
+            TypeRef::Array(t, len, span) => {
+                let elem = self.resolve_type(t, cx, diags);
+                let len = match len {
+                    Some(expr) => self.array_len(expr),
+                    None => Err("an array length must be a constant expression".to_string()),
+                };
+                match len {
+                    Ok(n) => Ty::Array(Box::new(elem), n),
+                    Err(message) => {
+                        diags.push(Diagnostic::error(*span, message));
+                        Ty::Error
+                    }
+                }
+            }
+            TypeRef::Slice(t) => Ty::Slice(Box::new(self.resolve_type(t, cx, diags)), false),
+            TypeRef::SliceMut(t) => Ty::Slice(Box::new(self.resolve_type(t, cx, diags)), true),
+            TypeRef::FnPtr(ps, r) => Ty::FnPtr(
+                ps.iter().map(|p| self.resolve_type(p, cx, diags)).collect(),
+                Box::new(self.resolve_type(r, cx, diags)),
+            ),
+            TypeRef::Tuple(elems, span) => {
+                let elems: Vec<Ty> = elems.iter().map(|t| self.resolve_type(t, cx, diags)).collect();
+                match self.tuple_type(elems.len()) {
+                    Some(tuple) => Ty::Adt(tuple, elems),
+                    None => {
+                        diags.push(Diagnostic::error(
+                            *span,
+                            format!("a tuple has between 2 and {MAX_TUPLE} elements"),
+                        ));
+                        Ty::Error
+                    }
+                }
+            }
+            TypeRef::Closure(kind, ps, r) => {
+                let sig = Ty::FnPtr(
+                    ps.iter().map(|p| self.resolve_type(p, cx, diags)).collect(),
+                    Box::new(self.resolve_type(r, cx, diags)),
+                );
+                match self.core_type(kind.type_name()) {
+                    Some(closure) => Ty::Adt(closure, vec![sig]),
+                    None => Ty::Error,
+                }
+            }
+            TypeRef::Dyn(bound) => {
+                // resolved all the same, so that what is wrong with it is said as well
+                self.resolve_dyn(bound, cx, diags);
+                diags.push(Diagnostic::error(
+                    bound.span,
+                    format!(
+                        "a `dyn` value has no size of its own: it lives behind a pointer, as in \
+                         `&dyn {0}` or `Box<dyn {0}>`",
+                        bound.path.join("::")
+                    ),
+                ));
+                Ty::Error
+            }
+            TypeRef::Unit => Ty::Unit,
+            TypeRef::Never => Ty::Never,
+            TypeRef::Infer(_) if cx.holes => HOLE,
+            TypeRef::Infer(span) => {
+                diags.push(Diagnostic::error(
+                    *span,
+                    "`_` is a type to be worked out, which a signature cannot leave open; write the type",
+                ));
+                Ty::Error
+            }
+            TypeRef::Error => Ty::Error,
+        }
+    }
+
+    /// A type of the core library, also while the core library itself is being built.
+    pub fn core_type(&self, name: &str) -> Option<DefId> {
+        if self.pkg == CORE { self.local_named(name, true) } else { self.env.core_type(name) }
+    }
+
+    /// The type behind a tuple of `len` elements written `(a, b, ..)`.
+    pub fn tuple_type(&self, len: usize) -> Option<DefId> {
+        if !(2..=MAX_TUPLE).contains(&len) {
+            return None;
+        }
+        self.core_type(&format!("Tuple{len}"))
+    }
+}
+
+/// The most elements a tuple, and the most variables a closure's captures, can have.
+pub const MAX_TUPLE: usize = 8;
+

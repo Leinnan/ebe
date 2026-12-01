@@ -1,0 +1,57 @@
+// A small tour of Ebe: packages, structs and enums, `Result` with `?`, collections,
+// destructors and `defer`.
+
+use core::fs;
+use core::io;
+use store::{Item, Store, StoreError};
+
+enum AppError {
+    Store(StoreError),
+    Io(io::Error),
+}
+
+struct Session {
+    /// Label of the session
+    label: str,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        println("[{}] closed", self.label);
+    }
+}
+
+fn checkout(store: &mut Store) -> Result<u64, AppError> {
+    let session = Session { label: "checkout" };
+    defer println("[{}] finished", session.label);
+    let mut paid = store.take("apple", 3)?; // StoreError -> AppError::Store
+    paid += store.take("pear", 1)?;
+    paid += store.take("fig", 40)?;
+    Ok(paid)
+}
+
+fn main() -> Result<(), AppError> {
+    let mut store = Store::new();
+    store.add(Item::new("apple", 10, 25));
+    store.add(Item::new("pear", 4, 40));
+    store.add(Item::new("fig", 12, 15));
+    println("stock is worth {} cents", store.total_cents());
+
+    match checkout(&mut store) {
+        Ok(paid) => println("paid {}", paid),
+        Err(AppError::Store(StoreError::NotEnough { name, wanted, available })) => {
+            println("cannot take {} x{}: only {} left", name, wanted, available);
+        }
+        Err(other) => println("failed: {}", other),
+    }
+
+    print("{}", store.report());
+    let path = "/tmp/ebe-inventory.txt";
+    fs::write_str(path, store.report().as_str())?; // io::Error -> AppError::Io
+    let saved = fs::read_to_string(path)?;
+    println("saved {} bytes", saved.len());
+
+    store.take("durian", 1)?;
+    println("not reached");
+    Ok(())
+}

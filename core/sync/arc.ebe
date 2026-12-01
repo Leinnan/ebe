@@ -1,0 +1,131 @@
+//! `Arc<T>`: a value with several owners, on any thread, dropped when the last of them is.
+
+use core::{alloc, dealloc};
+
+/// The room in front of the value, where the number of owners is kept. Two words, so
+/// that the value behind it is aligned for any type.
+const HEADER: usize = 16;
+
+/// A value on the heap that is owned by every `Arc` made for it: `clone` makes another
+/// owner, which costs one atomic step and copies nothing, and the value is dropped when
+/// the last owner is. That makes it the way for threads to share a value none of them
+/// outlives.
+///
+/// What an `Arc` holds is read through it like what a `Box` holds, and cannot be changed
+/// through it: several owners may be reading. Put a `Mutex` or an `Atomic` inside for what
+/// has to change.
+///
+/// ```
+/// let names: Arc<Vec<String>> = Arc::new(load_names());
+/// let mine = names.clone();
+/// let worker = thread::spawn(|| mine.len());
+/// println("{} {}", names.len(), worker.join());
+/// ```
+///
+/// An `Arc<Circle>` becomes an `Arc<dyn Shape>` wherever one is expected.
+pub struct Arc<T: ?Sized> {
+    ptr: *T,
+}
+
+impl<T> Arc<T> {
+    /// Move a value to the heap, with this `Arc` as its first owner.
+    pub fn new(value: T) -> Arc<T> {
+        unchecked {
+            let block = alloc::<u8>(HEADER + size_of::<T>());
+            (block as *usize).write(1);
+            let ptr = block.add(HEADER) as *T;
+            ptr.write(value);
+            Arc { ptr }
+        }
+    }
+}
+
+impl<T: ?Sized> Arc<T> {
+    /// Where the number of owners is kept.
+    fn owners(&self) -> *usize {
+        unchecked { (self.ptr as *u8).offset(0 - (HEADER as isize)) as *usize }
+    }
+
+    /// Another owner of the same value.
+    pub fn share(&self) -> Arc<T> {
+        unchecked {
+            atomic_add(self.owners(), 1);
+        }
+        Arc { ptr: self.ptr }
+    }
+
+    /// How many owners the value has at the moment. Other threads may be making and
+    /// dropping owners as this is read.
+    pub fn strong_count(&self) -> usize {
+        unchecked { atomic_load(self.owners()) }
+    }
+
+    /// Whether two `Arc`s own the same value, not merely equal ones.
+    pub fn ptr_eq(&self, other: &Arc<T>) -> bool {
+        unchecked { self.ptr as *u8 == other.ptr as *u8 }
+    }
+
+    /// A reference to the value.
+    pub fn as_ref(&self) -> &T {
+        unchecked { &*self.ptr }
+    }
+}
+
+impl<T: ?Sized> Deref for Arc<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unchecked { &*self.ptr }
+    }
+}
+
+impl<T: ?Sized> Clone for Arc<T> {
+    fn clone(&self) -> Arc<T> {
+        self.share()
+    }
+}
+
+impl<T: ?Sized> Drop for Arc<T> {
+    fn drop(&mut self) {
+        unchecked {
+            let owners = self.owners();
+            if atomic_sub(owners, 1) == 1 {
+                drop_in_place(self.ptr);
+                dealloc(owners);
+            }
+        }
+    }
+}
+
+// Every owner can read the value, from whichever thread it is on, and the last one drops
+// it there: the value has to be fit for both.
+
+unchecked impl<T: ?Sized + Send + Sync> Send for Arc<T> {}
+
+unchecked impl<T: ?Sized + Send + Sync> Sync for Arc<T> {}
+
+// An `Arc` compares, hashes and prints as what it holds.
+
+impl<T: Eq> Eq for Arc<T> {
+    fn eq(&self, other: &Arc<T>) -> bool {
+        unchecked { *self.ptr == *other.ptr }
+    }
+}
+
+impl<T: Hash> Hash for Arc<T> {
+    fn hash(&self, state: u64) -> u64 {
+        hash_of(self.as_ref(), state)
+    }
+}
+
+impl<T: ?Sized> Fmt for Arc<T> {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(self.as_ref(), out);
+    }
+}
+
+impl<T: ?Sized> Arc<T> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, out: &mut String) {
+        debug_into(self.as_ref(), out);
+    }
+}

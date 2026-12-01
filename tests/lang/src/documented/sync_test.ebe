@@ -1,0 +1,115 @@
+//! docs/language/, "Sharing a value: `Arc`", "Locks", "Channels" and "Atomics".
+
+use core::thread;
+use core::Cell;
+use core::sync::{Arc, Atomic, Condvar, Mutex, Once, RwLock, bounded, channel};
+
+fn load_names() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("a"));
+    names.push(String::from("b"));
+    names
+}
+
+#[test]
+fn documented_arc_and_locks() {
+    let names: Arc<Vec<String>> = Arc::new(load_names());
+    let mine = names.clone();
+    let worker = thread::spawn(|| mine.len());
+    assert_eq(names.len(), 2);
+    assert_eq(worker.join(), 2);
+
+    let total: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    for id in 0..4 {
+        let mine = total.clone();
+        workers.push(thread::spawn(|| {
+                    let mut list = mine.lock();
+                    list.push(id);
+                }));
+    }
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+    total.lock().push(1);
+    assert_eq(total.lock().len(), 5);
+
+    let jobs: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+    let arrived = Arc::new(Condvar::new());
+    let (their_jobs, their_signal) = (jobs.clone(), arrived.clone());
+    let producer = thread::spawn(|| {
+            their_jobs.lock().push(42);
+            their_signal.notify_one();
+        });
+    {
+        let mut queue = jobs.lock();
+        while queue.is_empty() {
+            arrived.wait(&mut queue);
+        }
+        assert_eq(queue.pop(), Some(42));
+    }
+    producer.join();
+
+    let table = RwLock::new(5);
+    *table.write() += 1;
+    let once = Once::new();
+    let calls: Atomic<i32> = Atomic::new(0);
+    let set_up = &calls;
+    once.call(|| {
+            set_up.fetch_add(1);
+        });
+    once.call(|| {
+            set_up.fetch_add(10);
+        });
+    assert_eq(calls.load(), 1);
+    let cell = Cell::new(1);
+    cell.set(cell.get() + 1);
+    assert_eq(*table.read(), 6);
+    assert_eq(cell.get(), 2);
+}
+
+fn drop_it<T>(_value: T) {}
+
+#[test]
+fn documented_channels() {
+    let (sender, receiver) = channel::<String>();
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    for id in 0..4 {
+        let mine = sender.clone();
+        workers.push(thread::spawn(|| {
+                    mine.send(format("worker {} is done", id)).unwrap();
+                }));
+    }
+    drop_it(sender);
+    let mut messages: Vec<String> = Vec::new();
+    for message in receiver {
+        messages.push(message);
+    }
+    messages.sort();
+    assert_eq(format("{}", messages), "[worker 0 is done, worker 1 is done, worker 2 is done, worker 3 is done]");
+
+    let (numbers, results) = bounded::<i32>(2);
+    let adder = thread::spawn_with(results, |results| {
+            let mut sum = 0;
+            for n in results {
+                sum += n;
+            }
+            sum
+        });
+    for n in 1..=10 {
+        numbers.send(n).unwrap();
+    }
+    drop_it(numbers);
+    assert_eq(adder.join(), 55);
+}
+
+#[test]
+fn documented_atomics() {
+    let hits: Atomic<u64> = Atomic::new(0);
+    assert_eq(hits.fetch_add(1), 0);
+    hits.store(10);
+    assert_eq(hits.swap(20), 10);
+    assert_eq(format("{:?}", hits.compare_exchange(20, 30)), "Ok(20)");
+    assert_eq(format("{:?}", hits.compare_exchange(20, 40)), "Err(30)");
+    assert_eq(hits.load(), 30);
+}

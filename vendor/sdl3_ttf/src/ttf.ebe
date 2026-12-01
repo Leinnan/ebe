@@ -1,0 +1,231 @@
+//! Fonts and text.
+
+use sdl3;
+use sdl3::{Color, Renderer, Surface, cstr, error};
+use sdl3_ttf::sys;
+
+/// Start SDL_ttf, before opening fonts.
+pub fn init() -> Result<(), String> {
+    sdl3::check(unchecked { sys::TTF_Init() })
+}
+
+/// Stop SDL_ttf, after closing every font.
+pub fn quit() {
+    unchecked {
+        sys::TTF_Quit();
+    }
+}
+
+/// The version of SDL_ttf: (major, minor, micro).
+pub fn version() -> (i32, i32, i32) {
+    let v = unchecked { sys::TTF_Version() };
+    (v / 1000000, v / 1000 % 1000, v % 1000)
+}
+
+fn sdl_color(c: Color) -> sdl3::sys::SDL_Color {
+    sdl3::sys::SDL_Color { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+fn surface_or_error(raw: *sdl3::sys::SDL_Surface) -> Result<Surface, String> {
+    if unchecked { raw.is_null() } { Err(error()) } else { Ok(Surface::from_raw(raw)) }
+}
+
+/// A font at a size: a handle. Close it once with `close`.
+#[copy]
+pub struct Font {
+    raw: *sys::TTF_Font,
+    /// The bytes of a font opened from memory, which live as long as the font.
+    data: *u8,
+}
+
+impl Font {
+    /// A TrueType or OpenType font file, at `size` points.
+    pub fn open(path: str, size: f32) -> Result<Font, String> {
+        let raw = unchecked { sys::TTF_OpenFont(cstr(path), size) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Font { raw: raw, data: null::<u8>() }) }
+    }
+
+    /// A font file's bytes, already in memory; the font keeps a copy.
+    pub fn from_bytes(bytes: [u8], size: f32) -> Result<Font, String> {
+        unchecked {
+            let data = sdl3::sys::SDL_malloc(bytes.len());
+            sdl3::sys::SDL_memcpy(data, bytes.ptr(), bytes.len());
+            let io = sdl3::sys::SDL_IOFromConstMem(data, bytes.len());
+            let raw = sys::TTF_OpenFontIO(io, true, size);
+            if raw.is_null() {
+                sdl3::sys::SDL_free(data);
+                return Err(error());
+            }
+            Ok(Font { raw: raw, data: data })
+        }
+    }
+
+    /// The `TTF_Font *`, for the functions of `sdl3_ttf::sys`.
+    pub fn raw(self) -> *sys::TTF_Font {
+        self.raw
+    }
+
+    /// The size in points.
+    pub fn size(self) -> f32 {
+        unchecked { sys::TTF_GetFontSize(self.raw) }
+    }
+
+    /// Change the size, in points. The texts made with the font change with it.
+    pub fn set_size(self, size: f32) -> bool {
+        unchecked { sys::TTF_SetFontSize(self.raw, size) }
+    }
+
+    /// `STYLE_NORMAL`, or a combination of `STYLE_BOLD`, `STYLE_ITALIC`, `STYLE_UNDERLINE` and
+    /// `STYLE_STRIKETHROUGH`.
+    pub fn set_style(self, style: u32) {
+        unchecked {
+            sys::TTF_SetFontStyle(self.raw, style);
+        }
+    }
+
+    /// Draw the outline of the glyphs only, `pixels` wide; 0 for whole glyphs.
+    pub fn set_outline(self, pixels: i32) -> bool {
+        unchecked { sys::TTF_SetFontOutline(self.raw, pixels) }
+    }
+
+    /// Pixels from the top of the tallest glyph to the bottom of the lowest.
+    pub fn height(self) -> i32 {
+        unchecked { sys::TTF_GetFontHeight(self.raw) }
+    }
+
+    /// Pixels from one line to the next.
+    pub fn line_skip(self) -> i32 {
+        unchecked { sys::TTF_GetFontLineSkip(self.raw) }
+    }
+
+    /// Pixels above the baseline.
+    pub fn ascent(self) -> i32 {
+        unchecked { sys::TTF_GetFontAscent(self.raw) }
+    }
+
+    /// Pixels below the baseline, negative.
+    pub fn descent(self) -> i32 {
+        unchecked { sys::TTF_GetFontDescent(self.raw) }
+    }
+
+    /// The size the text takes on one line, in pixels.
+    pub fn size_of(self, text: str) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        unchecked {
+            sys::TTF_GetStringSize(self.raw, text.ptr(), text.len(), &mut w as *i32, &mut h as *i32);
+        }
+        (w, h)
+    }
+
+    /// The text on one line, anti-aliased, on a transparent surface.
+    pub fn render_blended(self, text: str, color: Color) -> Result<Surface, String> {
+        surface_or_error(unchecked { sys::TTF_RenderText_Blended(self.raw, text.ptr(), text.len(), sdl_color(color)) })
+    }
+
+    /// The text broken into lines `width` pixels wide at most (and at its newlines), on a
+    /// transparent surface.
+    pub fn render_blended_wrapped(self, text: str, color: Color, width: i32) -> Result<Surface, String> {
+        surface_or_error(unchecked { sys::TTF_RenderText_Blended_Wrapped(self.raw, text.ptr(), text.len(), sdl_color(color), width) })
+    }
+
+    /// The text on one line, in hard-edged pixels without anti-aliasing.
+    pub fn render_solid(self, text: str, color: Color) -> Result<Surface, String> {
+        surface_or_error(unchecked { sys::TTF_RenderText_Solid(self.raw, text.ptr(), text.len(), sdl_color(color)) })
+    }
+
+    /// Close the font. Destroy the `Text`s made with it first.
+    pub fn close(self) {
+        unchecked {
+            sys::TTF_CloseFont(self.raw);
+            if !self.data.is_null() {
+                sdl3::sys::SDL_free(self.data);
+            }
+        }
+    }
+}
+
+/// What lays out `Text`s and draws them with a renderer, caching their glyphs as textures.
+/// A handle: destroy it once with `destroy`, after the texts and before the renderer.
+#[copy]
+pub struct TextEngine {
+    raw: *sys::TTF_TextEngine,
+}
+
+impl TextEngine {
+    /// A text engine that draws with `renderer`.
+    pub fn for_renderer(renderer: Renderer) -> Result<TextEngine, String> {
+        let raw = unchecked { sys::TTF_CreateRendererTextEngine(renderer.raw()) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(TextEngine { raw: raw }) }
+    }
+
+    /// The `TTF_TextEngine *`, for the functions of `sdl3_ttf::sys`.
+    pub fn raw(self) -> *sys::TTF_TextEngine {
+        self.raw
+    }
+
+    /// Destroy the engine, after the texts made with it and before the renderer.
+    pub fn destroy(self) {
+        unchecked {
+            sys::TTF_DestroyRendererTextEngine(self.raw);
+        }
+    }
+}
+
+/// Text laid out once and drawn as often as needed, the fast way to draw text that changes
+/// rarely. A handle: destroy it once with `destroy`.
+#[copy]
+pub struct Text {
+    raw: *sys::TTF_Text,
+}
+
+impl Text {
+    /// `text` laid out in `font`, to be drawn with `engine`. It is white until
+    /// [Text::set_color].
+    pub fn new(engine: TextEngine, font: Font, text: str) -> Result<Text, String> {
+        let raw = unchecked { sys::TTF_CreateText(engine.raw, font.raw, text.ptr(), text.len()) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Text { raw: raw }) }
+    }
+
+    /// The `TTF_Text *`, for the functions of `sdl3_ttf::sys`.
+    pub fn raw(self) -> *sys::TTF_Text {
+        self.raw
+    }
+
+    /// Replace the text.
+    pub fn set(self, text: str) -> bool {
+        unchecked { sys::TTF_SetTextString(self.raw, text.ptr(), text.len()) }
+    }
+
+    /// The colour the text is drawn in.
+    pub fn set_color(self, c: Color) -> bool {
+        unchecked { sys::TTF_SetTextColor(self.raw, c.r, c.g, c.b, c.a) }
+    }
+
+    /// Break lines at `width` pixels; 0 breaks them at newlines only.
+    pub fn set_wrap_width(self, width: i32) -> bool {
+        unchecked { sys::TTF_SetTextWrapWidth(self.raw, width) }
+    }
+
+    /// The size the laid-out text takes, in pixels.
+    pub fn size(self) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        unchecked {
+            sys::TTF_GetTextSize(self.raw, &mut w as *i32, &mut h as *i32);
+        }
+        (w, h)
+    }
+
+    /// Draw the text with its top left corner at `x`, `y`.
+    pub fn draw(self, x: f32, y: f32) -> bool {
+        unchecked { sys::TTF_DrawRendererText(self.raw, x, y) }
+    }
+
+    /// Destroy the text, before its engine and its font.
+    pub fn destroy(self) {
+        unchecked {
+            sys::TTF_DestroyText(self.raw);
+        }
+    }
+}

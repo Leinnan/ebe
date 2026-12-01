@@ -1,0 +1,72 @@
+//! Reading any value through its description.
+
+use core::reflect;
+
+#[reflect]
+struct All {
+    flag: bool, small: i8, wide: u64, ratio: f32, letter: char, text: str, name: String, unit: (),
+    inner: Inner, pair: (i32, String), maybe: Option<i16>, nothing: Option<String>,
+    shapes: Vec<Shape>, grid: [u16; 3], view: [i32], ages: Map<String, u8>,
+    link: &Inner, raw: *Inner, callback: fn(i32) -> i32, nested: Vec<Vec<Option<Inner>>>,
+}
+
+fn twice(n: i32) -> i32 {
+    n * 2
+}
+
+#[test]
+fn any_value_can_be_read_through_its_description() {
+    let numbers = [10, 20, 30];
+    let target = Inner { a: 9, b: -9 };
+    let mut ages: Map<String, u8> = Map::new();
+    ages.insert(String::from("ada"), 36);
+    ages.insert(String::from("bob"), 41);
+    let mut shapes: Vec<Shape> = Vec::new();
+    shapes.push(Shape::Empty);
+    shapes.push(Shape::Circle(1.5));
+    shapes.push(Shape::Rect { w: 2.0, h: 3.25 });
+    let mut row: Vec<Option<Inner>> = Vec::new();
+    row.push(Some(Inner { a: 1, b: 2 }));
+    row.push(None);
+    let mut nested: Vec<Vec<Option<Inner>>> = Vec::new();
+    nested.push(row);
+    nested.push(Vec::new());
+    let all = All {
+        flag: true, small: -128, wide: 18446744073709551615, ratio: 0.5, letter: 'x', text: "borrowed",
+        name: String::from("owned"), unit: (),
+        inner: Inner { a: 255, b: -5000000000 }, pair: (7, String::from("seven")),
+        maybe: Some(-3), nothing: None,
+        shapes, grid: [1, 2, 3], view: numbers.as_slice(), ages,
+        link: &target, raw: null(), callback: twice, nested,
+    };
+    let expected = [
+        "All{flag=true, small=-128, wide=18446744073709551615u, ratio=0.50, letter='x', ",
+        "text=\"borrowed\", name=\"owned\", unit=(), inner=Inner{a=255u, b=-5000000000}, ",
+        "pair=(i32, String){_0=7, _1=\"seven\"}, maybe=-3, nothing=null, ",
+        "shapes=[Empty, Circle{0=1.50}, Rect{w=2.00, h=3.25}], grid=[1u, 2u, 3u], ",
+        "view=[10, 20, 30], ages=<\"ada\": 36u, \"bob\": 41u>, link=&Inner{a=9u, b=-9}, ",
+        "raw=null-pointer, callback=<fn(i32) -> i32>, ",
+        "nested=[[Inner{a=1u, b=2}, null], []]}",
+    ];
+    assert_eq(show(&all), "".join(expected.as_slice()));
+
+    // values that are not inside anything
+    assert_eq(show(&42), "42");
+    assert_eq(show(&"text"), "\"text\"");
+    assert_eq(show(&(1, 2.5)), "(i32, f64){_0=1, _1=2.50}");
+    let r = reflect::of(&all);
+    assert_eq(r.field("small").unwrap().as_i64().unwrap(), -128);
+    assert(r.field("missing").is_none());
+    assert(r.field("wide").unwrap().as_i64().is_none());
+    assert(r.field("small").unwrap().as_u64().is_none());
+    assert(r.field("flag").unwrap().as_i64().is_none());
+    assert(r.field("name").unwrap().as_bool().is_none());
+    assert_eq(r.field("inner").unwrap().downcast::<Inner>().unwrap().b, -5000000000);
+    assert(r.field("inner").unwrap().downcast::<Shape>().is_none());
+    let name = String::from("bob");
+    assert_eq(r.field("ages").unwrap().get(reflect::of(&name)).unwrap().as_u64().unwrap(), 41);
+    assert(r.field("ages").unwrap().get(reflect::of(&String::from("eve"))).is_none());
+
+    // `{}` on a value seen through its description prints the value
+    assert_eq(format("{} | {} | {}", r.field("inner").unwrap(), r.field("maybe").unwrap(), r.info()), "Inner { a: 255, b: -5000000000 } | Some(-3) | reflection::values::All");
+}

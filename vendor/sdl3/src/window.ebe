@@ -1,0 +1,253 @@
+//! Windows: opening them, their size and place on the desktop, their title, icon and state,
+//! and text input.
+
+use core::app;
+use sdl3::sys;
+
+/// A window: a handle, so copies stand for the same window. Destroy it once with `destroy`.
+#[copy]
+pub struct Window {
+    raw: *sys::SDL_Window,
+}
+
+impl Window {
+    /// Open a window of `w` by `h` (in the desktop's coordinates, which are pixels divided by
+    /// the display's scale). `flags` is 0 or a combination such as
+    /// `WINDOW_RESIZABLE | WINDOW_HIGH_PIXEL_DENSITY`.
+    pub fn new(title: str, w: i32, h: i32, flags: u64) -> Result<Window, String> {
+        let raw = unchecked { sys::SDL_CreateWindow(cstr(title), w, h, flags) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Window { raw: raw }) }
+    }
+
+    /// A window SDL made elsewhere, such as through the C API.
+    pub fn from_raw(raw: *sys::SDL_Window) -> Window {
+        Window { raw: raw }
+    }
+
+    /// The window from an event's `window_id`.
+    pub fn from_id(id: u32) -> Option<Window> {
+        let raw = unchecked { sys::SDL_GetWindowFromID(id) };
+        if unchecked { raw.is_null() } { None } else { Some(Window { raw: raw }) }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Window {
+        self.raw
+    }
+
+    /// Show a PNG as the icon of the window: in the title bar and the task bar, and in the
+    /// Dock on macOS. A PNG larger than 128 pixels is scaled down to that.
+    pub fn set_icon_png(self, png: [u8]) -> Result<(), String> {
+        unchecked {
+            let stream = sys::SDL_IOFromConstMem(png.ptr(), png.len());
+            if stream.is_null() {
+                return Err(error());
+            }
+            let mut surface = sys::SDL_LoadPNG_IO(stream, true);
+            if surface.is_null() {
+                return Err(error());
+            }
+            // X11 takes a window's icon in one request, which an icon larger than this
+            // does not fit in
+            if (*surface).w > 128 || (*surface).h > 128 {
+                let scaled = sys::SDL_ScaleSurface(surface, 128, 128, SCALEMODE_LINEAR);
+                sys::SDL_DestroySurface(surface);
+                if scaled.is_null() {
+                    return Err(error());
+                }
+                surface = scaled;
+            }
+            let shown = sys::SDL_SetWindowIcon(self.raw, surface);
+            sys::SDL_DestroySurface(surface);
+            check(shown)
+        }
+    }
+
+    /// Show the icon `[metadata]` in ebe.toml gives the program, when it gives one.
+    pub fn use_app_icon(self) -> Result<(), String> {
+        match app::icon_png() {
+            Some(png) => self.set_icon_png(png),
+            None => Ok(()),
+        }
+    }
+
+    /// What events name the window by.
+    pub fn id(self) -> u32 {
+        unchecked { sys::SDL_GetWindowID(self.raw) }
+    }
+
+    /// The size in the desktop's coordinates.
+    pub fn size(self) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        unchecked {
+            sys::SDL_GetWindowSize(self.raw, &mut w as *i32, &mut h as *i32);
+        }
+        (w, h)
+    }
+
+    /// Resize the window, in the desktop's coordinates.
+    pub fn set_size(self, w: i32, h: i32) {
+        unchecked {
+            sys::SDL_SetWindowSize(self.raw, w, h);
+        }
+    }
+
+    /// The size in pixels, which a renderer draws on.
+    pub fn size_in_pixels(self) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        unchecked {
+            sys::SDL_GetWindowSizeInPixels(self.raw, &mut w as *i32, &mut h as *i32);
+        }
+        (w, h)
+    }
+
+    /// Pixels per unit of the window's size: 2.0 on a high-density screen with
+    /// `WINDOW_HIGH_PIXEL_DENSITY`.
+    pub fn pixel_density(self) -> f32 {
+        unchecked { sys::SDL_GetWindowPixelDensity(self.raw) }
+    }
+
+    /// How much bigger content should be drawn: the pixel density times the display's scale.
+    pub fn display_scale(self) -> f32 {
+        unchecked { sys::SDL_GetWindowDisplayScale(self.raw) }
+    }
+
+    /// Where the window's top left corner is on the desktop.
+    pub fn position(self) -> (i32, i32) {
+        let mut x = 0;
+        let mut y = 0;
+        unchecked {
+            sys::SDL_GetWindowPosition(self.raw, &mut x as *i32, &mut y as *i32);
+        }
+        (x, y)
+    }
+
+    /// Move the window's top left corner to `x`, `y` on the desktop.
+    pub fn set_position(self, x: i32, y: i32) {
+        unchecked {
+            sys::SDL_SetWindowPosition(self.raw, x, y);
+        }
+    }
+
+    /// Put the window in the middle of its display.
+    pub fn center(self) {
+        let c = WINDOWPOS_CENTERED as i32;
+        unchecked {
+            sys::SDL_SetWindowPosition(self.raw, c, c);
+        }
+    }
+
+    /// The window's title.
+    pub fn title(self) -> String {
+        from_c(unchecked { sys::SDL_GetWindowTitle(self.raw) })
+    }
+
+    /// Change the window's title.
+    pub fn set_title(self, title: str) {
+        unchecked {
+            sys::SDL_SetWindowTitle(self.raw, cstr(title));
+        }
+    }
+
+    /// The window's `WINDOW_..` flags as they are now.
+    pub fn flags(self) -> u64 {
+        unchecked { sys::SDL_GetWindowFlags(self.raw) }
+    }
+
+    /// Whether the window fills the screen.
+    pub fn is_fullscreen(self) -> bool {
+        self.flags() & WINDOW_FULLSCREEN != 0
+    }
+
+    /// Fill the screen (on the desktop's resolution) or go back to a window.
+    pub fn set_fullscreen(self, fullscreen: bool) -> bool {
+        unchecked { sys::SDL_SetWindowFullscreen(self.raw, fullscreen) }
+    }
+
+    /// Let the user resize the window, or stop them.
+    pub fn set_resizable(self, resizable: bool) {
+        unchecked {
+            sys::SDL_SetWindowResizable(self.raw, resizable);
+        }
+    }
+
+    /// Keep the user from making the window smaller than `w` by `h`, in the desktop's coordinates.
+    pub fn set_minimum_size(self, w: i32, h: i32) {
+        unchecked {
+            sys::SDL_SetWindowMinimumSize(self.raw, w, h);
+        }
+    }
+
+    /// Show the window, such as one made with `WINDOW_HIDDEN`.
+    pub fn show(self) {
+        unchecked {
+            sys::SDL_ShowWindow(self.raw);
+        }
+    }
+
+    /// Hide the window.
+    pub fn hide(self) {
+        unchecked {
+            sys::SDL_HideWindow(self.raw);
+        }
+    }
+
+    /// Ask for the window to come to the front and take the focus.
+    pub fn raise(self) {
+        unchecked {
+            sys::SDL_RaiseWindow(self.raw);
+        }
+    }
+
+    /// Make the window as large as the desktop allows.
+    pub fn maximize(self) {
+        unchecked {
+            sys::SDL_MaximizeWindow(self.raw);
+        }
+    }
+
+    /// Shrink the window to the task bar or the Dock.
+    pub fn minimize(self) {
+        unchecked {
+            sys::SDL_MinimizeWindow(self.raw);
+        }
+    }
+
+    /// Bring a maximised or minimised window back to its size and place.
+    pub fn restore(self) {
+        unchecked {
+            sys::SDL_RestoreWindow(self.raw);
+        }
+    }
+
+    /// Hide the mouse and report only its movement while the window has the focus, as
+    /// first-person games want.
+    pub fn set_relative_mouse_mode(self, on: bool) -> bool {
+        unchecked { sys::SDL_SetWindowRelativeMouseMode(self.raw, on) }
+    }
+
+    /// Send `Event::TextInput` for what the user types (and show the on-screen keyboard where
+    /// there is one), until `stop_text_input`.
+    pub fn start_text_input(self) -> bool {
+        unchecked { sys::SDL_StartTextInput(self.raw) }
+    }
+
+    /// Stop sending `Event::TextInput` (and hide the on-screen keyboard).
+    pub fn stop_text_input(self) -> bool {
+        unchecked { sys::SDL_StopTextInput(self.raw) }
+    }
+
+    /// Whether `start_text_input` is in effect for the window.
+    pub fn text_input_active(self) -> bool {
+        unchecked { sys::SDL_TextInputActive(self.raw) }
+    }
+
+    /// Close the window. Destroy its renderer first.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroyWindow(self.raw);
+        }
+    }
+}

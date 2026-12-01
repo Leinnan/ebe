@@ -1,0 +1,54 @@
+//! `Cell<T>`: a value that changes through a shared reference, on one thread. For values
+//! that several threads change, see [core::sync::Atomic] and [core::sync::Mutex].
+
+/// A value that can be replaced through a `&`: `set` takes `&self`. That is what a field
+/// needs to change while the value it is part of is only borrowed, and what a
+/// `#[thread_local] static` is made of.
+///
+/// Nothing guards the value, so a `Cell` is not `Sync`: it stays on one thread at a time.
+/// For a value that several threads change, use an `Atomic` or a `Mutex`.
+pub struct Cell<T> {
+    value: T,
+}
+
+impl<T> Cell<T> {
+    /// A cell holding `value`.
+    pub fn new(value: T) -> Cell<T> {
+        Cell { value }
+    }
+
+    /// A copy of the value: its `clone`.
+    pub fn get(&self) -> T {
+        self.value.clone()
+    }
+
+    /// Replace the value. The one from before is dropped.
+    pub fn set(&self, value: T) {
+        unchecked {
+            let slot = &self.value as *T;
+            let old = slot.read();
+            slot.write(value);
+            drop_value(old);
+        }
+    }
+
+    /// Replace the value and get the one from before.
+    pub fn replace(&self, value: T) -> T {
+        unchecked {
+            let slot = &self.value as *T;
+            let old = slot.read();
+            slot.write(value);
+            old
+        }
+    }
+
+    /// The value itself.
+    pub fn into_inner(self) -> T {
+        let Cell { value } = self;
+        value
+    }
+}
+
+fn drop_value<T>(_value: T) {}
+
+impl<T> !Sync for Cell<T> {}

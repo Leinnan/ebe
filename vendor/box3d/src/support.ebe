@@ -1,0 +1,89 @@
+//! Helpers the safe functions share, and settings of the whole library: the length unit,
+//! where Box3D's messages go, and its version.
+//!
+//! Box3D copies the names it is given (bodies', shapes'), so the wrappers copy their `str`
+//! arguments into one buffer per thread that only grows; the pointers stay valid until the
+//! next wrapper call on the thread.
+
+use core::Cell;
+use core::{alloc, grow};
+use box3d::sys;
+
+extern "C" {
+    fn memcpy(to: *u8, from: *u8, count: usize) -> *u8;
+    fn strlen(text: *u8) -> usize;
+}
+
+struct Scratch {
+    ptr: Cell<*u8>,
+    cap: Cell<usize>,
+}
+
+#[thread_local]
+static SCRATCH: Scratch = Scratch { ptr: Cell::new(null::<u8>()), cap: Cell::new(0) };
+
+/// A NUL-terminated copy of `text`, valid until the next wrapper call on this thread.
+fn cstr(text: str) -> *u8 {
+    let size = text.len() + 1;
+    let mut ptr = SCRATCH.ptr.get();
+    let cap = SCRATCH.cap.get();
+    if size > cap {
+        let wanted = if size < 256 { 256 } else { size * 2 };
+        unchecked {
+            ptr = if ptr.is_null() { alloc::<u8>(wanted) } else { grow(ptr, wanted) };
+        }
+        SCRATCH.ptr.set(ptr);
+        SCRATCH.cap.set(wanted);
+    }
+    unchecked {
+        memcpy(ptr, text.ptr(), text.len());
+        ptr.add(text.len()).write(0);
+    }
+    ptr
+}
+
+/// A NUL-terminated C string copied into a `String`; empty for a null pointer.
+fn from_c_str(text: *u8) -> String {
+    if unchecked { text.is_null() } {
+        return String::new();
+    }
+    unchecked { String::from_utf8_lossy(slice_from_raw(text, strlen(text))) }
+}
+
+/// Box3D's version.
+pub fn version() -> (i32, i32, i32) {
+    let v = unchecked { sys::b3GetVersion() };
+    (v.major, v.minor, v.revision)
+}
+
+/// Whether the processor runs Box3D's AVX2 code.
+pub fn is_avx2_available() -> bool {
+    unchecked { sys::b3IsAVX2Available() }
+}
+
+/// Set how many length units make a meter, before any world is made: Box3D's tolerances are
+/// tuned for meters, and a game that measures in pixels or centimeters says so here.
+pub fn set_length_units_per_meter(units: f32) {
+    unchecked {
+        sys::b3SetLengthUnitsPerMeter(units);
+    }
+}
+
+/// How many length units make a meter: 1 unless [set_length_units_per_meter] was called.
+pub fn length_units_per_meter() -> f32 {
+    unchecked { sys::b3GetLengthUnitsPerMeter() }
+}
+
+/// Send Box3D's messages (warnings about bad input, and what `World::dump_memory_stats`
+/// prints) to `log`, which is handed each message as a NUL-terminated C string. Without
+/// this they go to standard output.
+pub fn set_log(log: fn(*u8)) {
+    unchecked {
+        sys::b3SetLogFcn(log);
+    }
+}
+
+/// The message, from a C string as [set_log]'s function is handed it.
+pub fn log_message(text: *u8) -> String {
+    from_c_str(text)
+}

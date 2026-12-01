@@ -1,0 +1,661 @@
+//! Addresses: of a machine ([IpAddr], [Ipv4Addr], [Ipv6Addr]), and of a port on one
+//! ([SocketAddr]). And finding the addresses a host name stands for, with [resolve].
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::fmt_radix;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn getaddrinfo(host: *u8, service: *u8, hints: *AddrInfo, found: **AddrInfo) -> i32;
+    fn freeaddrinfo(list: *AddrInfo);
+}
+
+const AI_PASSIVE: i32 = 1;
+
+/// An IPv4 address: four numbers, `127.0.0.1`.
+#[copy]
+pub struct Ipv4Addr {
+    octets: [u8; 4],
+}
+
+impl Ipv4Addr {
+    /// The address `a.b.c.d`.
+    pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr { octets: [a, b, c, d] }
+    }
+
+    /// `127.0.0.1`: this machine.
+    pub fn localhost() -> Ipv4Addr {
+        Ipv4Addr::new(127, 0, 0, 1)
+    }
+
+    /// `0.0.0.0`: every address of this machine, for a socket that listens.
+    pub fn unspecified() -> Ipv4Addr {
+        Ipv4Addr::new(0, 0, 0, 0)
+    }
+
+    /// `255.255.255.255`: every machine of the local network.
+    pub fn broadcast() -> Ipv4Addr {
+        Ipv4Addr::new(255, 255, 255, 255)
+    }
+
+    /// The four numbers, first to last.
+    pub fn octets(&self) -> [u8; 4] {
+        self.octets
+    }
+
+    /// The address read from `1.2.3.4`: four numbers up to 255, no more and no less.
+    pub fn parse(text: str) -> Option<Ipv4Addr> {
+        let parts = text.split(".").collect::<Vec<_>>();
+        if parts.len() != 4 {
+            return None;
+        }
+        let mut octets: [u8; 4] = [0; 4];
+        let mut i = 0;
+        while i < 4 {
+            let part = parts[i];
+            // no signs, no leading zeros that could be read as octal
+            if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) {
+                return None;
+            }
+            let value = part.parse_uint().ok()?;
+            if value > 255 {
+                return None;
+            }
+            octets[i] = value as u8;
+            i += 1;
+        }
+        Some(Ipv4Addr { octets })
+    }
+
+    /// `127.x.x.x`: this machine.
+    pub fn is_loopback(&self) -> bool {
+        self.octets[0] == 127
+    }
+
+    /// `0.0.0.0`.
+    pub fn is_unspecified(&self) -> bool {
+        self.octets[0] == 0 && self.octets[1] == 0 && self.octets[2] == 0 && self.octets[3] == 0
+    }
+
+    /// `10.x.x.x`, `172.16-31.x.x` or `192.168.x.x`.
+    pub fn is_private(&self) -> bool {
+        let o = self.octets;
+        o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168)
+    }
+
+    /// `224.x.x.x` to `239.x.x.x`: a multicast group.
+    pub fn is_multicast(&self) -> bool {
+        self.octets[0] >= 224 && self.octets[0] <= 239
+    }
+
+    /// `255.255.255.255`.
+    pub fn is_broadcast(&self) -> bool {
+        self.octets[0] == 255 && self.octets[1] == 255 && self.octets[2] == 255 && self.octets[3] == 255
+    }
+
+    /// The same address as IPv6 sees it: `::ffff:1.2.3.4`.
+    pub fn to_ipv6_mapped(&self) -> Ipv6Addr {
+        let mut octets: [u8; 16] = [0; 16];
+        octets[10] = 255;
+        octets[11] = 255;
+        octets[12] = self.octets[0];
+        octets[13] = self.octets[1];
+        octets[14] = self.octets[2];
+        octets[15] = self.octets[3];
+        Ipv6Addr { octets }
+    }
+}
+
+impl Fmt for Ipv4Addr {
+    fn fmt(&self, out: &mut String) {
+        let mut i = 0;
+        while i < 4 {
+            if i > 0 {
+                out.push_byte(b'.');
+            }
+            fmt_into(&self.octets[i], out);
+            i += 1;
+        }
+    }
+}
+
+/// An IPv6 address: eight groups of four hex digits, written short, `::1`.
+#[copy]
+pub struct Ipv6Addr {
+    octets: [u8; 16],
+}
+
+impl Ipv6Addr {
+    /// The address of eight 16-bit groups, `a:b:c:d:e:f:g:h`.
+    pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+        let groups: [u16; 8] = [a, b, c, d, e, f, g, h];
+        Ipv6Addr::from_segments(groups)
+    }
+
+    /// The address of eight 16-bit groups, first to last.
+    pub fn from_segments(groups: [u16; 8]) -> Ipv6Addr {
+        let mut octets: [u8; 16] = [0; 16];
+        let mut i = 0;
+        while i < 8 {
+            octets[i * 2] = (groups[i] >> 8) as u8;
+            octets[i * 2 + 1] = groups[i] as u8;
+            i += 1;
+        }
+        Ipv6Addr { octets }
+    }
+
+    /// The address of sixteen bytes, in network order.
+    pub fn from_octets(octets: [u8; 16]) -> Ipv6Addr {
+        Ipv6Addr { octets }
+    }
+
+    /// `::1`: this machine.
+    pub fn localhost() -> Ipv6Addr {
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+    }
+
+    /// `::`: every address of this machine, for a socket that listens.
+    pub fn unspecified() -> Ipv6Addr {
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    /// The sixteen bytes, in network order.
+    pub fn octets(&self) -> [u8; 16] {
+        self.octets
+    }
+
+    /// The eight 16-bit groups, first to last.
+    pub fn segments(&self) -> [u16; 8] {
+        let mut groups: [u16; 8] = [0; 8];
+        let mut i = 0;
+        while i < 8 {
+            groups[i] = ((self.octets[i * 2] as u16) << 8) | (self.octets[i * 2 + 1] as u16);
+            i += 1;
+        }
+        groups
+    }
+
+    /// `::1`: this machine.
+    pub fn is_loopback(&self) -> bool {
+        *self == Ipv6Addr::localhost()
+    }
+
+    /// `::`.
+    pub fn is_unspecified(&self) -> bool {
+        *self == Ipv6Addr::unspecified()
+    }
+
+    /// `ff00::/8`: a multicast group.
+    pub fn is_multicast(&self) -> bool {
+        self.octets[0] == 255
+    }
+
+    /// The IPv4 address in an address of the form `::ffff:1.2.3.4`.
+    pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
+        let mut i = 0;
+        while i < 10 {
+            if self.octets[i] != 0 {
+                return None;
+            }
+            i += 1;
+        }
+        if self.octets[10] != 255 || self.octets[11] != 255 {
+            return None;
+        }
+        Some(Ipv4Addr::new(self.octets[12], self.octets[13], self.octets[14], self.octets[15]))
+    }
+
+    /// The address read from text such as `::1`, `fe80::1:2` or `::ffff:10.0.0.1`.
+    pub fn parse(text: str) -> Option<Ipv6Addr> {
+        if text.len() < 2 {
+            return None;
+        }
+        // the groups before `::`, and those after it
+        let (head, tail, compressed) = match text.split_once("::") {
+            Some((head, tail)) => (head, tail, true),
+            None => (text, "", false),
+        };
+        if compressed && tail.contains("::") {
+            return None;
+        }
+        let mut front: Vec<u16> = Vec::new();
+        let mut back: Vec<u16> = Vec::new();
+        if !parse_groups(head, &mut front, !compressed) {
+            return None;
+        }
+        if compressed && !parse_groups(tail, &mut back, true) {
+            return None;
+        }
+        let count = front.len() + back.len();
+        if (compressed && count > 7) || (!compressed && count != 8) {
+            return None;
+        }
+        let mut groups: [u16; 8] = [0; 8];
+        let mut i = 0;
+        while i < front.len() {
+            groups[i] = front[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < back.len() {
+            groups[8 - back.len() + j] = back[j];
+            j += 1;
+        }
+        Some(Ipv6Addr::from_segments(groups))
+    }
+}
+
+/// Read the groups of `text`, separated by `:`, into `out`. The last may be an IPv4
+/// address, which counts for two, where `last` says `text` ends the address.
+fn parse_groups(text: str, out: &mut Vec<u16>, last: bool) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let parts = text.split(":").collect::<Vec<_>>();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
+        if last && i == parts.len() - 1 && part.contains(".") {
+            match Ipv4Addr::parse(part) {
+                Some(v4) => {
+                    let o = v4.octets();
+                    out.push(((o[0] as u16) << 8) | (o[1] as u16));
+                    out.push(((o[2] as u16) << 8) | (o[3] as u16));
+                    return true;
+                }
+                None => return false,
+            }
+        }
+        if part.is_empty() || part.len() > 4 {
+            return false;
+        }
+        match part.parse_uint_radix(16) {
+            Ok(value) => out.push(value as u16),
+            Err(_) => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// As RFC 5952 says: lowercase, without leading zeros, and the longest run of two or more
+/// zero groups written as `::`.
+impl Fmt for Ipv6Addr {
+    fn fmt(&self, out: &mut String) {
+        if let Some(v4) = self.to_ipv4_mapped() {
+            out.push_str("::ffff:");
+            fmt_into(&v4, out);
+            return;
+        }
+        let groups = self.segments();
+        let mut best_start = 8;
+        let mut best_len = 1;
+        let mut i = 0;
+        while i < 8 {
+            if groups[i] == 0 {
+                let mut j = i;
+                while j < 8 && groups[j] == 0 {
+                    j += 1;
+                }
+                if j - i > best_len {
+                    best_start = i;
+                    best_len = j - i;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while i < 8 {
+            if i == best_start {
+                out.push_str("::");
+                i += best_len;
+                continue;
+            }
+            if i > 0 && i != best_start + best_len {
+                out.push_byte(b':');
+            }
+            fmt_radix(out, groups[i] as u64, 16, 16, false, false);
+            i += 1;
+        }
+    }
+}
+
+/// The address of a machine, of either kind.
+#[copy]
+pub enum IpAddr {
+    /// An IPv4 address.
+    V4(Ipv4Addr),
+    /// An IPv6 address.
+    V6(Ipv6Addr),
+}
+
+impl IpAddr {
+    /// An address in either notation: `10.0.0.1` or `::1`.
+    pub fn parse(text: str) -> Option<IpAddr> {
+        if text.contains(":") {
+            return match Ipv6Addr::parse(text) {
+                Some(v6) => Some(IpAddr::V6(v6)),
+                None => None,
+            };
+        }
+        match Ipv4Addr::parse(text) {
+            Some(v4) => Some(IpAddr::V4(v4)),
+            None => None,
+        }
+    }
+
+    /// Whether it is an IPv4 address.
+    pub fn is_ipv4(&self) -> bool {
+        match self {
+            IpAddr::V4(_) => true,
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    /// Whether it is an IPv6 address.
+    pub fn is_ipv6(&self) -> bool {
+        !self.is_ipv4()
+    }
+
+    /// Whether it is this machine: `127.x.x.x` or `::1`.
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            IpAddr::V4(a) => a.is_loopback(),
+            IpAddr::V6(a) => a.is_loopback(),
+        }
+    }
+
+    /// Whether it is `0.0.0.0` or `::`.
+    pub fn is_unspecified(&self) -> bool {
+        match self {
+            IpAddr::V4(a) => a.is_unspecified(),
+            IpAddr::V6(a) => a.is_unspecified(),
+        }
+    }
+
+    /// Whether it is a multicast group.
+    pub fn is_multicast(&self) -> bool {
+        match self {
+            IpAddr::V4(a) => a.is_multicast(),
+            IpAddr::V6(a) => a.is_multicast(),
+        }
+    }
+}
+
+impl Fmt for IpAddr {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            IpAddr::V4(a) => fmt_into(a, out),
+            IpAddr::V6(a) => fmt_into(a, out),
+        }
+    }
+}
+
+/// A port on a machine: `127.0.0.1:8080`, or `[::1]:8080` for IPv6.
+#[copy]
+pub struct SocketAddr {
+    ip: IpAddr,
+    port: u16,
+}
+
+impl SocketAddr {
+    /// Port `port` of the machine at `ip`.
+    pub fn new(ip: IpAddr, port: u16) -> SocketAddr {
+        SocketAddr { ip, port }
+    }
+
+    /// Port `port` of an IPv4 address.
+    pub fn v4(ip: Ipv4Addr, port: u16) -> SocketAddr {
+        SocketAddr { ip: IpAddr::V4(ip), port }
+    }
+
+    /// Port `port` of an IPv6 address.
+    pub fn v6(ip: Ipv6Addr, port: u16) -> SocketAddr {
+        SocketAddr { ip: IpAddr::V6(ip), port }
+    }
+
+    /// The address read from `1.2.3.4:80` or `[::1]:80`.
+    pub fn parse(text: str) -> Option<SocketAddr> {
+        if text.starts_with("[") {
+            let (inside, rest) = text.slice(1, text.len()).split_once("]")?;
+            let port = strip_colon(rest)?.parse_uint().ok()?;
+            if port > 65535 {
+                return None;
+            }
+            return Some(SocketAddr::v6(Ipv6Addr::parse(inside)?, port as u16));
+        }
+        let (host, port) = text.split_once(":")?;
+        let port = port.parse_uint().ok()?;
+        if port > 65535 {
+            return None;
+        }
+        Some(SocketAddr::v4(Ipv4Addr::parse(host)?, port as u16))
+    }
+
+    /// The address of the machine.
+    pub fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    /// The port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The same machine, another port.
+    pub fn with_port(&self, port: u16) -> SocketAddr {
+        SocketAddr { ip: self.ip, port }
+    }
+
+    /// Whether the machine's address is an IPv4 one.
+    pub fn is_ipv4(&self) -> bool {
+        self.ip.is_ipv4()
+    }
+
+    /// The address in the system's shape, for a socket of `family`: an IPv4 address goes
+    /// to an IPv6 socket as `::ffff:1.2.3.4`.
+    fn to_raw(&self, family: i32) -> RawAddress {
+        let mut raw = RawAddress::empty();
+        let bytes = raw.bytes.as_mut_slice();
+        let ip = match self.ip {
+            IpAddr::V4(v4) if family == AF_INET6 => IpAddr::V6(v4.to_ipv6_mapped()),
+            other => other,
+        };
+        bytes[2] = (self.port >> 8) as u8;
+        bytes[3] = self.port as u8;
+        match ip {
+            IpAddr::V4(v4) => {
+                put_family(bytes, 16, AF_INET);
+                let o = v4.octets();
+                let mut i = 0;
+                while i < 4 {
+                    bytes[4 + i] = o[i];
+                    i += 1;
+                }
+                raw.length = 16;
+            }
+            IpAddr::V6(v6) => {
+                put_family(bytes, 28, AF_INET6);
+                let o = v6.octets();
+                let mut i = 0;
+                while i < 16 {
+                    bytes[8 + i] = o[i];
+                    i += 1;
+                }
+                raw.length = 28;
+            }
+        }
+        raw
+    }
+
+    /// The address the system filled in, if it is of either IP family. `::ffff:1.2.3.4`
+    /// comes back as the IPv4 address it is.
+    fn from_raw(raw: &RawAddress) -> Option<SocketAddr> {
+        let bytes = raw.bytes.as_slice();
+        let port = ((bytes[2] as u16) << 8) | (bytes[3] as u16);
+        let family = raw.family();
+        if family == AF_INET {
+            return Some(SocketAddr::v4(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]), port));
+        }
+        if family == AF_INET6 {
+            let mut octets: [u8; 16] = [0; 16];
+            let mut i = 0;
+            while i < 16 {
+                octets[i] = bytes[8 + i];
+                i += 1;
+            }
+            let v6 = Ipv6Addr::from_octets(octets);
+            return Some(match v6.to_ipv4_mapped() {
+                    Some(v4) => SocketAddr::v4(v4, port),
+                    None => SocketAddr::v6(v6, port),
+                });
+        }
+        None
+    }
+
+    fn family(&self) -> i32 {
+        if self.is_ipv4() { AF_INET } else { AF_INET6 }
+    }
+}
+
+impl Fmt for SocketAddr {
+    fn fmt(&self, out: &mut String) {
+        match self.ip {
+            IpAddr::V4(a) => fmt_into(&a, out),
+            IpAddr::V6(a) => {
+                out.push_byte(b'[');
+                fmt_into(&a, out);
+                out.push_byte(b']');
+            }
+        }
+        out.push_byte(b':');
+        fmt_into(&self.port, out);
+    }
+}
+
+fn strip_colon(text: str) -> Option<str> {
+    if text.starts_with(":") { Some(text.slice(1, text.len())) } else { None }
+}
+
+/// C's `struct addrinfo`, whose last pointers come in a different order on the two systems.
+#[copy]
+struct AddrInfo {
+    flags: i32,
+    family: i32,
+    kind: i32,
+    protocol: i32,
+    length: u32,
+    first: *u8,
+    second: *u8,
+    next: *AddrInfo,
+}
+
+#[cfg(os = "macos")]
+fn address_of(info: &AddrInfo) -> *u8 {
+    info.second
+}
+
+#[cfg(os = "linux")]
+fn address_of(info: &AddrInfo) -> *u8 {
+    info.first
+}
+
+/// The addresses a host name and a port stand for, as the system's resolver lists them,
+/// best first. A host that is an address already is that address.
+///
+/// ```
+/// for address in net::resolve("example.com", 443)? {
+///     println("{}", address);
+/// }
+/// ```
+pub fn resolve(host: str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+    let mut found: Vec<SocketAddr> = Vec::new();
+    let bare = if host.starts_with("[") && host.ends_with("]") { host.slice(1, host.len() - 1) } else { host };
+    if let Some(ip) = IpAddr::parse(bare) {
+        found.push(SocketAddr::new(ip, port));
+        return Ok(found);
+    }
+    let name = match os::cstring(host) {
+        Some(name) => name,
+        None => return Err(Error::new(ErrorKind::InvalidInput, host)),
+    };
+    if host.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "an empty host name"));
+    }
+    let mut service = format("{}", port);
+    service.push_byte(0);
+    // streams only, so that each address comes once
+    let mut hints = AddrInfo {
+        flags: 0,
+        family: 0,
+        kind: STREAM,
+        protocol: 0,
+        length: 0,
+        first: null(),
+        second: null(),
+        next: null(),
+    };
+    let mut list: *AddrInfo = null();
+    let status = unchecked {
+        getaddrinfo(name.as_str().ptr(), service.as_str().ptr(), &mut hints as *AddrInfo, &mut list as **AddrInfo)
+    };
+    if status != 0 || list.is_null() {
+        return Err(Error::new(ErrorKind::NotResolved, host));
+    }
+    let mut at = list;
+    while !at.is_null() {
+        let info = unchecked { *at };
+        at = info.next;
+        let mut raw = RawAddress::empty();
+        let length = if info.length > 128 { 128 } else { info.length };
+        let mut i = 0;
+        while i < length as usize {
+            raw.bytes[i] = unchecked { address_of(&info).add(i).read() };
+            i += 1;
+        }
+        raw.length = length;
+        if let Some(address) = SocketAddr::from_raw(&raw) {
+            if !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    unchecked {
+        freeaddrinfo(list);
+    }
+    Ok(found)
+}
+
+/// The addresses to bind to for `host`: every address of this machine for `""`, IPv6
+/// first since such a socket takes IPv4 connections too.
+fn bind_addresses(host: str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+    if host.is_empty() {
+        let mut both: Vec<SocketAddr> = Vec::new();
+        both.push(SocketAddr::v6(Ipv6Addr::unspecified(), port));
+        both.push(SocketAddr::v4(Ipv4Addr::unspecified(), port));
+        return Ok(both);
+    }
+    resolve(host, port)
+}
+
+/// Try each address in turn with `attempt`, and give the first success or the last
+/// failure. The failure names `what`.
+fn first_working<T>(addresses: Vec<SocketAddr>, what: str, attempt: |SocketAddr| -> Result<T, Error>) -> Result<T, Error> {
+    let mut last = Error::new(ErrorKind::NotResolved, what);
+    for address in addresses.iter() {
+        match attempt(*address) {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                last = e;
+            }
+        }
+    }
+    if last.detail.is_empty() {
+        last.detail = String::from(what);
+    }
+    Err(last)
+}

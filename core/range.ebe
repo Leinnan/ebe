@@ -1,0 +1,251 @@
+//! Ranges as values: `a..b` and `a..=b` outside a `for` header or an index make one of
+//! these ([Range], [RangeInclusive]). A `for` loop over a range written in its header does
+//! not; it counts directly. A range is its own iterator, of any integer type ([Step]):
+//! handing out a number moves `start` up, so a range that has been walked is used up.
+
+/// A number that can count up and down by one, so ranges of it can be walked.
+pub trait Step {
+    /// The number one more than this one.
+    fn forward(&self) -> Self;
+    /// The number one less than this one.
+    fn backward(&self) -> Self;
+    /// How many steps there are from `self` up to `end`, or 0 when `end` is not above.
+    fn steps_to(&self, end: &Self) -> usize;
+}
+
+/// `start..end`: the numbers from `start` up to, but not including, `end`.
+pub struct Range<T> {
+    /// The first number, and the next one to hand out.
+    pub start: T,
+    /// The number the range stops before.
+    pub end: T,
+}
+
+/// `start..=end`: the numbers from `start` up to and including `end`.
+pub struct RangeInclusive<T> {
+    /// The first number, and the next one to hand out.
+    pub start: T,
+    /// The last number.
+    pub end: T,
+    /// Set once the last number was handed out, as `end` may be the type's greatest.
+    done: bool,
+}
+
+impl<T: Step> Range<T> {
+    /// Whether `value` is in the range.
+    pub fn contains(&self, value: &T) -> bool {
+        self.start <= *value && *value < self.end
+    }
+
+    /// How many numbers are left.
+    pub fn len(&self) -> usize {
+        self.start.steps_to(&self.end)
+    }
+
+    /// Whether no numbers are left: `start` is not below `end`.
+    pub fn is_empty(&self) -> bool {
+        !(self.start < self.end)
+    }
+
+    /// The numbers from the last down to the first.
+    pub fn rev(self) -> RangeRev<T> {
+        let Range { start, end } = self;
+        RangeRev { low: start, high: end }
+    }
+}
+
+impl<T: Step> Iterator for Range<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.start < self.end {
+            let value = self.start.clone();
+            self.start = self.start.forward();
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+/// What `Range::rev` and `RangeInclusive::rev` give: the numbers of a range, last first.
+pub struct RangeRev<T> {
+    low: T,
+    /// One past the next number to hand out.
+    high: T,
+}
+
+impl<T: Step> Iterator for RangeRev<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.low < self.high {
+            self.high = self.high.backward();
+            Some(self.high.clone())
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Step> RangeInclusive<T> {
+    /// Whether `value` is in the range, `end` included.
+    pub fn contains(&self, value: &T) -> bool {
+        self.start <= *value && *value <= self.end
+    }
+
+    /// How many numbers are left.
+    pub fn len(&self) -> usize {
+        if self.done || self.end < self.start {
+            0
+        } else {
+            self.start.steps_to(&self.end) + 1
+        }
+    }
+
+    /// Whether no numbers are left: `end` is below `start`, or the last was handed out.
+    pub fn is_empty(&self) -> bool {
+        self.done || self.end < self.start
+    }
+
+    /// The numbers from the last down to the first.
+    pub fn rev(self) -> RangeInclusiveRev<T> {
+        let RangeInclusive { start, end, done } = self;
+        RangeInclusiveRev { low: start, high: end, done }
+    }
+}
+
+impl<T: Step> Iterator for RangeInclusive<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.done || self.end < self.start {
+            return None;
+        }
+        let value = self.start.clone();
+        if self.start < self.end {
+            self.start = self.start.forward();
+        } else {
+            self.done = true;
+        }
+        Some(value)
+    }
+}
+
+/// What `RangeInclusive::rev` gives: the numbers of `low..=high`, last first.
+pub struct RangeInclusiveRev<T> {
+    low: T,
+    high: T,
+    done: bool,
+}
+
+impl<T: Step> Iterator for RangeInclusiveRev<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.done || self.high < self.low {
+            return None;
+        }
+        let value = self.high.clone();
+        if self.low < self.high {
+            self.high = self.high.backward();
+        } else {
+            self.done = true;
+        }
+        Some(value)
+    }
+}
+
+impl Step for i8 {
+    fn forward(&self) -> i8 { *self + 1 }
+    fn backward(&self) -> i8 { *self - 1 }
+    fn steps_to(&self, end: &i8) -> usize {
+        if *self < *end { (*end as i64 - *self as i64) as usize } else { 0 }
+    }
+}
+
+impl Step for i16 {
+    fn forward(&self) -> i16 { *self + 1 }
+    fn backward(&self) -> i16 { *self - 1 }
+    fn steps_to(&self, end: &i16) -> usize {
+        if *self < *end { (*end as i64 - *self as i64) as usize } else { 0 }
+    }
+}
+
+impl Step for i32 {
+    fn forward(&self) -> i32 { *self + 1 }
+    fn backward(&self) -> i32 { *self - 1 }
+    fn steps_to(&self, end: &i32) -> usize {
+        if *self < *end { (*end as i64 - *self as i64) as usize } else { 0 }
+    }
+}
+
+impl Step for i64 {
+    fn forward(&self) -> i64 { *self + 1 }
+    fn backward(&self) -> i64 { *self - 1 }
+    fn steps_to(&self, end: &i64) -> usize {
+        if *self < *end { (*end as u64 - *self as u64) as usize } else { 0 }
+    }
+}
+
+impl Step for isize {
+    fn forward(&self) -> isize { *self + 1 }
+    fn backward(&self) -> isize { *self - 1 }
+    fn steps_to(&self, end: &isize) -> usize {
+        if *self < *end { (*end as usize - *self as usize) } else { 0 }
+    }
+}
+
+impl Step for u8 {
+    fn forward(&self) -> u8 { *self + 1 }
+    fn backward(&self) -> u8 { *self - 1 }
+    fn steps_to(&self, end: &u8) -> usize {
+        if *self < *end { (*end - *self) as usize } else { 0 }
+    }
+}
+
+impl Step for u16 {
+    fn forward(&self) -> u16 { *self + 1 }
+    fn backward(&self) -> u16 { *self - 1 }
+    fn steps_to(&self, end: &u16) -> usize {
+        if *self < *end { (*end - *self) as usize } else { 0 }
+    }
+}
+
+impl Step for u32 {
+    fn forward(&self) -> u32 { *self + 1 }
+    fn backward(&self) -> u32 { *self - 1 }
+    fn steps_to(&self, end: &u32) -> usize {
+        if *self < *end { (*end - *self) as usize } else { 0 }
+    }
+}
+
+impl Step for u64 {
+    fn forward(&self) -> u64 { *self + 1 }
+    fn backward(&self) -> u64 { *self - 1 }
+    fn steps_to(&self, end: &u64) -> usize {
+        if *self < *end { (*end - *self) as usize } else { 0 }
+    }
+}
+
+impl Step for usize {
+    fn forward(&self) -> usize { *self + 1 }
+    fn backward(&self) -> usize { *self - 1 }
+    fn steps_to(&self, end: &usize) -> usize {
+        if *self < *end { *end - *self } else { 0 }
+    }
+}
+
+/// A range of indices, which `Vec::drain` takes: `a..b` or `a..=b` of `usize`.
+pub trait IndexRange {
+    /// The first index and the one after the last.
+    fn index_range(&self) -> (usize, usize);
+}
+
+impl IndexRange for Range<usize> {
+    fn index_range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+}
+
+impl IndexRange for RangeInclusive<usize> {
+    fn index_range(&self) -> (usize, usize) {
+        (self.start, self.end + 1)
+    }
+}

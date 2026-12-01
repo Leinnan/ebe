@@ -1,0 +1,212 @@
+// Tests of WebSockets: a client and a server talking, and frames that break the protocol.
+
+use core::http;
+use core::io::{BufReader, Read, Write};
+use core::net::{TcpListener, TcpStream};
+use core::thread;
+
+#[test]
+fn the_accept_key_is_made_from_the_client_key() {
+    assert_eq(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+/// A server that echoes what it is sent, and says what that was.
+fn ws_echo_server(listener: TcpListener) -> String {
+    let stream = listener.accept().unwrap();
+    let mut socket = accept(stream).unwrap();
+    let mut seen = String::new();
+    loop {
+        match socket.recv().unwrap() {
+            Some(Message::Text(t)) => {
+                seen.push_str("t");
+                socket.send_text(format("echo {}", t).as_str()).unwrap();
+            }
+            Some(Message::Binary(b)) => {
+                seen.push_str("b");
+                socket.send_binary(b.as_slice()).unwrap();
+            }
+            Some(Message::Close(code, reason)) => {
+                seen.push_str(format(" close {} {}", code, reason).as_str());
+            }
+            None => break,
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_websocket_client_and_server_talk() -> Result<(), http::Error> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.port();
+    let server = thread::spawn_with(listener, |listener| ws_echo_server(listener));
+    let mut socket = connect(format("ws://127.0.0.1:{}/chat?room=1", port).as_str())?;
+    socket.send_text("hello")?;
+    socket.ping("are you there".bytes())?;
+    match socket.recv()? {
+        Some(Message::Text(t)) => assert_eq(t, "echo hello"),
+        _ => panic("something else than text"),
+    }
+    // the lengths around where a frame's length takes more bytes
+    for size in [125, 126, 65535, 65536, 200000] {
+        socket.send_text("x".repeat(size).as_str())?;
+        match socket.recv()? {
+            Some(Message::Text(t)) => assert_eq(t.len() - 5, size),
+            _ => panic("something else than text"),
+        }
+    }
+    let bytes: [u8; 4] = [0, 255, 1, 128];
+    socket.send(Message::Binary(Vec::new()))?;
+    socket.send_binary(bytes.as_slice())?;
+    match socket.recv()? {
+        Some(Message::Binary(b)) => assert_eq(b.len(), 0),
+        _ => panic("something else than bytes"),
+    }
+    match socket.recv()? {
+        Some(Message::Binary(b)) => assert_eq(b.as_slice(), bytes.as_slice()),
+        _ => panic("something else than bytes"),
+    }
+    socket.close(NORMAL, "done")?;
+    assert(socket.is_closed());
+    assert(socket.recv()?.is_none());
+    assert(socket.send_text("late").is_err());
+    assert_eq(server.join(), "ttttttbb close 1000 done");
+    Ok(())
+}
+
+#[test]
+fn only_a_ws_url_is_connected_to() {
+    assert_eq(format("{}", connect("http://127.0.0.1/").err().unwrap()), "http://127.0.0.1/: not a ws: or wss: URL");
+}
+
+/// A server that takes one connection, and says how the WebSocket on it ended.
+fn ws_serve_one(listener: TcpListener) -> String {
+    let stream = listener.accept().unwrap();
+    let mut socket = match accept(stream) {
+        Ok(socket) => socket,
+        Err(e) => return format("refused: {}", e),
+    };
+    socket.set_max_message(1000);
+    let mut log = String::new();
+    loop {
+        match socket.recv() {
+            Ok(Some(Message::Text(t))) => log.push_str(format("text {} | ", t).as_str()),
+            Ok(Some(Message::Binary(b))) => log.push_str(format("binary {} | ", b.len()).as_str()),
+            Ok(Some(Message::Close(code, _))) => log.push_str(format("close {} | ", code).as_str()),
+            Ok(None) => return log,
+            Err(e) => {
+                log.push_str(format("error: {}", e).as_str());
+                return log;
+            }
+        }
+    }
+}
+
+/// Do the handshake by hand, send `frames` as they are, and give back the status of the
+/// handshake with how the server's WebSocket ended, and what the server sent.
+fn ws_send_raw(frames: [u8]) -> (String, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1", 0).unwrap();
+    let port = listener.port();
+    let server = thread::spawn_with(listener, |listener| ws_serve_one(listener));
+    let stream = TcpStream::connect("127.0.0.1", port).unwrap();
+    let mut connection = BufReader::new(stream);
+    connection.write_str("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+    let head = http::read_response_head(&mut connection, http::Limits::standard()).unwrap();
+    connection.write_all(frames).unwrap();
+    let mut reply: Vec<u8> = Vec::new();
+    let _ = connection.read_to_end(&mut reply);
+    (format("{} | {}", head.status, server.join()), reply)
+}
+
+/// A frame from a client: masked with the key 1, 2, 3, 4.
+fn client_frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(first);
+    out.push(0x80 | payload.len() as u8);
+    let mask: [u8; 4] = [1, 2, 3, 4];
+    out.extend_from_slice(mask.as_slice());
+    let mut i = 0;
+    while i < payload.len() {
+        out.push(payload[i] ^ mask[i % 4]);
+        i += 1;
+    }
+    out
+}
+
+fn join_frames(parts: [Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for part in parts.iter() {
+        out.extend_from_slice(part.as_slice());
+    }
+    out
+}
+
+/// The close code at the end of what the server sent.
+fn close_code_of(reply: [u8]) -> u16 {
+    let mut i = 0;
+    let mut code: u16 = 0;
+    while i + 3 < reply.len() {
+        if reply[i] == 0x88 {
+            code = ((reply[i + 2] as u16) << 8) | (reply[i + 3] as u16);
+        }
+        i += 1;
+    }
+    code
+}
+
+#[test]
+fn a_message_comes_in_pieces_with_a_ping_between() {
+    let ping = client_frame(0x89, "hi".bytes());
+    let close_payload: [u8; 2] = [3, 232];
+    let frames = [
+        client_frame(0x01, "frag".bytes()),
+        ping,
+        client_frame(0x00, "men".bytes()),
+        client_frame(0x80, "ted".bytes()),
+        client_frame(0x88, close_payload.as_slice()),
+    ];
+    let (log, reply) = ws_send_raw(join_frames(frames.as_slice()).as_slice());
+    assert_eq(log, "101 | text fragmented | close 1000 | ");
+    // the pong answers the ping with its payload, and the close is echoed
+    assert_eq(reply[0], 0x8A);
+    assert_eq(reply[2], b'h');
+    assert_eq(close_code_of(reply.as_slice()), 1000);
+}
+
+/// Send `frames`; check how the server's WebSocket ended, and the close code it sent.
+#[track_caller]
+fn check_broken(frames: [u8], ended: str, code: u16) {
+    let (log, reply) = ws_send_raw(frames);
+    assert_eq(log, ended);
+    assert_eq(close_code_of(reply.as_slice()), code, "{}", ended);
+}
+
+#[test]
+fn frames_that_break_the_protocol_close_the_socket() {
+    let unmasked: [u8; 3] = [0x81, 1, b'x'];
+    check_broken(unmasked.as_slice(), "101 | error: an unmasked frame from a client: invalid data", 1002);
+    let bad_utf8: [u8; 2] = [0xC3, 0x28];
+    check_broken(client_frame(0x81, bad_utf8.as_slice()).as_slice(), "101 | error: a text message that is not UTF-8: invalid data", 1007);
+    check_broken(client_frame(0x80, "x".bytes()).as_slice(), "101 | error: a continuation without a message to continue: invalid data", 1002);
+    check_broken(client_frame(0xC1, "x".bytes()).as_slice(), "101 | error: a frame with reserved bits set: invalid data", 1002);
+    // a binary frame of 4096 bytes, over the limit of 1000
+    let mut big: Vec<u8> = Vec::new();
+    big.push(0x82);
+    big.push(0x80 | 126);
+    big.push(0x10);
+    big.push(0x00);
+    check_broken(big.as_slice(), "101 | error: a frame larger than the limit: invalid data", 1009);
+    let bad_code: [u8; 2] = [0x03, 0xED];
+    check_broken(client_frame(0x88, bad_code.as_slice()).as_slice(), "101 | error: a close code that may not be sent: invalid data", 1002);
+}
+
+#[test]
+fn a_request_that_is_not_a_handshake_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1", 0).unwrap();
+    let port = listener.port();
+    let server = thread::spawn_with(listener, |listener| ws_serve_one(listener));
+    let mut plain = TcpStream::connect("127.0.0.1", port).unwrap();
+    plain.write_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let answer = plain.read_to_string().unwrap();
+    assert(answer.starts_with("HTTP/1.1 400"), "{}", answer);
+    assert_eq(server.join(), "refused: malformed HTTP: not a WebSocket handshake");
+}

@@ -1,0 +1,132 @@
+//! When values are dropped and deferred code runs: in reverse order at the end of a scope,
+//! on every way out of a function, once for a value that moved, and not for one that moved.
+
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(" ");
+    }
+    events.push_str(event);
+}
+
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+struct Loud {
+    name: str,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        note(self.name);
+    }
+}
+
+fn keep(_value: Loud) {
+    note("kept");
+}
+
+// the tests share one log, so they run as one
+#[test]
+fn values_are_dropped_and_deferred_code_runs_in_order() {
+    taken();
+    reverse_order_at_the_end_of_a_scope();
+    deferred_code_runs_on_every_way_out();
+    a_moved_value_is_dropped_where_it_went();
+    a_value_moved_on_one_branch_is_dropped_on_the_other();
+    a_vec_drops_what_it_holds();
+    a_reassigned_variable_drops_its_old_value();
+}
+
+fn reverse_order_at_the_end_of_a_scope() {
+    {
+        let _a = Loud { name: "a" };
+        let _b = Loud { name: "b" };
+        {
+            let _c = Loud { name: "c" };
+        }
+        note("end");
+    }
+    assert_eq(taken(), "c end b a");
+}
+
+fn early(leave: bool) -> i32 {
+    defer note("first deferred");
+    let _x = Loud { name: "x" };
+    defer note("second deferred");
+    if leave {
+        return 1;
+    }
+    note("body");
+    2
+}
+
+fn deferred_code_runs_on_every_way_out() {
+    assert_eq(early(true), 1);
+    assert_eq(taken(), "second deferred x first deferred");
+    assert_eq(early(false), 2);
+    assert_eq(taken(), "body second deferred x first deferred");
+    for i in 0..2 {
+        defer note(if i == 0 { "loop 0" } else { "loop 1" });
+        note("pass");
+    }
+    assert_eq(taken(), "pass loop 0 pass loop 1");
+}
+
+fn a_moved_value_is_dropped_where_it_went() {
+    {
+        let a = Loud { name: "moved" };
+        keep(a);
+        note("after");
+    }
+    assert_eq(taken(), "kept moved after");
+}
+
+fn branch(give: bool) {
+    let a = Loud { name: "maybe" };
+    if give {
+        keep(a);
+    }
+    note("end of branch");
+}
+
+fn a_value_moved_on_one_branch_is_dropped_on_the_other() {
+    branch(true);
+    assert_eq(taken(), "kept maybe end of branch");
+    branch(false);
+    assert_eq(taken(), "end of branch maybe");
+}
+
+fn a_vec_drops_what_it_holds() {
+    {
+        let mut v = Vec::new();
+        v.push(Loud { name: "v0" });
+        v.push(Loud { name: "v1" });
+        let last = v.pop();
+        note("popped");
+        drop_option(last);
+        note("vec ends");
+    }
+    assert_eq(taken(), "popped v1 vec ends v0");
+}
+
+fn drop_option(_value: Option<Loud>) {}
+
+fn a_reassigned_variable_drops_its_old_value() {
+    {
+        let mut slot = Loud { name: "old" };
+        note("before");
+        slot = Loud { name: "new" };
+        note("after");
+        let _ = &slot;
+    }
+    assert_eq(taken(), "before old after new");
+}

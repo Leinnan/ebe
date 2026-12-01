@@ -1,0 +1,240 @@
+//! How `{}` and `{:?}` write the primitive values: booleans, characters, integers,
+//! pointers, text and slices, and how a format spec pads (`{:>8}`, `{:08}`) and picks a
+//! base (`{:x}`, `{:#b}`). The compiler-derived formatting calls these; programs write
+//! `{}` instead.
+
+/// A `bool` as `{}` shows it: `true` or `false`.
+pub fn fmt_bool(w: &mut String, v: bool) {
+    if v {
+        w.push_str("true");
+    } else {
+        w.push_str("false");
+    }
+}
+
+/// A `char` as `{}` shows it: the character itself.
+pub fn fmt_char(w: &mut String, c: char) {
+    w.push_char(c);
+}
+
+/// A `str` as `{:?}` shows it: in double quotes, with the quote, backslashes and control
+/// characters escaped.
+pub fn fmt_str_debug(w: &mut String, s: str) {
+    w.push_char('"');
+    for c in s.chars() {
+        escape_debug(w, c, '"');
+    }
+    w.push_char('"');
+}
+
+/// A `char` as `{:?}` shows it: in single quotes, escaped as in a string.
+pub fn fmt_char_debug(w: &mut String, c: char) {
+    w.push_char('\'');
+    escape_debug(w, c, '\'');
+    w.push_char('\'');
+}
+
+fn escape_debug(w: &mut String, c: char, quote: char) {
+    if c == quote || c == '\\' {
+        w.push_char('\\');
+        w.push_char(c);
+    } else if c == '\n' {
+        w.push_str("\\n");
+    } else if c == '\t' {
+        w.push_str("\\t");
+    } else if c == '\r' {
+        w.push_str("\\r");
+    } else if (c as u32) < 32 || c as u32 == 127 {
+        let digits = "0123456789abcdef".bytes();
+        let code = c as u32;
+        w.push_str("\\u{");
+        if code >= 16 {
+            w.push_byte(digits[(code / 16) as usize]);
+        }
+        w.push_byte(digits[(code % 16) as usize]);
+        w.push_char('}');
+    } else {
+        w.push_char(c);
+    }
+}
+
+/// An unsigned integer as `{}` shows it, in decimal. Every width is widened to `u64` first.
+pub fn fmt_uint(w: &mut String, v: u64) {
+    if v == 0 {
+        w.push_byte(48);
+        return;
+    }
+    let mut buf: [u8; 20] = [0; 20];
+    let mut i = 20;
+    let mut n = v;
+    while n > 0 {
+        i -= 1;
+        buf[i] = 48 + (n % 10) as u8;
+        n = n / 10;
+    }
+    while i < 20 {
+        w.push_byte(buf[i]);
+        i += 1;
+    }
+}
+
+/// A signed integer as `{}` shows it, in decimal with a `-` when negative. Every width is
+/// widened to `i64` first.
+pub fn fmt_int(w: &mut String, v: i64) {
+    if v < 0 {
+        w.push_byte(45);
+        fmt_uint(w, (0 - v) as u64);
+    } else {
+        fmt_uint(w, v as u64);
+    }
+}
+
+/// A raw pointer or a function pointer as `{}` shows it: its address in lowercase hex after
+/// `0x`.
+pub fn fmt_ptr(w: &mut String, v: usize) {
+    w.push_str("0x");
+    if v == 0 {
+        w.push_byte(48);
+        return;
+    }
+    let mut buf: [u8; 16] = [0; 16];
+    let mut i = 16;
+    let mut n = v;
+    while n > 0 {
+        i -= 1;
+        let d = (n & 15) as u8;
+        if d < 10 {
+            buf[i] = 48 + d;
+        } else {
+            buf[i] = 87 + d;
+        }
+        n = n >> 4;
+    }
+    while i < 16 {
+        w.push_byte(buf[i]);
+        i += 1;
+    }
+}
+
+/// A slice as `{:?}` shows it: `["a", "b"]`.
+pub fn fmt_slice_debug<T>(w: &mut String, s: [T]) {
+    w.push_byte(91);
+    let mut first = true;
+    for x in &s {
+        if !first {
+            w.push_str(", ");
+        }
+        first = false;
+        debug_into(x, w);
+    }
+    w.push_byte(93);
+}
+
+/// A slice as `{}` shows it: its elements as `{}` shows each, in brackets and separated by
+/// commas, `[1, 2, 3]`.
+pub fn fmt_slice<T>(w: &mut String, s: [T]) {
+    w.push_byte(91);
+    let mut first = true;
+    for x in &s {
+        if !first {
+            w.push_str(", ");
+        }
+        first = false;
+        fmt_into(x, w);
+    }
+    w.push_byte(93);
+}
+
+fn push_times(w: &mut String, c: char, count: usize) {
+    let mut i = 0;
+    while i < count {
+        w.push_char(c);
+        i += 1;
+    }
+}
+
+/// Append `text` in a field `width` characters wide. `align` is 0 for left, 1 for right and
+/// 2 for the centre; the rest of the field is `fill`. With `zero`, the field is filled with
+/// zeros between the sign or the `0x` of a number and its digits instead.
+pub fn fmt_pad(w: &mut String, text: str, width: usize, align: u8, fill: char, zero: bool) {
+    let bytes = text.bytes();
+    let mut len = 0;
+    for b in bytes {
+        // every character has one byte that is not a continuation byte
+        if (b & 0xC0) != 0x80 {
+            len += 1;
+        }
+    }
+    if len >= width {
+        w.push_str(text);
+        return;
+    }
+    let pad = width - len;
+    if zero {
+        let mut head = 0;
+        if bytes.len() > 0 && (bytes[0] == b'-' || bytes[0] == b'+') {
+            head = 1;
+        }
+        if bytes.len() >= head + 2 && bytes[head] == b'0' {
+            let mark = bytes[head + 1];
+            if mark == b'x' || mark == b'b' || mark == b'o' {
+                head += 2;
+            }
+        }
+        w.push_str(text[..head]);
+        push_times(w, '0', pad);
+        w.push_str(text[head..]);
+        return;
+    }
+    let mut before = 0;
+    if align == 1 {
+        before = pad;
+    } else if align == 2 {
+        before = pad / 2;
+    }
+    push_times(w, fill, before);
+    w.push_str(text);
+    push_times(w, fill, pad - before);
+}
+
+/// Append the low `bits` bits of `value` in base 2, 8 or 16, optionally after `0b`, `0o` or
+/// `0x`.
+pub fn fmt_radix(w: &mut String, value: u64, bits: u32, radix: u32, upper: bool, prefix: bool) {
+    let mut v = value;
+    if bits < 64 {
+        let one: u64 = 1;
+        v = v & ((one << bits) - 1);
+    }
+    if prefix {
+        if radix == 16 {
+            w.push_str("0x");
+        } else if radix == 8 {
+            w.push_str("0o");
+        } else {
+            w.push_str("0b");
+        }
+    }
+    if v == 0 {
+        w.push_byte(48);
+        return;
+    }
+    let base = radix as u64;
+    let mut buf: [u8; 64] = [0; 64];
+    let mut i = 64;
+    while v > 0 {
+        i -= 1;
+        let d = (v % base) as u8;
+        if d < 10 {
+            buf[i] = 48 + d;
+        } else if upper {
+            buf[i] = 55 + d;
+        } else {
+            buf[i] = 87 + d;
+        }
+        v = v / base;
+    }
+    while i < 64 {
+        w.push_byte(buf[i]);
+        i += 1;
+    }
+}

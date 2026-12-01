@@ -1,0 +1,212 @@
+//! Random numbers: [Rng], a fast pseudo-random generator for games, simulations, sampling
+//! and tests; and [fill_entropy] and [entropy_u64], bytes and numbers from the operating
+//! system that nobody can guess, for keys, tokens and seeds.
+//!
+//! `Rng` is SplitMix64. It repeats its sequence from a seed ([Rng::new]), or starts
+//! differently on every run ([Rng::from_time], [Rng::from_entropy]). It draws integers and
+//! floats in ranges, booleans and weighted choices, and shuffles and picks from slices. It
+//! is not for cryptography: one of its numbers is enough to work out all that follow.
+//!
+//! The system's randomness is `getentropy` on Unix and `BCryptGenRandom` on Windows.
+
+use core::io;
+use core::swap;
+use core::time;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn getentropy(buffer: *u8, count: usize) -> i32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "bcrypt")]
+extern "C" {
+    fn BCryptGenRandom(algorithm: *u8, buffer: *u8, count: u32, flags: u32) -> i32;
+}
+
+/// The system's preferred generator, asked for bytes as `getentropy` would be.
+#[cfg(os = "windows")]
+unchecked fn getentropy(buffer: *u8, count: usize) -> i32 {
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    if BCryptGenRandom(null(), buffer, count as u32, 2) == 0 { 0 } else { -1 }
+}
+
+/// Fill `buffer` with random bytes from the operating system, which are fit for keys and
+/// tokens. `Err` when the system has none to give, which does not happen on a working
+/// system.
+pub fn fill_entropy(buffer: [mut u8]) -> Result<(), io::Error> {
+    // the system hands out at most 256 bytes a call
+    let mut done = 0;
+    while done < buffer.len() {
+        let count = if buffer.len() - done > 256 { 256 } else { buffer.len() - done };
+        if unchecked { getentropy(buffer.ptr().add(done), count) } != 0 {
+            return Err(io::Error::last("the operating system gave no random bytes"));
+        }
+        done += count;
+    }
+    Ok(())
+}
+
+/// A random number from the operating system.
+pub fn entropy_u64() -> Result<u64, io::Error> {
+    let mut bytes: [u8; 8] = [0; 8];
+    fill_entropy(bytes.as_mut_slice())?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// A random number generator (SplitMix64). The same seed gives the same sequence.
+#[reflect]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    /// A generator that starts from `seed`: the same seed gives the same numbers in the
+    /// same order, on every system.
+    pub fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+
+    /// A generator seeded from the clock, different on every run.
+    pub fn from_time() -> Rng {
+        Rng { state: time::unix_nanos() as u64 * 0x9E3779B97F4A7C15 }
+    }
+
+    /// A generator seeded by the operating system, different on every run, also for two
+    /// generators made at the same moment. It panics when the system has no random bytes to
+    /// give; `Rng::new(entropy_u64()?)` says so instead.
+    #[track_caller]
+    pub fn from_entropy() -> Rng {
+        match entropy_u64() {
+            Ok(seed) => Rng { state: seed },
+            Err(e) => panic("{}", e),
+        }
+    }
+
+    /// The next number of the sequence, every `u64` as likely as any other.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state + 0x9E3779B97F4A7C15;
+        let mut z = self.state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..bound`. `bound` must not be zero.
+    pub fn below(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            panic("`Rng::below` needs a bound above zero");
+        }
+        // reject the few values that would make the low results more likely
+        let limit = (0 - bound) % bound;
+        loop {
+            let value = self.next_u64();
+            if value >= limit {
+                return value % bound;
+            }
+        }
+    }
+
+    /// A number in `low..high`.
+    pub fn range(&mut self, low: i64, high: i64) -> i64 {
+        if low >= high {
+            panic("`Rng::range` needs `low < high`, got {}..{}", low, high);
+        }
+        low + self.below((high - low) as u64) as i64
+    }
+
+    /// A number in `0.0..1.0`.
+    pub fn float(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / 9007199254740992.0
+    }
+
+    /// `true` or `false`, each as likely as the other.
+    pub fn next_bool(&mut self) -> bool {
+        (self.next_u64() >> 63) == 1
+    }
+
+    /// A number in `low..=high`.
+    pub fn range_inclusive(&mut self, low: i64, high: i64) -> i64 {
+        if low > high {
+            panic("`Rng::range_inclusive` needs `low <= high`, got {}..={}", low, high);
+        }
+        let span = (high - low) as u64 + 1;
+        if span == 0 {
+            // the whole range of `i64`
+            return self.next_u64() as i64;
+        }
+        low + self.below(span) as i64
+    }
+
+    /// A number in `0..len`, for an index into something `len` long. `len` must not be zero.
+    pub fn index(&mut self, len: usize) -> usize {
+        self.below(len as u64) as usize
+    }
+
+    /// A number in `low..high`.
+    pub fn range_f64(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.float()
+    }
+
+    /// A number in `low..high`.
+    pub fn range_f32(&mut self, low: f32, high: f32) -> f32 {
+        let value = low + (high - low) * self.float() as f32;
+        // rounding to `f32` can reach `high`
+        if value < high { value } else { low }
+    }
+
+    /// True with probability `p`: never for 0.0, always for 1.0.
+    pub fn chance(&mut self, p: f64) -> bool {
+        self.float() < p
+    }
+
+    /// Put the elements in a random order, each order as likely as any other.
+    pub fn shuffle<T>(&mut self, items: [mut T]) {
+        let mut i = items.len();
+        while i > 1 {
+            let j = self.index(i);
+            i -= 1;
+            swap(&mut items[i], &mut items[j]);
+        }
+    }
+
+    /// An element picked at random, or `None` when there are none.
+    pub fn choose<T>(&mut self, items: [T]) -> Option<&T> {
+        if items.len() == 0 {
+            return None;
+        }
+        let i = self.index(items.len());
+        unchecked { Some(&*items.ptr().add(i)) }
+    }
+
+    /// The position of a weight picked at random, each as likely as its share of the sum:
+    /// `[1.0, 3.0]` gives 1 three times out of four. `None` when no weight is above zero;
+    /// negative weights count as zero.
+    pub fn weighted_index(&mut self, weights: [f64]) -> Option<usize> {
+        let mut total = 0.0;
+        for w in weights {
+            if w > 0.0 {
+                total += w;
+            }
+        }
+        if !(total > 0.0) {
+            return None;
+        }
+        let mut pick = self.float() * total;
+        let mut last = 0;
+        let mut i = 0;
+        while i < weights.len() {
+            let w = weights[i];
+            if w > 0.0 {
+                if pick < w {
+                    return Some(i);
+                }
+                pick -= w;
+                last = i;
+            }
+            i += 1;
+        }
+        // rounding can leave a little over: the last weight above zero takes it
+        Some(last)
+    }
+}

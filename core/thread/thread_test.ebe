@@ -1,0 +1,210 @@
+// Tests of starting threads, waiting for them, and handing them values.
+
+use core::sync::{Atomic, Mutex};
+use core::time;
+use core::time::Duration;
+
+static THREAD_DROPS: Mutex<Vec<str>> = Mutex::new(Vec::new());
+
+/// What was dropped so far, in order.
+fn thread_drops() -> String {
+    format("{}", THREAD_DROPS.lock())
+}
+
+fn thread_release<T>(_value: T) {}
+
+struct ThreadNoisy {
+    name: str,
+}
+
+impl Drop for ThreadNoisy {
+    fn drop(&mut self) {
+        THREAD_DROPS.lock().push(self.name);
+    }
+}
+
+fn fib(n: u64) -> u64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+#[test]
+fn spawn_and_join() {
+    let worker = spawn(|| fib(25));
+    let here = fib(20);
+    assert_eq((here, worker.join()), (6765, 75025));
+
+    let text = String::from("owned by the thread");
+    let length = spawn(|| text.len());
+    assert_eq(length.join(), 19);
+
+    let made = spawn(|| {
+            let mut list: Vec<String> = Vec::new();
+            list.push(String::from("made"));
+            list.push(String::from("there"));
+            list
+        });
+    assert_eq(format("{}", made.join()), "[made, there]");
+
+    let nothing = spawn(|| {});
+    nothing.join();
+    let me = current_id();
+    let other = spawn(|| current_id()).join();
+    assert_ne(me, other);
+    assert(available_parallelism() >= 1);
+}
+
+#[test]
+fn many_threads_share_a_counter() {
+    let mut round = 0;
+    while round < 20 {
+        let hits: Atomic<u64> = Atomic::new(0);
+        let largest: Atomic<i32> = Atomic::new(0);
+        let shared = &hits;
+        let top = &largest;
+        let mut workers: Vec<JoinHandle<i32>> = Vec::new();
+        for id in 0..8 {
+            workers.push(spawn(|| {
+                        for _ in 0..5000 {
+                            shared.fetch_add(1);
+                        }
+                        loop {
+                            let seen = top.load();
+                            if seen >= id || top.compare_exchange(seen, id).is_ok() {
+                                break;
+                            }
+                        }
+                        id
+                    }));
+        }
+        let mut sum = 0;
+        for worker in workers.into_iter() {
+            sum += worker.join();
+        }
+        assert_eq((hits.load(), sum, largest.load()), (40000, 28, 7), "round {}", round);
+        round += 1;
+    }
+}
+
+#[test]
+fn a_dropped_handle_waits_for_its_thread() {
+    let finished: Atomic<bool> = Atomic::new(false);
+    {
+        let flag = &finished;
+        let _worker = spawn(|| {
+                time::sleep(Duration::from_millis(50));
+                flag.store(true);
+                ThreadNoisy { name: "result" }
+            });
+        assert_eq(thread_drops(), "[]");
+    }
+    // the handle waited for the thread, and dropped what it gave back
+    assert_eq(thread_drops(), "[result]");
+    assert(finished.load());
+
+    let flag = &finished;
+    let captured = ThreadNoisy { name: "captured" };
+    let worker = spawn(|| {
+            let _keep = &captured;
+            flag.store(false);
+        });
+    worker.join();
+    assert_eq(thread_drops(), "[result, captured]");
+    assert(!finished.load());
+}
+
+#[test]
+fn a_detached_thread_runs_on() {
+    let ready: Atomic<bool> = Atomic::new(false);
+    let done: Atomic<bool> = Atomic::new(false);
+    let ready_flag = &ready;
+    let done_flag = &done;
+    let worker = spawn(|| {
+            while !ready_flag.load() {
+                yield_now();
+            }
+            done_flag.store(true);
+            String::from("nobody takes this")
+        });
+    assert(!worker.is_finished());
+    worker.detach();
+    ready.store(true);
+    while !done.load() {
+        time::sleep(Duration::from_millis(1));
+    }
+
+    // detached after the end
+    let quick = spawn(|| String::from("left behind"));
+    while !quick.is_finished() {
+        time::sleep(Duration::from_millis(1));
+    }
+    quick.detach();
+}
+
+fn sum_of(numbers: Vec<i64>) -> i64 {
+    let mut sum = 0;
+    for n in numbers.into_iter() {
+        sum += n;
+    }
+    sum
+}
+
+#[test]
+fn a_value_is_handed_over_as_an_argument() {
+    let mut numbers: Vec<i64> = Vec::new();
+    for i in 0..1000 {
+        numbers.push(i);
+    }
+    let worker = spawn_with(numbers, sum_of);
+    assert_eq(worker.join(), 499500);
+
+    let worker = spawn_with(ThreadNoisy { name: "handed" }, |noisy| {
+            assert_eq(noisy.name, "handed");
+            noisy
+        });
+    let back = worker.join();
+    assert_eq(back.name, "handed");
+    assert_eq(thread_drops(), "[]");
+    thread_release(back);
+    assert_eq(thread_drops(), "[handed]");
+}
+
+#[test(panics = "index out of bounds: the length is 0 but the index is 3")]
+fn a_panic_in_a_thread_ends_the_program() {
+    let _worker = spawn(|| {
+            let empty: Vec<i32> = Vec::new();
+            empty[3]
+        });
+    time::sleep(Duration::from_millis(2000));
+    // the panic in the thread ended the program before this one
+    panic("not reached");
+}
+
+#[test]
+fn a_builder_names_a_thread_and_sizes_its_stack() {
+    let worker = Builder::new().name("worker one").spawn(|| current_name()).unwrap();
+    assert_eq(worker.join(), Some(String::from("worker one")));
+    assert_eq(spawn(|| current_name()).join(), None);
+    assert_eq(current_name(), None);
+    // deep enough to need more than a small stack, with room to spare in a big one
+    let deep = Builder::new().stack_size(64 << 20).spawn(|| depth_of(100000)).unwrap();
+    assert_eq(deep.join(), 100000);
+    let small = Builder::new().stack_size(1).spawn(|| 7).unwrap();
+    assert_eq(small.join(), 7);
+}
+
+fn depth_of(n: u64) -> u64 {
+    let pad: [u64; 32] = [n; 32];
+    if n == 0 { pad[0] } else { 1 + depth_of(n - 1) + pad[31] - n }
+}
+
+#[test]
+fn a_builder_says_when_the_system_will_not_start_a_thread() {
+    // far more stack than any system hands out
+    match Builder::new().stack_size(usize::MAX / 2).spawn(|| 1) {
+        Ok(handle) => {
+            handle.join();
+            panic("expected the system to refuse the thread");
+        }
+        Err(e) => assert(format("{}", e).contains("could not start a thread")),
+    }
+}

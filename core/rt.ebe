@@ -1,0 +1,587 @@
+//! Runtime support the compiler emits calls to: printing, panics, the program entry and
+//! `static` items. Programs write `print`, `panic` and `static` rather than call these.
+//!
+//! Standard output is buffered: a line at a time when it is a terminal, in larger pieces
+//! when it is a file or a pipe. What it holds is written out when the program ends, before
+//! a panic message, before standard input is read, and by [flush_stdout]. Standard error is
+//! written as it comes.
+
+// Standard output.
+//
+// `print`, `println` and `io::stdout()` write into one buffer, which goes out a line at a
+// time when standard output is a terminal and in pieces of `OUT_CAPACITY` bytes when it
+// is a file or a pipe. A lock keeps what two threads print at once from running into each
+// other. The buffer is written out when the program ends (also through `process::exit`),
+// before a panic message, and before standard input is read.
+
+extern "C" {
+    fn atexit(callback: fn()) -> i32;
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+}
+
+const OUT_CAPACITY: usize = 8192;
+const OUT_UNDECIDED: usize = 0;
+const OUT_LINES: usize = 1;
+const OUT_BLOCKS: usize = 2;
+
+/// The buffer of standard output. Every field is changed through a raw pointer while
+/// `lock` is held; the memory is an address, so that the static is `Sync`.
+struct OutBuffer {
+    lock: usize,
+    mode: usize,
+    len: usize,
+    data: usize,
+}
+
+static STDOUT: OutBuffer = OutBuffer { lock: 0, mode: OUT_UNDECIDED, len: 0, data: 0 };
+
+/// Write text to standard output through its buffer. What `print` and `println` call.
+pub fn print_str(s: str) {
+    print_bytes(s.bytes());
+}
+
+/// Write bytes to standard output through its buffer. They need not be UTF-8.
+pub fn print_bytes(bytes: [u8]) {
+    unchecked {
+        let out = out_lock();
+        out_put(out, bytes);
+        out_unlock(out);
+    }
+}
+
+/// Write out what standard output holds.
+pub fn flush_stdout() {
+    unchecked {
+        let out = out_lock();
+        out_drain(out);
+        out_unlock(out);
+    }
+}
+
+fn flush_at_exit() {
+    flush_stdout();
+}
+
+unchecked fn out_lock() -> *OutBuffer {
+    let out = &STDOUT as *OutBuffer;
+    while atomic_cas(&(*out).lock as *usize, 0, 1) != 0 {
+        sched_yield();
+    }
+    out
+}
+
+unchecked fn out_unlock(out: *OutBuffer) {
+    atomic_store(&(*out).lock as *usize, 0);
+}
+
+/// Decide how the buffer goes out, the first time anything is printed.
+unchecked fn out_start(out: *OutBuffer) {
+    (*out).mode = if isatty(1) == 1 { OUT_LINES } else { OUT_BLOCKS };
+    (*out).data = malloc(OUT_CAPACITY) as usize;
+    atexit(flush_at_exit);
+}
+
+unchecked fn out_put(out: *OutBuffer, bytes: [u8]) {
+    if (*out).mode == OUT_UNDECIDED {
+        out_start(out);
+    }
+    if (*out).data == 0 {
+        // no memory for a buffer: write as it comes
+        write_whole(1, bytes);
+        return;
+    }
+    if (*out).len + bytes.len() > OUT_CAPACITY {
+        out_drain(out);
+        if bytes.len() >= OUT_CAPACITY {
+            write_whole(1, bytes);
+            return;
+        }
+    }
+    memcpy(((*out).data as *u8).add((*out).len), bytes.ptr(), bytes.len());
+    (*out).len += bytes.len();
+    if (*out).mode == OUT_LINES && has_newline(bytes) {
+        out_drain(out);
+    }
+}
+
+unchecked fn out_drain(out: *OutBuffer) {
+    if (*out).len > 0 {
+        let held = slice_from_raw((*out).data as *u8, (*out).len);
+        (*out).len = 0;
+        write_whole(1, held);
+    }
+}
+
+fn has_newline(bytes: [u8]) -> bool {
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == 10 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Write out standard output before a panic message, unless another thread holds it for
+/// longer than a moment: the message matters more than what was printed before it.
+fn flush_before_panic() {
+    unchecked {
+        let out = &STDOUT as *OutBuffer;
+        let mut tries = 0;
+        while atomic_cas(&(*out).lock as *usize, 0, 1) != 0 {
+            tries += 1;
+            if tries > 1000 {
+                return;
+            }
+            sched_yield();
+        }
+        out_drain(out);
+        out_unlock(out);
+    }
+}
+
+/// Standard error is written as it comes; what standard output holds goes first, so that
+/// the two keep their order when they end up in the same place.
+pub fn eprint_str(s: str) {
+    unchecked {
+        let out = out_lock();
+        out_drain(out);
+        write_whole(2, s.bytes());
+        out_unlock(out);
+    }
+}
+
+/// Write all of `bytes`: the system may take part of them at a time, or be interrupted by
+/// a signal before it takes any. Anything else that goes wrong ends the attempt, as there
+/// is nowhere to report it.
+fn write_whole(fd: i32, bytes: [u8]) {
+    let mut done = 0;
+    let mut interrupted = 0;
+    while done < bytes.len() {
+        let count = unchecked { write(fd, bytes.ptr().add(done), bytes.len() - done) };
+        if count > 0 {
+            done += count as usize;
+        } else if count < 0 && interrupted < 100 {
+            // most likely a signal; a lasting error ends the loop after a few tries
+            interrupted += 1;
+        } else {
+            return;
+        }
+    }
+}
+
+/// Report a panic and abort. Called by `panic(...)` and failed assertions with the place in
+/// the source (`file:line`) they were written at.
+pub fn panic_str(message: str, location: str) -> ! {
+    // Written with one call, so that the messages of two threads that panic at the same
+    // time do not run into each other; and put together on the stack, since the panic may
+    // be about memory having run out.
+    flush_before_panic();
+    let mut line: [u8; 1024] = [0; 1024];
+    let room = line.len() - 1;
+    if 11 + location.len() + message.len() > room {
+        // too long to put together: written in parts rather than cut short
+        write_whole(2, "panic at ".bytes());
+        write_whole(2, location.bytes());
+        write_whole(2, ": ".bytes());
+        write_whole(2, message.bytes());
+        write_whole(2, "\n".bytes());
+        unchecked {
+            quiet_abort();
+            abort()
+        }
+    }
+    let mut used = 0;
+    let buffer = line.as_mut_slice();
+    used = panic_put(buffer, used, room, "panic at ");
+    used = panic_put(buffer, used, room, location);
+    used = panic_put(buffer, used, room, ": ");
+    used = panic_put(buffer, used, room, message);
+    buffer[used] = 10;
+    unchecked {
+        write(2, buffer.ptr(), used + 1);
+    }
+    if wants_backtrace() {
+        print_backtrace();
+    }
+    unchecked {
+        quiet_abort();
+        abort()
+    }
+}
+
+// Backtraces: `EBE_BACKTRACE=1` makes a panic list the functions it happened in, innermost
+// first, from the frames on the stack and the names the system's loader knows.
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn backtrace(frames: **u8, size: i32) -> i32;
+    fn dladdr(address: *u8, info: *usize) -> i32;
+}
+
+/// Whether `EBE_BACKTRACE` asks for a backtrace: set, and not to `0`.
+fn wants_backtrace() -> bool {
+    let value = unchecked { getenv("EBE_BACKTRACE\0".ptr()) };
+    !value.is_null() && !(unchecked { value.read() } == b'0' && unchecked { value.add(1).read() } == 0)
+}
+
+#[cfg(os = "macos")]
+fn print_backtrace() {
+    walk_stack();
+}
+
+#[cfg(os = "linux", arch = "x86_64")]
+fn print_backtrace() {
+    walk_stack();
+}
+
+#[cfg(os = "linux", arch = "aarch64")]
+fn print_backtrace() {
+    walk_stack();
+}
+
+#[cfg(os = "linux", arch = "wasm32")]
+fn print_backtrace() {
+    write_whole(2, "(no backtrace in the browser; its developer tools show the stack)\n".bytes());
+}
+
+#[cfg(os = "windows")]
+fn print_backtrace() {
+    write_whole(2, "(no backtrace on Windows yet; a debugger shows the stack)\n".bytes());
+}
+
+/// Write the functions on the stack, from the one that panicked outwards.
+#[cfg(family = "unix")]
+fn walk_stack() {
+    let mut frames: [usize; 64] = [0; 64];
+    let count = unchecked { backtrace(frames.as_mut_slice().ptr() as **u8, 64) };
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < count as usize {
+        names.push(frame_name(frames[i]));
+        i += 1;
+    }
+    // what the runtime itself did to get here is left out
+    let mut start = 0;
+    let mut k = 0;
+    while k < names.len() {
+        let name = names[k].as_str();
+        if name == "panic_str" || name == "panic_bounds" || name == "panic_range" {
+            start = k + 1;
+        }
+        k += 1;
+    }
+    let mut out = String::from("stack backtrace:\n");
+    let mut shown = 0;
+    let mut n = start;
+    while n < names.len() {
+        out.push_str(format("{:>4}: {}\n", shown, names[n]).as_str());
+        shown += 1;
+        // the C `main` and what the system called it from
+        if names[n].as_str() == "main" {
+            break;
+        }
+        n += 1;
+    }
+    write_whole(2, out.as_str().bytes());
+}
+
+/// The name of the function an address is in, as written in the source: `_E3_7_area` and
+/// `_E3_7_area_0123456789abcdef` (an instance of a generic function) are `area`.
+#[cfg(family = "unix")]
+fn frame_name(address: usize) -> String {
+    let mut info: [usize; 4] = [0; 4];
+    let found = unchecked { dladdr(address as *u8, info.as_mut_slice().ptr()) } != 0;
+    let symbol = info[2] as *u8;
+    if !found || symbol.is_null() {
+        return format("{:#x}", address);
+    }
+    let name = unchecked { str_from_raw(symbol, strlen(symbol)) };
+    String::from(source_name(name))
+}
+
+/// `_E<file>_<index>_<name>`, with a hash after the name for an instance, is `<name>`; other
+/// symbols are as they are. The code of a hot build's function is `<symbol>$hot`.
+fn source_name(symbol: str) -> str {
+    let symbol = match symbol.strip_suffix("$hot") {
+        Some(code) => code,
+        None => symbol,
+    };
+    let bytes = symbol.bytes();
+    if bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'E' || bytes[2] < b'0' || bytes[2] > b'9' {
+        return symbol;
+    }
+    // past the two numbers
+    let mut i = 2;
+    let mut numbers = 0;
+    while i < bytes.len() && numbers < 2 {
+        while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'_' {
+            i += 1;
+            numbers += 1;
+        } else {
+            return symbol;
+        }
+    }
+    let mut end = bytes.len();
+    // `_` and sixteen hexadecimal digits at the end: the hash of an instance
+    if end >= i + 17 && bytes[end - 17] == b'_' {
+        let mut hex = true;
+        let mut j = end - 16;
+        while j < end {
+            let b = bytes[j];
+            hex = hex && ((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f'));
+            j += 1;
+        }
+        if hex {
+            end = end - 17;
+        }
+    }
+    symbol.slice(i, end)
+}
+
+/// Copy as much of `text` as there is room for to `buffer` at `at`; the result is where
+/// the next piece goes.
+fn panic_put(buffer: [mut u8], at: usize, room: usize, text: str) -> usize {
+    let bytes = text.bytes();
+    let mut used = at;
+    let mut i = 0;
+    while i < bytes.len() && used < room {
+        buffer[used] = bytes[i];
+        used += 1;
+        i += 1;
+    }
+    used
+}
+
+/// Called when an index is out of range.
+pub fn panic_bounds(index: usize, len: usize, location: str) -> ! {
+    let message = format("index out of bounds: the length is {} but the index is {}", len, index);
+    panic_str(message.as_str(), location)
+}
+
+/// Called when `value[start..end]` asks for a part that is not there.
+pub fn panic_range(start: usize, end: usize, len: usize, location: str) -> ! {
+    let message = format("range {}..{} is out of bounds for a length of {}", start, end, len);
+    panic_str(message.as_str(), location)
+}
+
+/// Called when an integer is divided by zero.
+pub fn panic_div_zero(location: str) -> ! {
+    panic_str("division by zero", location)
+}
+
+/// Called by string range lowering after checking that the offsets are in bounds.
+pub fn check_str_range(text: str, start: usize, end: usize, location: str) {
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        panic_str("string range splits a UTF-8 character", location);
+    }
+}
+
+extern "C" {
+    fn strlen(s: *u8) -> usize;
+}
+
+/// Copy the arguments C's `main` received into owned strings. Called by the program entry
+/// when `main` takes `args: Vec<String>`.
+#[cfg(os = "windows")]
+pub fn collect_args(argc: i32, argv: **u8) -> Vec<String> {
+    program_args()
+}
+
+/// Copy the arguments C's `main` received into owned strings. Called by the program entry
+/// when `main` takes `args: Vec<String>`.
+#[cfg(family = "unix")]
+pub fn collect_args(argc: i32, argv: **u8) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < argc {
+        unchecked {
+            let arg = argv.add(i as usize).read();
+            args.push(String::from_utf8_lossy(slice_from_raw(arg, strlen(arg))));
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Turn the result of `main` into a process exit code.
+pub fn report_main<E>(result: Result<(), E>) -> i32 {
+    match result {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln("Error: {}", e);
+            1
+        }
+    }
+}
+
+/// Which test a test executable was asked to run: its first argument, or -1.
+pub fn test_index(argc: i32, argv: **u8) -> i32 {
+    if argc < 2 {
+        return -1;
+    }
+    let arg = unchecked {
+        let text = argv.add(1).read();
+        slice_from_raw(text, strlen(text))
+    };
+    match str::from_utf8(arg).ok().and_then(|text| text.parse_int().ok()) {
+        Some(n) => n as i32,
+        None => -1,
+    }
+}
+
+// Statics.
+//
+// A `static` item is a block of memory that starts as zeros, and a function that makes
+// the value. The first use anywhere in the program calls the function and keeps what it
+// returns; every use after that finds the value there.
+
+extern "C" {
+    fn calloc(count: usize, size: usize) -> *u8;
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn pthread_self() -> usize;
+    fn sched_yield() -> i32;
+    fn pthread_key_create(key: *usize, destroy: fn(*u8)) -> i32;
+    fn pthread_getspecific(key: usize) -> *u8;
+    fn pthread_setspecific(key: usize, value: *u8) -> i32;
+}
+
+const STATIC_NEW: usize = 0;
+const STATIC_MAKING: usize = 1;
+const STATIC_READY: usize = 2;
+
+/// The memory of a `static` item: the compiler emits one of these for each, all zeros.
+pub struct StaticBlock<T> {
+    /// Whether the value is there yet. For a `#[thread_local]` static, whether the key
+    /// the threads find their values under is.
+    state: usize,
+    /// The thread that is making the value, for a static that is used by the code that
+    /// makes it. For a `#[thread_local]` static, the key.
+    owner: usize,
+    value: T,
+}
+
+/// Where the value of a static is. Called by every use of a `static` item: the first
+/// call makes the value with `make`, and calls from other threads meanwhile wait for it.
+pub fn static_get<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) -> &T {
+    unchecked {
+        if atomic_load(&(*block).state as *usize) != STATIC_READY {
+            static_make(block, make, name);
+        }
+        &(*block).value
+    }
+}
+
+unchecked fn static_make<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) {
+    let state = &(*block).state as *usize;
+    let owner = &(*block).owner as *usize;
+    let me = pthread_self();
+    loop {
+        let seen = atomic_cas(state, STATIC_NEW, STATIC_MAKING);
+        if seen == STATIC_READY {
+            return;
+        }
+        if seen == STATIC_NEW {
+            atomic_store(owner, me);
+            let value = make();
+            (&(*block).value as *T).write(value);
+            atomic_store(state, STATIC_READY);
+            return;
+        }
+        // another thread is making it; or this one is, further up
+        if atomic_load(owner) == me {
+            panic("the static `{}` is used by the code that makes its value", name);
+        }
+        sched_yield();
+    }
+}
+
+/// What a thread keeps of a `#[thread_local]` static: its value, and how to drop it when
+/// the thread ends.
+struct ThreadValue<T> {
+    drop: fn(*u8),
+    /// Whether the value is there yet, as for the static itself.
+    state: usize,
+    value: T,
+}
+
+/// Where the calling thread's value of a `#[thread_local]` static is. The first call on
+/// each thread makes that thread's value with `make`; it is dropped when the thread ends.
+pub fn thread_local_get<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) -> &T {
+    unchecked {
+        let state = &(*block).state as *usize;
+        let key = &(*block).owner as *usize;
+        // the key all threads find their values under is made once
+        while atomic_load(state) != STATIC_READY {
+            if atomic_cas(state, STATIC_NEW, STATIC_MAKING) == STATIC_NEW {
+                let mut made: usize = 0;
+                if pthread_key_create(&mut made as *usize, thread_value_end) != 0 {
+                    panic("the system has no room for the thread-local static `{}`", name);
+                }
+                atomic_store(key, made);
+                atomic_store(state, STATIC_READY);
+            } else {
+                sched_yield();
+            }
+        }
+        let key = atomic_load(key);
+        let mut mine = pthread_getspecific(key) as *ThreadValue<T>;
+        if mine.is_null() {
+            mine = calloc(1, size_of::<ThreadValue<T>>()) as *ThreadValue<T>;
+            if mine.is_null() {
+                panic("out of memory");
+            }
+            (*mine).drop = thread_value_drop::<T>;
+            pthread_setspecific(key, mine as *u8);
+        }
+        if (*mine).state != STATIC_READY {
+            if (*mine).state == STATIC_MAKING {
+                panic("the static `{}` is used by the code that makes its value", name);
+            }
+            (*mine).state = STATIC_MAKING;
+            let value = make();
+            (&(*mine).value as *T).write(value);
+            (*mine).state = STATIC_READY;
+        }
+        &(*mine).value
+    }
+}
+
+/// Called by the system when a thread ends, with what the thread kept of one static.
+fn thread_value_end(kept: *u8) {
+    unchecked {
+        if kept.is_null() {
+            return;
+        }
+        // every `ThreadValue` starts with the function that drops it
+        let drop = (kept as *fn(*u8)).read();
+        drop(kept);
+    }
+}
+
+fn thread_value_drop<T>(kept: *u8) {
+    unchecked {
+        let mine = kept as *ThreadValue<T>;
+        if (*mine).state == STATIC_READY {
+            drop_in_place(&(*mine).value as *T);
+        }
+        free_block(kept);
+    }
+}
+
+fn free_block(block: *u8) {
+    unchecked {
+        dealloc(block);
+    }
+}

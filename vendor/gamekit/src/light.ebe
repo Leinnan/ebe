@@ -1,0 +1,935 @@
+//! Lighting: point lights with shadows, linear distance fog and tone mapping, in one shader
+//! for meshes and billboards; on request also mist that lies low and drifts, light that
+//! glows in the fog, and a game's own shading of its surfaces.
+//!
+//! Each frame: `update` with the camera and the lights (the 16 nearest the camera light the
+//! scene, and the 4 nearest of those that cast shadows get shadow maps), draw meshes with a
+//! material from `material` and billboards between `begin` and `end`, then `end`. Shadow
+//! maps are drawn by `render_shadows`, which draws the scene once for each face of each map.
+//!
+//! Shadows are cube maps of the distance from the light, kept in eight-bit colour channels,
+//! which every OpenGL 3.3 and WebGL 2 implementation can draw into.
+//!
+//! Everything past the lights, the fog and the shadows is off until asked for, and then the
+//! shader works out exactly what it did before:
+//!
+//! * `mist` lies low and pools in hollows, thickest at its base; with a noise texture
+//!   (`set_noise`, see `noise_texture`) it drifts in banks, and `mist_clears` part it where
+//!   something walks or strikes.
+//! * `fog_scatter` brightens the fog and the mist in front of what the lights light, so a
+//!   torch glows through the haze; it follows the shadows, as it is the light on the surface.
+//! * `texel_snap` works the light, the shadows and the fog out at the centre of each texel of
+//!   the meshes' pixel art, so they fall in its own squares.
+//! * `with_surface` takes GLSL that changes a surface before it is lit: its colour, how
+//!   glossy it is (lights then glint on it), what light it gives off, and how much mist
+//!   covers it. It may read `time`, `noiseTex`, `viewPos`, its own uniforms (set through
+//!   `shader`) and up to three textures of its own (`set_texture`).
+
+use raylib;
+use raylib::{Camera3D, Color, Material, Matrix, Shader, Texture, Vector2, Vector3, Vector4};
+
+/// How many lights light the scene at once: [Lighting::update] picks those nearest the camera.
+pub const MAX_LIGHTS: usize = 16;
+/// How many of those lights cast shadows at once, each with a cube map of its own.
+pub const MAX_SHADOWS: usize = 4;
+/// How many places the mist can part at once (`Lighting::mist_clears`).
+pub const MAX_MIST_CLEARS: usize = 8;
+/// How many textures a surface shader can have of its own (`Lighting::set_texture`).
+pub const MAX_SURFACE_TEXTURES: usize = 3;
+/// The texture units the shadow maps are bound to, out of the way of raylib's own.
+const SHADOW_UNIT: i32 = 8;
+/// The unit of the noise texture, and the first of a surface shader's own textures.
+const NOISE_UNIT: i32 = 12;
+const SURFACE_UNIT: i32 = 13;
+
+/// A light that shines in every direction from a point.
+#[copy]
+#[reflect]
+pub struct PointLight {
+    /// Where it is, in world units.
+    pub position: Vector3,
+    /// The colour of its light.
+    pub color: Color,
+    /// How bright: 1.0 lights a surface facing it at distance 1 with its full colour.
+    pub intensity: f32,
+    /// Nothing farther than this is lit.
+    pub range: f32,
+    /// Whether it casts shadows; only the [MAX_SHADOWS] nearest the camera do.
+    pub shadows: bool,
+}
+
+impl PointLight {
+    /// A light that casts no shadows.
+    pub fn new(position: Vector3, color: Color, intensity: f32, range: f32) -> PointLight {
+        PointLight { position, color, intensity, range, shadows: false }
+    }
+
+    /// The same light, casting shadows.
+    pub fn with_shadows(self) -> PointLight {
+        PointLight { position: self.position, color: self.color, intensity: self.intensity, range: self.range, shadows: true }
+    }
+}
+
+/// A cube map of distances and the framebuffer to draw it.
+#[copy]
+struct ShadowCube {
+    texture: u32,
+    depth: u32,
+    framebuffer: u32,
+}
+
+/// Mist that lies low and pools in hollows: thickest at `base` and thinning upwards, and
+/// thicker still below it. None while `density` is 0.
+#[copy]
+#[reflect]
+pub struct Mist {
+    /// How thick it is at `base`: about how much of the view each unit of it hides.
+    pub density: f32,
+    /// The height it is thickest at, and below which it turns `deep_color`.
+    pub base: f32,
+    /// How fast it thins upwards: a third as thick `1.1 / falloff` units up.
+    pub falloff: f32,
+    /// Its colour above `base`.
+    pub color: Color,
+    /// The colour it turns below `base`, fully `deep` units down: the glow of a pit.
+    pub deep_color: Color,
+    /// How many units below `base` it takes to turn fully `deep_color`.
+    pub deep: f32,
+    /// From 0, even, to 1, in banks that drift (needs `Lighting::set_noise`).
+    pub patchiness: f32,
+    /// Units across one tile of the noise the banks are made from.
+    pub scale: f32,
+    /// How the banks drift, in units a second along x and z.
+    pub wind: Vector2,
+}
+
+impl Mist {
+    /// No mist.
+    pub fn none() -> Mist {
+        Mist {
+            density: 0.0,
+            base: 0.0,
+            falloff: 1.0,
+            color: Color::rgb(20, 20, 29),
+            deep_color: Color::rgb(20, 20, 29),
+            deep: 1.0,
+            patchiness: 0.0,
+            scale: 6.0,
+            wind: Vector2::zero(),
+        }
+    }
+}
+
+/// A texture of a surface shader's own, the uniform it is read through and its unit.
+#[copy]
+struct SurfaceTexture {
+    location: i32,
+    unit: i32,
+    texture: u32,
+}
+
+/// The light, fog and shadow settings and the shaders that use them.
+pub struct Lighting {
+    /// The lit shader, which [Lighting::material] puts in its materials. A surface shader's
+    /// own uniforms are set through it.
+    pub shader: Shader,
+    /// The shader of the shadow pass, which [Lighting::depth_material] puts in its materials
+    /// and [Lighting::render_shadows] hands to its closure.
+    pub depth_shader: Shader,
+    /// Light that reaches everything, in the scene's colour.
+    pub ambient: Color,
+    /// How much of `ambient` reaches everything: 0 none, 1 all of it. 0.05 at first.
+    pub ambient_strength: f32,
+    /// The colour everything fades to in the fog.
+    pub fog_color: Color,
+    /// Fog begins at this distance from the camera and hides everything past `fog_end`.
+    pub fog_start: f32,
+    /// The distance from the camera past which the fog hides everything. At first the fog
+    /// lies between 1000 and 1001 units away, out of sight in a scene of usual size.
+    pub fog_end: f32,
+    /// Map the light to the screen with AgX, as a film would; off clamps it.
+    pub tonemap: bool,
+    /// Pixels on each side of a face of a shadow map.
+    pub shadow_size: i32,
+    /// How much nearer a surface must be than the shadow map says to count as lit; raise it
+    /// when surfaces shadow themselves in stripes.
+    pub shadow_bias: f32,
+    /// Seconds, for what moves in the shader: the mist's banks and a surface shader's
+    /// animations. It goes back to 0 every hour, so it never loses its precision.
+    pub time: f32,
+    /// The mist; [Mist::none] at first.
+    pub mist: Mist,
+    /// Where the mist parts: the x and z of the middle, the radius, and how much, from 0 to 1.
+    /// Up to `MAX_MIST_CLEARS`; it parts above the mist's base only.
+    pub mist_clears: Vec<Vector4>,
+    /// How much the light on a surface brightens the fog and the mist in front of it; 0 none.
+    pub fog_scatter: f32,
+    /// Texels a unit of the meshes' textures: light, shadows and fog are worked out at the
+    /// centre of each, in squares like the pixel art's. 0 works them out smoothly. Meshes in
+    /// `MODE_LIT` only, whose quads lie along the axes.
+    pub texel_snap: f32,
+    shadows: Vec<ShadowCube>,
+    /// A one-pixel cube map bound where no shadow map is, so every sampler sees a texture.
+    blank_cube: u32,
+    /// The lights in use this frame, nearest first, and which shadow map each has (-1 none).
+    active: Vec<PointLight>,
+    shadow_of: Vec<i32>,
+    /// One grey pixel, bound for the noise until `set_noise` gives a texture.
+    blank_noise: Texture,
+    noise: u32,
+    surface_textures: Vec<SurfaceTexture>,
+    locs: Locs,
+    depth_locs: DepthLocs,
+}
+
+#[copy]
+struct Locs {
+    view_pos: i32,
+    light_count: i32,
+    light_pos: i32,
+    light_color: i32,
+    light_range: i32,
+    light_shadow: i32,
+    ambient: i32,
+    fog_color: i32,
+    fog_start: i32,
+    fog_end: i32,
+    mode: i32,
+    tonemap: i32,
+    alpha_cutoff: i32,
+    shadow_bias: i32,
+    shadow_maps: [i32; 4],
+    time: i32,
+    noise: i32,
+    mist_density: i32,
+    mist_base: i32,
+    mist_falloff: i32,
+    mist_color: i32,
+    mist_deep_color: i32,
+    mist_deep: i32,
+    mist_patchiness: i32,
+    mist_scale: i32,
+    mist_wind: i32,
+    mist_clear_count: i32,
+    mist_clears: i32,
+    fog_scatter: i32,
+    texel_snap: i32,
+}
+
+#[copy]
+struct DepthLocs {
+    light_pos: i32,
+    far: i32,
+    alpha_cutoff: i32,
+}
+
+/// How the lit shader treats what is drawn next.
+pub const MODE_LIT: i32 = 0;
+/// Lit as if it faced every light, for flat sprites that should not go dark side-on.
+pub const MODE_SPRITE: i32 = 1;
+/// Not lit: drawn in its own colours, as a flame is.
+pub const MODE_UNLIT: i32 = 2;
+
+impl Lighting {
+    /// Compile the shaders. Call after `init_window`.
+    pub fn new() -> Result<Lighting, String> {
+        Lighting::with_surface(DEFAULT_SURFACE)
+    }
+
+    /// Compile the shaders with `source` shading the surfaces: GLSL that defines
+    /// `void surface(inout Surface s)` and whatever uniforms and functions it needs. It is
+    /// called for every pixel after the texture is read, before the light; see `Surface` in
+    /// the shader below for what it may change. Call after `init_window`.
+    pub fn with_surface(source: str) -> Result<Lighting, String> {
+        let mut fs = String::from(LIT_FS_HEAD);
+        fs.push_str(source);
+        fs.push_str(LIT_FS_MAIN);
+        let shader = raylib::load_shader_from_memory(Some(glsl(LIT_VS).as_str()), Some(glsl(fs.as_str()).as_str()))?;
+        let depth_shader = match raylib::load_shader_from_memory(Some(glsl(LIT_VS).as_str()), Some(glsl(DEPTH_FS).as_str())) {
+            Ok(s) => s,
+            Err(e) => {
+                raylib::unload_shader(shader);
+                return Err(e);
+            }
+        };
+        for s in [shader, depth_shader] {
+            s.set_loc(raylib::SHADER_LOC_MATRIX_MODEL, raylib::shader_location(s, "matModel"));
+            s.set_loc(raylib::SHADER_LOC_MATRIX_NORMAL, raylib::shader_location(s, "matNormal"));
+        }
+        let loc = |name: str| -> i32 { raylib::shader_location(shader, name) };
+        let locs = Locs {
+            view_pos: loc("viewPos"),
+            light_count: loc("lightCount"),
+            light_pos: loc("lightPos"),
+            light_color: loc("lightColor"),
+            light_range: loc("lightRange"),
+            light_shadow: loc("lightShadow"),
+            ambient: loc("ambient"),
+            fog_color: loc("fogColor"),
+            fog_start: loc("fogStart"),
+            fog_end: loc("fogEnd"),
+            mode: loc("mode"),
+            tonemap: loc("tonemap"),
+            alpha_cutoff: loc("alphaCutoff"),
+            shadow_bias: loc("shadowBias"),
+            shadow_maps: [loc("shadowMap0"), loc("shadowMap1"), loc("shadowMap2"), loc("shadowMap3")],
+            time: loc("time"),
+            noise: loc("noiseTex"),
+            mist_density: loc("mistDensity"),
+            mist_base: loc("mistBase"),
+            mist_falloff: loc("mistFalloff"),
+            mist_color: loc("mistColor"),
+            mist_deep_color: loc("mistDeepColor"),
+            mist_deep: loc("mistDeep"),
+            mist_patchiness: loc("mistPatchiness"),
+            mist_scale: loc("mistScale"),
+            mist_wind: loc("mistWind"),
+            mist_clear_count: loc("mistClearCount"),
+            mist_clears: loc("mistClears"),
+            fog_scatter: loc("fogScatter"),
+            texel_snap: loc("texelSnap"),
+        };
+        let depth_locs = DepthLocs {
+            light_pos: raylib::shader_location(depth_shader, "lightPos"),
+            far: raylib::shader_location(depth_shader, "farPlane"),
+            alpha_cutoff: raylib::shader_location(depth_shader, "alphaCutoff"),
+        };
+        for i in 0..MAX_SHADOWS {
+            raylib::set_shader_value_i32(shader, locs.shadow_maps[i], SHADOW_UNIT + i as i32);
+        }
+        raylib::set_shader_value_i32(shader, locs.noise, NOISE_UNIT);
+        raylib::set_shader_value_f32(shader, locs.alpha_cutoff, 0.5);
+        raylib::set_shader_value_f32(depth_shader, depth_locs.alpha_cutoff, 0.5);
+        let grey = raylib::gen_image_color(1, 1, Color::rgb(128, 128, 128));
+        let blank_noise = raylib::load_texture_from_image(grey);
+        raylib::unload_image(grey);
+        Ok(Lighting {
+                shader,
+                depth_shader,
+                ambient: Color::rgb(255, 255, 255),
+                ambient_strength: 0.05,
+                fog_color: Color::rgb(20, 20, 29),
+                fog_start: 1000.0,
+                fog_end: 1001.0,
+                tonemap: true,
+                shadow_size: 256,
+                shadow_bias: 0.05,
+                time: 0.0,
+                mist: Mist::none(),
+                mist_clears: Vec::new(),
+                fog_scatter: 0.0,
+                texel_snap: 0.0,
+                shadows: Vec::new(),
+                blank_cube: make_shadow_cube(1).texture,
+                active: Vec::new(),
+                shadow_of: Vec::new(),
+                blank_noise,
+                noise: blank_noise.id,
+                surface_textures: Vec::new(),
+                locs,
+                depth_locs,
+            })
+    }
+
+    /// Free the shaders and the shadow maps. Call before `close_window`.
+    pub fn unload(self) {
+        for cube in self.shadows.iter() {
+            unchecked {
+                raylib::rlUnloadFramebuffer(cube.framebuffer);
+                raylib::rlUnloadTexture(cube.texture);
+                raylib::rlUnloadTexture(cube.depth);
+            }
+        }
+        unchecked {
+            raylib::rlUnloadTexture(self.blank_cube);
+        }
+        raylib::unload_texture(self.blank_noise);
+        raylib::unload_shader(self.shader);
+        raylib::unload_shader(self.depth_shader);
+    }
+
+    /// A material that draws `texture` with this lighting, for meshes.
+    pub fn material(&self, texture: raylib::Texture) -> Material {
+        let mut material = raylib::load_material_default();
+        material.shader = self.shader;
+        raylib::set_material_texture(&mut material, raylib::MATERIAL_MAP_DIFFUSE, texture);
+        material
+    }
+
+    /// The same material drawing with the shadow pass's shader, for `render_shadows`.
+    pub fn depth_material(&self, material: Material) -> Material {
+        let mut m = material;
+        m.shader = self.depth_shader;
+        m
+    }
+
+    /// The lights in use this frame, nearest the camera first.
+    pub fn active_lights(&self) -> &Vec<PointLight> {
+        &self.active
+    }
+
+    /// The noise the mist's banks and a surface shader read through `noiseTex`, such as
+    /// `noise_texture` makes. It should repeat; the caller keeps and frees it.
+    pub fn set_noise(&mut self, texture: Texture) {
+        self.noise = texture.id;
+    }
+
+    /// A texture of the surface shader's own, read through its `uniform sampler2D` named
+    /// `uniform`. Giving another texture for the same name replaces it; the caller keeps and
+    /// frees them. At most `MAX_SURFACE_TEXTURES` names.
+    pub fn set_texture(&mut self, uniform: str, texture: Texture) -> Result<(), String> {
+        let location = raylib::shader_location(self.shader, uniform);
+        for t in self.surface_textures.iter_mut() {
+            if t.location == location {
+                t.texture = texture.id;
+                return Ok(());
+            }
+        }
+        if self.surface_textures.len() == MAX_SURFACE_TEXTURES {
+            return Err(format("no room for the texture {}: a surface shader has at most {}", uniform, MAX_SURFACE_TEXTURES));
+        }
+        let unit = SURFACE_UNIT + self.surface_textures.len() as i32;
+        raylib::set_shader_value_i32(self.shader, location, unit);
+        self.surface_textures.push(SurfaceTexture { location, unit, texture: texture.id });
+        Ok(())
+    }
+
+    /// Choose this frame's lights and send them and the fog to the shader.
+    pub fn update(&mut self, camera: Camera3D, lights: &Vec<PointLight>) {
+        let eye = camera.position;
+        let mut order: Vec<usize> = (0..lights.len()).collect();
+        order.sort_by_key(|i: &usize| {
+                let l = lights[*i];
+                // farther than its own range away from the camera counts after the rest
+                let d = (l.position - eye).length() - l.range;
+                (d * 100.0) as i64
+            });
+        self.active.clear();
+        self.shadow_of.clear();
+        let mut shadows = 0;
+        for i in order.iter() {
+            if self.active.len() == MAX_LIGHTS {
+                break;
+            }
+            let l = lights[*i];
+            self.active.push(l);
+            if l.shadows && shadows < MAX_SHADOWS {
+                self.shadow_of.push(shadows as i32);
+                shadows += 1;
+            } else {
+                self.shadow_of.push(-1);
+            }
+        }
+        while self.shadows.len() < shadows {
+            let cube = make_shadow_cube(self.shadow_size);
+            self.shadows.push(cube);
+        }
+
+        let n = self.active.len();
+        let mut pos: Vec<Vector3> = Vec::with_capacity(n);
+        let mut color: Vec<Vector3> = Vec::with_capacity(n);
+        let mut range: Vec<f32> = Vec::with_capacity(n);
+        for l in self.active.iter() {
+            pos.push(l.position);
+            color.push(linear(l.color) * l.intensity);
+            range.push(l.range);
+        }
+        let s = self.shader;
+        raylib::set_shader_value_vec3(s, self.locs.view_pos, eye);
+        raylib::set_shader_value_i32(s, self.locs.light_count, n as i32);
+        if n > 0 {
+            raylib::set_shader_value_vec3s(s, self.locs.light_pos, pos.as_slice());
+            raylib::set_shader_value_vec3s(s, self.locs.light_color, color.as_slice());
+            raylib::set_shader_value_f32s(s, self.locs.light_range, range.as_slice());
+            raylib::set_shader_value_i32s(s, self.locs.light_shadow, self.shadow_of.as_slice());
+        }
+        raylib::set_shader_value_vec3(s, self.locs.ambient, linear(self.ambient) * self.ambient_strength);
+        raylib::set_shader_value_vec3(s, self.locs.fog_color, linear(self.fog_color));
+        raylib::set_shader_value_f32(s, self.locs.fog_start, self.fog_start);
+        raylib::set_shader_value_f32(s, self.locs.fog_end, self.fog_end);
+        raylib::set_shader_value_i32(s, self.locs.tonemap, if self.tonemap { 1 } else { 0 });
+        raylib::set_shader_value_f32(s, self.locs.shadow_bias, self.shadow_bias);
+        raylib::set_shader_value_f32(s, self.locs.time, self.time % 3600.0);
+        let m = self.mist;
+        raylib::set_shader_value_f32(s, self.locs.mist_density, m.density.max(0.0));
+        raylib::set_shader_value_f32(s, self.locs.mist_base, m.base);
+        raylib::set_shader_value_f32(s, self.locs.mist_falloff, m.falloff.max(0.001));
+        raylib::set_shader_value_vec3(s, self.locs.mist_color, linear(m.color));
+        raylib::set_shader_value_vec3(s, self.locs.mist_deep_color, linear(m.deep_color));
+        raylib::set_shader_value_f32(s, self.locs.mist_deep, m.deep.max(0.001));
+        raylib::set_shader_value_f32(s, self.locs.mist_patchiness, m.patchiness.clamp(0.0, 1.0));
+        raylib::set_shader_value_f32(s, self.locs.mist_scale, m.scale.max(0.01));
+        raylib::set_shader_value_vec2(s, self.locs.mist_wind, m.wind);
+        let clears = self.mist_clears.len().min(MAX_MIST_CLEARS);
+        raylib::set_shader_value_i32(s, self.locs.mist_clear_count, clears as i32);
+        if clears > 0 {
+            raylib::set_shader_value_vec4s(s, self.locs.mist_clears, self.mist_clears.as_slice()[..clears]);
+        }
+        raylib::set_shader_value_f32(s, self.locs.fog_scatter, self.fog_scatter.max(0.0));
+        raylib::set_shader_value_f32(s, self.locs.texel_snap, self.texel_snap.max(0.0));
+    }
+
+    /// Draw the shadow maps of this frame's shadow-casting lights: `draw` is called once for
+    /// each face of each map, with the depth shader, and draws whatever casts shadows (with
+    /// materials from `depth_material`, and billboards as they are). Call outside
+    /// `begin_drawing` and `begin_mode_3d`, after `update`.
+    pub fn render_shadows(&self, draw: |Shader|) {
+        let dirs = [
+            (Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, -1.0, 0.0)),
+            (Vector3::new(-1.0, 0.0, 0.0), Vector3::new(0.0, -1.0, 0.0)),
+            (Vector3::new(0.0, 1.0, 0.0), Vector3::new(0.0, 0.0, 1.0)),
+            (Vector3::new(0.0, -1.0, 0.0), Vector3::new(0.0, 0.0, -1.0)),
+            (Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, -1.0, 0.0)),
+            (Vector3::new(0.0, 0.0, -1.0), Vector3::new(0.0, -1.0, 0.0)),
+        ];
+        let size = self.shadow_size;
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            let saved_projection = raylib::rlGetMatrixProjection();
+            let saved_view = raylib::rlGetMatrixModelview();
+            raylib::rlDisableColorBlend();
+            raylib::rlEnableDepthTest();
+            raylib::rlDisableBackfaceCulling();
+            for i in 0..self.active.len() {
+                let slot = self.shadow_of[i];
+                if slot < 0 {
+                    continue;
+                }
+                let light = self.active[i];
+                let cube = self.shadows[slot as usize];
+                raylib::set_shader_value_vec3(self.depth_shader, self.depth_locs.light_pos, light.position);
+                raylib::set_shader_value_f32(self.depth_shader, self.depth_locs.far, light.range);
+                let projection = Matrix::perspective(f32::FRAC_PI_2, 1.0, 0.05, light.range);
+                for face in 0..6 {
+                    // attaching binds the framebuffer and lets it go again
+                    raylib::rlFramebufferAttach(
+                        cube.framebuffer,
+                        cube.texture,
+                        raylib::RL_ATTACHMENT_COLOR_CHANNEL0,
+                        raylib::RL_ATTACHMENT_CUBEMAP_POSITIVE_X + face,
+                        0,
+                    );
+                    raylib::rlEnableFramebuffer(cube.framebuffer);
+                    raylib::rlViewport(0, 0, size, size);
+                    raylib::rlClearColor(255, 255, 255, 255);
+                    raylib::rlClearScreenBuffers();
+                    let (dir, up) = dirs[face as usize];
+                    raylib::rlSetMatrixProjection(projection);
+                    raylib::rlSetMatrixModelview(Matrix::look_at(light.position, light.position + dir, up));
+                    raylib::begin_shader_mode(self.depth_shader);
+                    draw(self.depth_shader);
+                    raylib::end_shader_mode();
+                    raylib::rlDrawRenderBatchActive();
+                }
+            }
+            raylib::rlDisableFramebuffer();
+            raylib::rlEnableColorBlend();
+            raylib::rlEnableBackfaceCulling();
+            raylib::rlViewport(0, 0, raylib::render_width(), raylib::render_height());
+            raylib::rlSetMatrixProjection(saved_projection);
+            raylib::rlSetMatrixModelview(saved_view);
+        }
+    }
+
+    /// Start drawing lit things: binds the shadow maps and the shader, for billboards and
+    /// other immediate drawing. Meshes drawn with `material` use the shader by themselves.
+    /// Call inside `begin_mode_3d`.
+    pub fn begin(&self) {
+        unchecked {
+            for i in 0..MAX_SHADOWS {
+                raylib::rlActiveTextureSlot(SHADOW_UNIT + i as i32);
+                let texture = if i < self.shadows.len() { self.shadows[i].texture } else { self.blank_cube };
+                raylib::rlEnableTextureCubemap(texture);
+            }
+            raylib::rlActiveTextureSlot(NOISE_UNIT);
+            raylib::rlEnableTexture(self.noise);
+            for t in self.surface_textures.iter() {
+                raylib::rlActiveTextureSlot(t.unit);
+                raylib::rlEnableTexture(t.texture);
+            }
+            raylib::rlActiveTextureSlot(0);
+        }
+        raylib::begin_shader_mode(self.shader);
+        self.set_mode(MODE_LIT);
+        // immediate drawing has its vertices in world space already
+        raylib::set_shader_value_matrix(self.shader, self.shader.loc(raylib::SHADER_LOC_MATRIX_MODEL), Matrix::identity());
+        raylib::set_shader_value_matrix(self.shader, self.shader.loc(raylib::SHADER_LOC_MATRIX_NORMAL), Matrix::identity());
+    }
+
+    /// How what is drawn next is lit: `MODE_LIT`, `MODE_SPRITE` or `MODE_UNLIT`. Drawing done
+    /// so far is sent to the GPU first, as the setting holds for all of it.
+    pub fn set_mode(&self, mode: i32) {
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+        }
+        raylib::set_shader_value_i32(self.shader, self.locs.mode, mode);
+    }
+
+    /// Stop drawing lit things, after [Lighting::begin]: unbinds the shader and the shadow
+    /// maps.
+    pub fn end(&self) {
+        raylib::end_shader_mode();
+        unchecked {
+            for i in 0..MAX_SHADOWS {
+                raylib::rlActiveTextureSlot(SHADOW_UNIT + i as i32);
+                raylib::rlEnableTextureCubemap(0);
+            }
+            raylib::rlActiveTextureSlot(NOISE_UNIT);
+            raylib::rlDisableTexture();
+            for t in self.surface_textures.iter() {
+                raylib::rlActiveTextureSlot(t.unit);
+                raylib::rlDisableTexture();
+            }
+            raylib::rlActiveTextureSlot(0);
+        }
+    }
+}
+
+/// Draw what `draw` draws over the scene without hiding what is drawn after it: tested
+/// against what is nearer, but leaving no depth of its own. For particles, halos and other
+/// see-through things, inside `begin_mode_3d` after what they lie over.
+pub fn draw_without_depth_write(draw: ||) {
+    unchecked {
+        raylib::rlDrawRenderBatchActive();
+        raylib::rlDisableDepthMask();
+    }
+    draw();
+    unchecked {
+        raylib::rlDrawRenderBatchActive();
+        raylib::rlEnableDepthMask();
+    }
+}
+
+fn make_shadow_cube(size: i32) -> ShadowCube {
+    unchecked {
+        let texture = raylib::rlLoadTextureCubemap(null(), size, raylib::RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+        raylib::rlCubemapParameters(texture, raylib::RL_TEXTURE_MIN_FILTER, raylib::RL_TEXTURE_FILTER_NEAREST);
+        raylib::rlCubemapParameters(texture, raylib::RL_TEXTURE_MAG_FILTER, raylib::RL_TEXTURE_FILTER_NEAREST);
+        let depth = raylib::rlLoadTextureDepth(size, size, true);
+        let framebuffer = raylib::rlLoadFramebuffer();
+        raylib::rlFramebufferAttach(framebuffer, depth, raylib::RL_ATTACHMENT_DEPTH, raylib::RL_ATTACHMENT_RENDERBUFFER, 0);
+        raylib::rlFramebufferAttach(
+            framebuffer,
+            texture,
+            raylib::RL_ATTACHMENT_COLOR_CHANNEL0,
+            raylib::RL_ATTACHMENT_CUBEMAP_POSITIVE_X,
+            0,
+        );
+        raylib::rlFramebufferComplete(framebuffer);
+        raylib::rlDisableFramebuffer();
+        ShadowCube { texture, depth, framebuffer }
+    }
+}
+
+/// A colour in linear light, from the sRGB a colour is given in.
+pub fn linear(c: Color) -> Vector3 {
+    let v = c.to_vector3();
+    Vector3::new(v.x.powf(2.2), v.y.powf(2.2), v.z.powf(2.2))
+}
+
+/// The colour as the shader's `colDiffuse` takes it.
+pub fn shader_color(c: Color) -> Vector4 {
+    c.to_vector4()
+}
+
+/// GLSL source with the version line this platform's OpenGL wants in front.
+pub fn glsl(source: str) -> String {
+    let mut out = String::from(GLSL_VERSION);
+    out.push_str(source);
+    out
+}
+
+#[cfg(family = "unix", arch = "aarch64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "unix", arch = "x86_64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "windows")]
+const GLSL_VERSION: str = "#version 330
+";
+// WebGL 2 runs GLSL ES 3.00, which wants the precision of floats said
+#[cfg(arch = "wasm32")]
+const GLSL_VERSION: str = "#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp samplerCube;
+";
+
+const LIT_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+
+uniform mat4 mvp;
+uniform mat4 matModel;
+uniform mat4 matNormal;
+
+out vec3 fragPosition;
+out vec2 fragTexCoord;
+out vec4 fragColor;
+out vec3 fragNormal;
+
+void main() {
+    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    fragNormal = normalize(vec3(matNormal * vec4(vertexNormal, 0.0)));
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+const LIT_FS_HEAD: str = "
+#define MAX_LIGHTS 16
+#define MAX_MIST_CLEARS 8
+in vec3 fragPosition;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+in vec3 fragNormal;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform int lightCount;
+uniform vec3 lightPos[MAX_LIGHTS];
+uniform vec3 lightColor[MAX_LIGHTS];
+uniform float lightRange[MAX_LIGHTS];
+uniform int lightShadow[MAX_LIGHTS];
+uniform vec3 ambient;
+uniform vec3 fogColor;
+uniform float fogStart;
+uniform float fogEnd;
+uniform int mode;
+uniform int tonemap;
+uniform float alphaCutoff;
+uniform float shadowBias;
+uniform samplerCube shadowMap0;
+uniform samplerCube shadowMap1;
+uniform samplerCube shadowMap2;
+uniform samplerCube shadowMap3;
+
+uniform float time;
+uniform sampler2D noiseTex;
+uniform float mistDensity;
+uniform float mistBase;
+uniform float mistFalloff;
+uniform vec3 mistColor;
+uniform vec3 mistDeepColor;
+uniform float mistDeep;
+uniform float mistPatchiness;
+uniform float mistScale;
+uniform vec2 mistWind;
+uniform int mistClearCount;
+uniform vec4 mistClears[MAX_MIST_CLEARS];
+uniform float fogScatter;
+uniform float texelSnap;
+
+out vec4 finalColor;
+
+// What a surface shader may change, before the light: its colour (in linear light), how
+// glossy it is (0 matte to 1 wet: lights glint on it), the light it gives off itself, its
+// normal (kept of length 1) and how much the mist covers it (1 as all, 0 not at all). Where it is, its texture
+// coordinates, its vertex colour and the mode are there to read.
+struct Surface {
+    vec3 albedo;
+    float alpha;
+    vec3 emissive;
+    float gloss;
+    vec3 normal;
+    float mist;
+    vec3 position;
+    vec2 uv;
+    vec4 tint;
+    int mode;
+};
+";
+
+/// The surface shader of `Lighting::new`, which changes nothing.
+const DEFAULT_SURFACE: str = "
+void surface(inout Surface s) {}
+";
+
+const LIT_FS_MAIN: str = "
+float unpackDistance(vec4 rgba) {
+    return dot(rgba, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+}
+
+float shadowSample(int map, vec3 dir) {
+    if (map == 0) return unpackDistance(texture(shadowMap0, dir));
+    if (map == 1) return unpackDistance(texture(shadowMap1, dir));
+    if (map == 2) return unpackDistance(texture(shadowMap2, dir));
+    return unpackDistance(texture(shadowMap3, dir));
+}
+
+// how much of the light reaches the fragment, 0 to 1, from a few samples around it
+float lit(int map, vec3 toFrag, float range) {
+    float current = length(toFrag);
+    float radius = 0.02 + current * 0.01;
+    vec3 offsets[5] = vec3[](vec3(0.0), vec3(1.0, 1.0, 1.0), vec3(-1.0, -1.0, 1.0), vec3(1.0, -1.0, -1.0), vec3(-1.0, 1.0, -1.0));
+    float sum = 0.0;
+    for (int i = 0; i < 5; i++) {
+        float closest = shadowSample(map, toFrag + offsets[i] * radius) * range;
+        sum += (current - shadowBias > closest) ? 0.0 : 1.0;
+    }
+    return sum / 5.0;
+}
+
+vec3 agxContrast(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+vec3 agx(vec3 v) {
+    const mat3 m = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                        0.0784335999999992, 0.878468636469772, 0.0784336,
+                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+    v = m * v;
+    v = clamp(log2(max(v, vec3(1e-10))), minEv, maxEv);
+    v = (v - minEv) / (maxEv - minEv);
+    return agxContrast(v);
+}
+
+// the point at the centre of the texel of an axis-aligned surface that p lies in
+vec3 snapToTexel(vec3 p, vec3 n) {
+    vec3 q = (floor(p * texelSnap - n * 0.01) + 0.5) / texelSnap;
+    return q + n * dot(p - q, n);
+}
+
+// how much mist lies between the eye and p: its density, thinning exponentially upwards,
+// summed along the way
+float mistDepth(vec3 eye, vec3 p) {
+    float k = mistFalloff;
+    vec3 r = p - eye;
+    float atEye = exp(clamp(-k * (eye.y - mistBase), -30.0, 30.0));
+    float atP = exp(clamp(-k * (p.y - mistBase), -30.0, 30.0));
+    float along = abs(r.y) > 0.001 ? (atEye - atP) / (k * r.y) : atEye;
+    return mistDensity * length(r) * along;
+}
+
+// how thick the drifting banks of mist are at p, around 1
+float mistBanks(vec3 p) {
+    vec2 uv = p.xz / mistScale;
+    vec2 drift = mistWind * time / mistScale;
+    vec2 warp = texture(noiseTex, uv * 0.43 + drift * 0.35).ga - 0.5;
+    float far = texture(noiseTex, uv + warp * 0.9 + drift).r;
+    float near = texture(noiseTex, uv * 2.1 + warp - drift * 1.6 + vec2(0.31, 0.57)).b;
+    float n = far * 0.7 + near * 0.3;
+    return mix(1.0, smoothstep(0.2, 0.8, n) * 2.0, mistPatchiness);
+}
+
+// how much the mist has parted at p, 0 to 1
+float mistCleared(vec3 p) {
+    float clear = 0.0;
+    for (int i = 0; i < MAX_MIST_CLEARS; i++) {
+        if (i >= mistClearCount) break;
+        vec4 c = mistClears[i];
+        float d = length(p.xz - c.xy);
+        clear = max(clear, c.w * (1.0 - smoothstep(c.z * 0.35, c.z, d)));
+    }
+    return clear * smoothstep(mistBase - 0.6, mistBase - 0.1, p.y);
+}
+
+void main() {
+    vec4 texel = texture(texture0, fragTexCoord) * colDiffuse * fragColor;
+    if (texel.a < alphaCutoff) discard;
+    vec3 position = fragPosition;
+    vec3 normal = normalize(fragNormal);
+    if (texelSnap > 0.0 && mode == 0) position = snapToTexel(position, normal);
+
+    Surface s;
+    s.albedo = pow(texel.rgb, vec3(2.2));
+    s.alpha = texel.a;
+    s.emissive = vec3(0.0);
+    s.gloss = 0.0;
+    s.normal = normal;
+    s.mist = 1.0;
+    s.position = position;
+    s.uv = fragTexCoord;
+    s.tint = fragColor;
+    s.mode = mode;
+    surface(s);
+
+    float banks = 1.0;
+    if (mistDensity > 0.0 && mistPatchiness > 0.0) banks = mistBanks(s.position);
+
+    vec3 color;
+    vec3 scatter = vec3(0.0);
+    if (mode == 2) {
+        color = s.albedo;
+    } else {
+        vec3 n = s.normal;
+        vec3 toEye = normalize(viewPos - s.position);
+        vec3 light = ambient;
+        vec3 spec = vec3(0.0);
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            if (i >= lightCount) break;
+            vec3 toLight = lightPos[i] - s.position;
+            float d = length(toLight);
+            if (d > lightRange[i]) continue;
+            float facing = (mode == 1) ? 1.0 : max(dot(n, toLight / d), 0.0);
+            float window = clamp(1.0 - pow(d / lightRange[i], 4.0), 0.0, 1.0);
+            float falloff = window * window / (d * d + 1.0);
+            float shadow = 1.0;
+            if (lightShadow[i] >= 0) shadow = lit(lightShadow[i], -toLight, lightRange[i]);
+            light += lightColor[i] * facing * falloff * shadow;
+            scatter += lightColor[i] * falloff * shadow;
+            if (s.gloss > 0.0 && facing > 0.0) {
+                vec3 h = normalize(toLight / d + toEye);
+                float shine = pow(max(dot(n, h), 0.0), mix(8.0, 48.0, s.gloss));
+                spec += lightColor[i] * falloff * shadow * shine * s.gloss;
+            }
+        }
+        color = s.albedo * light + spec;
+    }
+    color += s.emissive;
+    vec3 glow = scatter * fogScatter;
+    if (mistDensity > 0.0) {
+        float deep = clamp((mistBase - s.position.y) / mistDeep, 0.0, 1.0);
+        vec3 tint = mix(mistColor, mistDeepColor, deep) + glow;
+        float thickness = mistDepth(viewPos, s.position) * banks * (1.0 - mistCleared(s.position));
+        color = mix(color, tint, (1.0 - exp(-thickness)) * s.mist);
+    }
+    float dist = length(viewPos - s.position);
+    float fog = clamp((dist - fogStart) / max(fogEnd - fogStart, 0.0001), 0.0, 1.0);
+    color = mix(color, fogColor + glow, fog);
+    if (tonemap == 1) {
+        color = agx(color);
+    } else {
+        color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
+    finalColor = vec4(color, s.alpha);
+}
+";
+
+const DEPTH_FS: str = "
+in vec3 fragPosition;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+in vec3 fragNormal;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec3 lightPos;
+uniform float farPlane;
+uniform float alphaCutoff;
+
+out vec4 finalColor;
+
+vec4 packDistance(float v) {
+    vec4 enc = fract(vec4(1.0, 255.0, 65025.0, 16581375.0) * v);
+    enc -= enc.yzww * vec4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 0.0);
+    return enc;
+}
+
+void main() {
+    vec4 texel = texture(texture0, fragTexCoord) * colDiffuse * fragColor;
+    if (texel.a < alphaCutoff) discard;
+    float d = clamp(length(fragPosition - lightPos) / farPlane, 0.0, 0.9999);
+    finalColor = packDistance(d);
+}
+";

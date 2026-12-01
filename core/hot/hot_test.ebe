@@ -1,0 +1,60 @@
+// Tests of keeping values for the next build. Each test runs in a process of its own, and
+// `EBE_HOT_STATE` is read the first time a value is kept, so each sets it first.
+
+use core::fs;
+use core::signal;
+use core::signal::Signal;
+use core::testing::Test;
+
+#[reflect]
+struct State {
+    count: i32,
+    name: String,
+}
+
+fn under_watch(t: &mut Test) -> String {
+    let dir = format("{}", t.temp_dir());
+    unchecked {
+        core::env::set_var("EBE_HOT_STATE", dir.as_str()).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn nothing_is_kept_outside_a_watch() {
+    let mut state = State { count: 1, name: String::from("one") };
+    keep("state", &mut state);
+    keep("state", &mut state);
+    assert(!active());
+    assert(!restore("state", &mut state));
+    assert_eq(state.count, 1);
+}
+
+#[test]
+fn the_first_keep_restores_what_the_last_build_saved(t: &mut Test) {
+    let dir = under_watch(t);
+    fs::write(format("{}/state.json", dir).as_str(), "{\"count\": 41, \"gone\": true}".bytes()).unwrap();
+    let mut state = State { count: 0, name: String::from("fresh") };
+    keep("state", &mut state);
+    assert(active());
+    assert_eq(state.count, 41);
+    assert_eq(state.name.as_str(), "fresh");
+    // the saved value is used up, and later calls leave the value alone
+    assert(!fs::exists(format("{}/state.json", dir).as_str()));
+    state.count = 42;
+    keep("state", &mut state);
+    assert_eq(state.count, 42);
+}
+
+#[test]
+fn a_value_is_saved_when_the_program_is_asked_to_stop(t: &mut Test) {
+    let dir = under_watch(t);
+    let mut state = State { count: 7, name: String::from("odd/name?") };
+    keep("odd/name?", &mut state);
+    keep("odd/name?", &mut state);
+    assert(!fs::exists(format("{}/odd_name_.json", dir).as_str()));
+    signal::raise(Signal::Term).unwrap();
+    keep("odd/name?", &mut state);
+    let saved = fs::read_to_string(format("{}/odd_name_.json", dir).as_str()).unwrap();
+    assert_eq(saved.as_str(), "{\"count\":7,\"name\":\"odd/name?\"}");
+}

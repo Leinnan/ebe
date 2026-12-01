@@ -1,0 +1,658 @@
+//! Floats as text: the fewest digits that read back as the same number (`{}`), a fixed
+//! number of decimals (`{:.2}`), and scientific notation (`{:e}`, `{:.3e}`). The
+//! compiler-derived formatting calls these; programs write `{}` instead.
+
+// Shortest round-trip decimal formatting (`{}`, `{:e}`, JSON) uses Ulf Adams's Ryū
+// algorithm with compact 125-bit power-of-5 tables and zero heap allocations. Fixed-precision
+// formats (`{:.N}`, `{:.Ne}`) expand m × 2^e exactly with a small big number and round half
+// to even.
+
+const POW5_INV_BITCOUNT: i32 = 125;
+const POW5_BITCOUNT: i32 = 125;
+
+const POW5_SMALL: [u64; 16] = [
+    1, 5, 25, 125, 625, 3125, 15625, 78125,
+    390625, 1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625, 30517578125,
+];
+
+const POW5_INV_BASE: [u64; 40] = [
+    0x0000000000000001, 0x2000000000000000, 0x6985D7CD0F313537, 0x1CD2B297D889BC2B,
+    0x4CFBC31DB4B0295F, 0x19F623D5A8A73297, 0x2AAC18030B01ABAB, 0x17624F8A762FD82B,
+    0xA7E4731AE8F66C45, 0x150FFD44F4A73D34, 0xBB99B0F3F92CFA84, 0x12F8AC174D612334,
+    0x623B7960431D7683, 0x1116805EFFAEAA73, 0xA9A8C2F6BFE942DB, 0x1EC866B79E0CBA6F,
+    0x158F967EDA0BBB7C, 0x1BBA08CF8C979C94, 0x1FCC94A5DD2D71F9, 0x18F9574DCF8A7059,
+    0x6B3DA42CECAD21EB, 0x167E9C127B6E7412, 0xF715B401CB4A0D50, 0x1442E4FB67196005,
+    0xCF6C60D468C4FBBA, 0x123FF06EEA847980, 0x0848F973CB3EE3CE, 0x10701BD527B4978C,
+    0xB49F17EAC6A48C86, 0x1D9CA79D894629D7, 0xDF63C9535211014D, 0x1AAC0BF9B9E65C3A,
+    0x3F52222ABFDF6A62, 0x18062864AC6F4327, 0xDB46486CA000BDDA, 0x15A391D56BDC876C,
+    0xE9DC6CFF28615D87, 0x137D99CC506D58AE, 0xB3FE18116FE3A163, 0x118E3B9B37416924,
+];
+
+const POW5_INV_OFF: [u64; 10] = [
+    0x0400100044540140, 0x0041455410041100, 0x4515955455011004, 0x4115414404400450,
+    0x5554555400000000, 0x5555555451454454, 0x0000000051655554, 0x0000050001145014,
+    0x0451500055555964, 0x0000000000000044,
+];
+
+const POW5_SPLIT_BASE: [u64; 42] = [
+    0x0000000000000000, 0x1000000000000000, 0x0000000000000000, 0x11C37937E0800000,
+    0xBE04000000000000, 0x13B8B5B5056E16B3, 0xD2CE16256FE82000, 0x15E531A0A1C872BA,
+    0xA797ED6E38ED64BF, 0x184F03E93FF9F4DA, 0x7B866E8BD92F7D20, 0x1AFCEF51F0FB5EFF,
+    0x58B9FD29DE7D4203, 0x1DF67562D8B36294, 0xC07C59ED78C09BB6, 0x10A1F5B813246653,
+    0xF8CDE66D86D62026, 0x127748F9301D319B, 0xEBE2C40D938C4134, 0x14805738B51A74DC,
+    0x4AEF730D6629AC01, 0x16C2D4256FFCC2F5, 0x6FAF71EEA079FB9F, 0x1945145230B377F2,
+    0x50B77C4A7E8F6282, 0x1C0E1EF1A724EAAD, 0xB4EE134AD99BF150, 0x1F25C186A6F04C28,
+    0xF057AD6E1B33554D, 0x114A52DFFC679925, 0xB5994DB43C151DE5, 0x133234DE7AD7E2EC,
+    0xBBB77203731FDD56, 0x154FDD7F73BF3BD1, 0x4965B0C89B14E9C3, 0x17A93A2954F3B790,
+    0x8E7065DD8DFFE622, 0x1A44DF832B8D45F1, 0xA8F8D705DE65440D, 0x1D2A1BE4048F907F,
+    0xBCD422B0601A8CC8, 0x103085E53E599C6E,
+];
+
+const POW5_SPLIT_OFF: [u64; 11] = [
+    0x0000000000000000, 0x0000000000000000, 0x1515054000140404, 0x1410000040440444,
+    0x5595595055555914, 0x5450554400100040, 0x4000400045555550, 0x00000010A6555954,
+    0x0000000059964544, 0x5000110010144000, 0x0000000000000000,
+];
+
+fn pow5_bits(e: i32) -> i32 {
+    if e > 0 { ((e * 1217359) >> 19) + 1 } else { 1 }
+}
+
+fn log10_pow2(e: i32) -> i32 {
+    (e * 78913) >> 18
+}
+
+fn log10_pow5(e: i32) -> i32 {
+    (e * 732923) >> 20
+}
+
+fn pow5_factor(mut v: u64) -> i32 {
+    let mut count = 0;
+    while v % 5 == 0 {
+        v = v / 5;
+        count += 1;
+    }
+    count
+}
+
+fn compute_inv_pow5(i: i32) -> (u64, u64) {
+    let idx = i as usize;
+    let base = (idx + 15) >> 4;
+    let rem = (base << 4) - idx;
+    let mut r_lo = POW5_INV_BASE[base * 2];
+    let mut r_hi = POW5_INV_BASE[base * 2 + 1];
+    if rem != 0 {
+        let shift = (pow5_bits((base << 4) as i32) - pow5_bits(i)) as u32;
+        if r_lo == 0 {
+            r_lo = u64::MAX;
+            r_hi -= 1;
+        } else {
+            r_lo -= 1;
+        }
+        let m = POW5_SMALL[rem];
+        let p0_lo = r_lo * m;
+        let p0_hi = int_mul_high(r_lo, m);
+        let p1_lo = r_hi * m;
+        let p1_hi = int_mul_high(r_hi, m);
+        let s1 = p0_hi + p1_lo;
+        let s2 = p1_hi + if s1 < p0_hi { 1 } else { 0 };
+        r_lo = (p0_lo >> shift) | (s1 << (64 - shift));
+        r_hi = (s1 >> shift) | (s2 << (64 - shift));
+        r_lo += 1;
+        if r_lo == 0 {
+            r_hi += 1;
+        }
+        let off = (POW5_INV_OFF[idx >> 5] >>(((idx & 31) * 2) as u32)) & 3;
+        let next = r_lo + off;
+        if next < r_lo {
+            r_hi += 1;
+        }
+        r_lo = next;
+    }
+    (r_lo, r_hi)
+}
+
+fn compute_pow5(i: i32) -> (u64, u64) {
+    let idx = i as usize;
+    let base = idx >> 4;
+    let rem = idx & 15;
+    let mut r_lo = POW5_SPLIT_BASE[base * 2];
+    let mut r_hi = POW5_SPLIT_BASE[base * 2 + 1];
+    if rem != 0 {
+        let shift = (pow5_bits(i) - pow5_bits((base << 4) as i32)) as u32;
+        let m = POW5_SMALL[rem];
+        let p0_lo = r_lo * m;
+        let p0_hi = int_mul_high(r_lo, m);
+        let p1_lo = r_hi * m;
+        let p1_hi = int_mul_high(r_hi, m);
+        let s1 = p0_hi + p1_lo;
+        let s2 = p1_hi + if s1 < p0_hi { 1 } else { 0 };
+        r_lo = (p0_lo >> shift) | (s1 << (64 - shift));
+        r_hi = (s1 >> shift) | (s2 << (64 - shift));
+        let off = (POW5_SPLIT_OFF[idx >> 5] >>(((idx & 31) * 2) as u32)) & 3;
+        let next = r_lo + off;
+        if next < r_lo {
+            r_hi += 1;
+        }
+        r_lo = next;
+    }
+    (r_lo, r_hi)
+}
+
+fn mul_shift_64(m: u64, mul_lo: u64, mul_hi: u64, j: i32) -> u64 {
+    let b0_hi = int_mul_high(m, mul_lo);
+    let b2_lo = m * mul_hi;
+    let b2_hi = int_mul_high(m, mul_hi);
+    let s_lo = b0_hi + b2_lo;
+    let s_hi = b2_hi + if s_lo < b0_hi { 1 } else { 0 };
+    let shift = (j - 64) as u32;
+    if shift == 0 { s_lo } else { (s_lo >> shift) | (s_hi << (64 - shift)) }
+}
+
+/// Ryū shortest round-trip decimal `(digits, exp10)` for `m2 × 2^(e2 + 2)`, where `digits`
+/// is an unsigned decimal integer and `exp10` is the power of ten of its last digit.
+fn ryu_decimal(m2: u64, e2: i32, mm_shift: u64) -> (u64, i32) {
+    let accept_bounds = (m2 & 1) == 0;
+    let mv = 4 * m2;
+    let mut vr: u64 = 0;
+    let mut vp: u64 = 0;
+    let mut vm: u64 = 0;
+    let mut e10: i32 = 0;
+    let mut vr_is_trailing_zeros = false;
+    let mut vm_is_trailing_zeros = false;
+    if e2 >= 0 {
+        let q = log10_pow2(e2) - if e2 > 3 { 1 } else { 0 };
+        e10 = q;
+        let k = POW5_INV_BITCOUNT + pow5_bits(q) - 1;
+        let i = 0 - e2 + q + k;
+        let (mul_lo, mul_hi) = compute_inv_pow5(q);
+        vr = mul_shift_64(mv, mul_lo, mul_hi, i);
+        vp = mul_shift_64(mv + 2, mul_lo, mul_hi, i);
+        vm = mul_shift_64(mv - 1 - mm_shift, mul_lo, mul_hi, i);
+        if q <= 21 {
+            if mv % 5 == 0 {
+                vr_is_trailing_zeros = pow5_factor(mv) >= q;
+            } else if accept_bounds {
+                vm_is_trailing_zeros = pow5_factor(mv - 1 - mm_shift) >= q;
+            } else if pow5_factor(mv + 2) >= q {
+                vp -= 1;
+            }
+        }
+    } else {
+        let q = log10_pow5(0 - e2) - if 0 - e2 > 1 { 1 } else { 0 };
+        e10 = q + e2;
+        let i = 0 - e2 - q;
+        let k = pow5_bits(i) - POW5_BITCOUNT;
+        let j = q - k;
+        let (mul_lo, mul_hi) = compute_pow5(i);
+        vr = mul_shift_64(mv, mul_lo, mul_hi, j);
+        vp = mul_shift_64(mv + 2, mul_lo, mul_hi, j);
+        vm = mul_shift_64(mv - 1 - mm_shift, mul_lo, mul_hi, j);
+        if q <= 1 {
+            vr_is_trailing_zeros = true;
+            if accept_bounds {
+                vm_is_trailing_zeros = mm_shift == 1;
+            } else {
+                vp -= 1;
+            }
+        } else if q < 63 {
+            vr_is_trailing_zeros = int_trailing_zeros(mv) >= (q - 1) as u32;
+        }
+    }
+
+    let mut removed: i32 = 0;
+    let mut last_removed_digit: u8 = 0;
+    let output: u64 = if vm_is_trailing_zeros || vr_is_trailing_zeros {
+        while vp / 10 > vm / 10 {
+            vm_is_trailing_zeros = vm_is_trailing_zeros && (vm % 10 == 0);
+            vr_is_trailing_zeros = vr_is_trailing_zeros && (last_removed_digit == 0);
+            last_removed_digit = (vr % 10) as u8;
+            vr = vr / 10;
+            vp = vp / 10;
+            vm = vm / 10;
+            removed += 1;
+        }
+        if vm_is_trailing_zeros {
+            while vm % 10 == 0 {
+                vr_is_trailing_zeros = vr_is_trailing_zeros && (last_removed_digit == 0);
+                last_removed_digit = (vr % 10) as u8;
+                vr = vr / 10;
+                vp = vp / 10;
+                vm = vm / 10;
+                removed += 1;
+            }
+        }
+        if vr_is_trailing_zeros && last_removed_digit == 5 && vr % 2 == 0 {
+            last_removed_digit = 4;
+        }
+        let round_up = (vr == vm && (!accept_bounds || !vm_is_trailing_zeros)) || last_removed_digit >= 5;
+        vr + if round_up { 1 } else { 0 }
+    } else {
+        let mut round_up = false;
+        let vp_div100 = vp / 100;
+        let vm_div100 = vm / 100;
+        if vp_div100 > vm_div100 {
+            let vr_div100 = vr / 100;
+            let vr_mod100 = vr - 100 * vr_div100;
+            round_up = vr_mod100 >= 50;
+            vr = vr_div100;
+            vp = vp_div100;
+            vm = vm_div100;
+            removed += 2;
+        }
+        while vp / 10 > vm / 10 {
+            last_removed_digit = (vr % 10) as u8;
+            vr = vr / 10;
+            vp = vp / 10;
+            vm = vm / 10;
+            removed += 1;
+            round_up = last_removed_digit >= 5;
+        }
+        vr + if vr == vm || round_up { 1 } else { 0 }
+    };
+    (output, e10 + removed)
+}
+
+fn ryu_f64(v: f64) -> (u64, i32) {
+    let bits = unchecked { (&v as *f64 as *u64).read() };
+    let ieee_m = bits & 0xFFFFFFFFFFFFF;
+    let ieee_e = ((bits >> 52) & 0x7FF) as u32;
+    let (m2, e2) = if ieee_e == 0 {
+        (ieee_m, -1076)
+    } else {
+        (0x10000000000000 | ieee_m, ieee_e as i32 - 1077)
+    };
+    let mm_shift: u64 = if ieee_m != 0 || ieee_e <= 1 { 1 } else { 0 };
+    ryu_decimal(m2, e2, mm_shift)
+}
+
+fn ryu_f32(v: f32) -> (u64, i32) {
+    let bits = unchecked { (&v as *f32 as *u32).read() };
+    let ieee_m = (bits & 0x7FFFFF) as u64;
+    let ieee_e = (bits >> 23) & 0xFF;
+    let (m2, e2) = if ieee_e == 0 {
+        (ieee_m, -151)
+    } else {
+        (0x800000 | ieee_m, ieee_e as i32 - 152)
+    };
+    let mm_shift: u64 = if ieee_m != 0 || ieee_e <= 1 { 1 } else { 0 };
+    ryu_decimal(m2, e2, mm_shift)
+}
+
+/// A whole number of any size, in base 2^32, the least significant part first.
+struct Big {
+    parts: Vec<u32>,
+}
+
+impl Big {
+    fn of(value: u64) -> Big {
+        let mut parts = Vec::new();
+        parts.push(value as u32);
+        parts.push((value >> 32) as u32);
+        Big { parts }
+    }
+
+    fn is_zero(&self) -> bool {
+        for p in self.parts.iter() {
+            if *p != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Multiply by `by`.
+    fn mul(&mut self, by: u32) {
+        let mut carry: u64 = 0;
+        let mut i = 0;
+        while i < self.parts.len() {
+            let wide = self.parts[i] as u64 * by as u64 + carry;
+            self.parts[i] = wide as u32;
+            carry = wide >> 32;
+            i += 1;
+        }
+        if carry > 0 {
+            self.parts.push(carry as u32);
+        }
+    }
+
+    /// Multiply by 2^`bits`.
+    fn shl(&mut self, bits: u32) {
+        let mut left = bits;
+        while left >= 32 {
+            self.parts.insert(0, 0);
+            left -= 32;
+        }
+        if left > 0 {
+            self.mul(1 << left);
+        }
+    }
+
+    /// Divide by `by`, giving back the remainder.
+    fn div(&mut self, by: u32) -> u32 {
+        let mut rest: u64 = 0;
+        let mut i = self.parts.len();
+        while i > 0 {
+            i -= 1;
+            let wide = (rest << 32) | self.parts[i] as u64;
+            self.parts[i] = (wide / by as u64) as u32;
+            rest = wide % by as u64;
+        }
+        while self.parts.len() > 1 && self.parts[self.parts.len() - 1] == 0 {
+            self.parts.pop();
+        }
+        rest as u32
+    }
+}
+
+/// The exact decimal expansion of the positive finite `v`: its digits, without leading or
+/// trailing zeros, and the power of ten of the first.
+fn exact(v: f64) -> (Vec<u8>, i32) {
+    let bits = unchecked { (&v as *f64 as *u64).read() };
+    let field = ((bits >> 52) & 0x7FF) as i32;
+    let fraction = bits & 0xFFFFFFFFFFFFF;
+    // v = mantissa × 2^power
+    let (mantissa, power) = if field == 0 { (fraction, -1074) } else { (fraction | (1 << 52), field - 1075) };
+    let mut big = Big::of(mantissa);
+    // the digits of `big` stand for the number times 10^-`shift`
+    let mut shift: i32 = 0;
+    if power >= 0 {
+        big.shl(power as u32);
+    } else {
+        // m / 2^n = m × 5^n / 10^n
+        let mut n = 0 - power;
+        while n >= 13 {
+            big.mul(1220703125);
+            n -= 13;
+        }
+        while n > 0 {
+            big.mul(5);
+            n -= 1;
+        }
+        shift = 0 - power;
+    }
+    // the decimal digits, nine at a time from the least significant end
+    let mut backwards: Vec<u8> = Vec::new();
+    while !big.is_zero() {
+        let mut chunk = big.div(1000000000);
+        let mut k = 0;
+        while k < 9 {
+            backwards.push((chunk % 10) as u8);
+            chunk = chunk / 10;
+            k += 1;
+        }
+    }
+    while backwards.len() > 1 && backwards[backwards.len() - 1] == 0 {
+        backwards.pop();
+    }
+    let len = backwards.len() as i32;
+    backwards.reverse();
+    let mut digits = backwards;
+    while digits.len() > 1 && digits[digits.len() - 1] == 0 {
+        digits.pop();
+    }
+    (digits, len - 1 - shift)
+}
+
+/// The first `keep` digits of `digits`, rounded half to even by the rest, as digits and
+/// how far the power of ten moved (1 when 99.. rounded up to 100..). `keep` may be 0 or
+/// below: the digits are then rounded to nothing or to a 1 one place up.
+fn round_digits(digits: [u8], keep: i32) -> (Vec<u8>, i32) {
+    let mut out: Vec<u8> = Vec::new();
+    if keep >= digits.len() as i32 {
+        out.extend_from_slice(digits);
+        return (out, 0);
+    }
+    if keep < 0 {
+        return (out, 0);
+    }
+    let k = keep as usize;
+    out.extend_from_slice(digits[..k]);
+    let first = digits[k];
+    let mut rest_nonzero = false;
+    let mut i = k + 1;
+    while i < digits.len() {
+        if digits[i] != 0 {
+            rest_nonzero = true;
+        }
+        i += 1;
+    }
+    let last_odd = k > 0 && digits[k - 1] % 2 == 1;
+    let up = first > 5 || (first == 5 && (rest_nonzero || last_odd));
+    if !up {
+        return (out, 0);
+    }
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        if out[j] == 9 {
+            out[j] = 0;
+        } else {
+            out[j] += 1;
+            return (out, 0);
+        }
+    }
+    // every digit was a 9, or there were none
+    out.insert(0, 1);
+    if k > 0 {
+        out.pop();
+    }
+    (out, 1)
+}
+
+/// `count` significant digits of the positive finite `v`, rounded to nearest, and the power
+/// of ten of the first.
+fn decimal(v: f64, count: usize) -> (Vec<u8>, i32) {
+    let (digits, exp) = exact(v);
+    let (mut rounded, moved) = round_digits(digits.as_slice(), count as i32);
+    while rounded.len() < count {
+        rounded.push(0);
+    }
+    (rounded, exp + moved)
+}
+
+/// Write what is not a finite number, or a sign; true when nothing more is to be written.
+fn special(w: &mut String, v: f64) -> bool {
+    if v != v {
+        w.push_str("NaN");
+        return true;
+    }
+    if v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) {
+        w.push_byte(b'-');
+    }
+    if v > f64::MAX || v < 0.0 - f64::MAX {
+        w.push_str("inf");
+        return true;
+    }
+    false
+}
+
+/// `digits` × 10^`exp` in plain notation, with at least one decimal: `1.0`, `0.001`.
+fn write_plain(w: &mut String, digits: [u8], exp: i32) {
+    if exp < 0 {
+        w.push_str("0.");
+        let mut zeros = 0 - exp - 1;
+        while zeros > 0 {
+            w.push_byte(b'0');
+            zeros -= 1;
+        }
+        for d in digits {
+            w.push_byte(b'0' + d);
+        }
+        return;
+    }
+    let whole = exp as usize + 1;
+    let mut i = 0;
+    while i < whole {
+        w.push_byte(if i < digits.len() { b'0' + digits[i] } else { b'0' });
+        i += 1;
+    }
+    w.push_byte(b'.');
+    if whole >= digits.len() {
+        w.push_byte(b'0');
+        return;
+    }
+    while i < digits.len() {
+        w.push_byte(b'0' + digits[i]);
+        i += 1;
+    }
+}
+
+/// `digits` × 10^`exp` in scientific notation: `1.5e3`, `2e-7`, `1.50E3` (or `2.0e-7` when
+/// `dot_zero` is true).
+fn write_scientific(w: &mut String, digits: [u8], exp: i32, upper: bool, dot_zero: bool) {
+    w.push_byte(b'0' + digits[0]);
+    if digits.len() > 1 {
+        w.push_byte(b'.');
+        let mut i = 1;
+        while i < digits.len() {
+            w.push_byte(b'0' + digits[i]);
+            i += 1;
+        }
+    } else if dot_zero {
+        w.push_str(".0");
+    }
+    w.push_byte(if upper { b'E' } else { b'e' });
+    fmt_int(w, exp as i64);
+}
+
+/// Format a Ryū `(output, e10)` result into `w` without allocating on the heap.
+fn write_ryu(w: &mut String, output: u64, e10: i32, plain_min: i32, plain_max: i32, upper: bool, dot_zero: bool) {
+    let mut buf: [u8; 20] = [0; 20];
+    let mut n: usize = 0;
+    let mut rest = output;
+    while rest > 0 {
+        buf[n] = (rest % 10) as u8;
+        rest = rest / 10;
+        n += 1;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    while lo + 1 < hi {
+        hi -= 1;
+        let t = buf[lo];
+        buf[lo] = buf[hi];
+        buf[hi] = t;
+        lo += 1;
+    }
+    let exp = e10 + n as i32 - 1;
+    while n > 1 && buf[n - 1] == 0 {
+        n -= 1;
+    }
+    if exp >= plain_min && exp < plain_max {
+        write_plain(w, buf[..n], exp);
+    } else {
+        write_scientific(w, buf[..n], exp, upper, dot_zero);
+    }
+}
+
+/// The shortest text that reads back as `v`: plain from 1e-5 up to 1e16, scientific
+/// outside that.
+fn write_shortest(w: &mut String, v: f64, single: bool) {
+    if special(w, v) {
+        return;
+    }
+    let x = if v < 0.0 { 0.0 - v } else { v };
+    if x == 0.0 {
+        w.push_str("0.0");
+        return;
+    }
+    let (output, e10) = if single { ryu_f32(x as f32) } else { ryu_f64(x) };
+    write_ryu(w, output, e10, -5, 16, false, false);
+}
+
+/// An `f64` as `{}` shows it.
+pub fn fmt_float(w: &mut String, v: f64) {
+    write_shortest(w, v, false);
+}
+
+/// An `f32` as `{}` shows it: the fewest digits that read back as the `f32`.
+pub fn fmt_float32(w: &mut String, v: f32) {
+    write_shortest(w, v as f64, true);
+}
+
+/// A finite `f64` as JSON writes it: shortest round-trip decimal, plain from 1e-5 up to
+/// 1e15, and scientific with a `.0` decimal for single-digit significands outside that.
+pub fn fmt_float_json(w: &mut String, v: f64) {
+    if special(w, v) {
+        return;
+    }
+    let x = if v < 0.0 { 0.0 - v } else { v };
+    if x == 0.0 {
+        w.push_str("0.0");
+        return;
+    }
+    let (output, e10) = ryu_f64(x);
+    write_ryu(w, output, e10, -5, 15, false, true);
+}
+
+/// A float with exactly `precision` digits after the decimal point, as `{:.N}` shows it.
+pub fn fmt_float_fixed(w: &mut String, v: f64, precision: usize) {
+    if special(w, v) {
+        return;
+    }
+    let x = if v < 0.0 { 0.0 - v } else { v };
+    write_fixed(w, x, precision);
+}
+
+/// The positive finite `x` with `precision` digits after the point.
+fn write_fixed(w: &mut String, x: f64, precision: usize) {
+    // the digits of x × 10^precision, rounded to a whole number
+    let (digits, first) = if x == 0.0 {
+        let mut zero = Vec::new();
+        zero.push(0);
+        (zero, 0)
+    } else {
+        exact(x)
+    };
+    let keep = first + 1 + precision as i32;
+    let (mut whole, moved) = round_digits(digits.as_slice(), keep);
+    // `whole` holds the leading `keep + moved` digits of the number; the rest are zeros
+    let len = keep + moved;
+    while (whole.len() as i32) < len {
+        whole.push(0);
+    }
+    // at least one digit before the point
+    while whole.len() < precision + 1 {
+        whole.insert(0, 0);
+    }
+    let point = whole.len() - precision;
+    let mut i = 0;
+    while i < whole.len() {
+        if i == point {
+            w.push_byte(b'.');
+        }
+        w.push_byte(b'0' + whole[i]);
+        i += 1;
+    }
+}
+
+/// A float in scientific notation, as `{:e}` (the shortest digits) and `{:.Ne}` (`N` digits
+/// after the point) show it; `upper` writes `E`.
+pub fn fmt_float_exp(w: &mut String, v: f64, precision: usize, exact: bool, upper: bool, single: bool) {
+    if special(w, v) {
+        return;
+    }
+    let x = if v < 0.0 { 0.0 - v } else { v };
+    if x == 0.0 {
+        w.push_byte(b'0');
+        if exact && precision > 0 {
+            w.push_byte(b'.');
+            let mut i = 0;
+            while i < precision {
+                w.push_byte(b'0');
+                i += 1;
+            }
+        }
+        w.push_byte(if upper { b'E' } else { b'e' });
+        w.push_byte(b'0');
+        return;
+    }
+    if exact {
+        let (digits, exp) = decimal(x, precision + 1);
+        write_scientific(w, digits.as_slice(), exp, upper, false);
+    } else {
+        let (output, e10) = if single { ryu_f32(x as f32) } else { ryu_f64(x) };
+        write_ryu(w, output, e10, 1, 0, upper, false);
+    }
+}

@@ -1,0 +1,126 @@
+// Tests of connections kept for more requests, and of what a server answers to requests as
+// they are sent, good and bad.
+
+use core::io::{BufReader, Read, Write};
+use core::net::{Shutdown, TcpListener, TcpStream};
+use core::sync::Atomic;
+use core::thread;
+use core::time::Duration;
+
+static CONNECTIONS: Atomic<u32> = Atomic::new(0);
+
+/// A server of our own that counts connections, and answers as told: chunked, or until it
+/// closes.
+fn raw_server(listener: TcpListener) {
+    loop {
+        let stream = match listener.accept() {
+            Ok(stream) => stream,
+            Err(_) => return,
+        };
+        CONNECTIONS.fetch_add(1);
+        let mut connection = BufReader::new(stream);
+        loop {
+            let head = match read_request_head(&mut connection, Limits::standard()) {
+                Ok(Some(head)) => head,
+                _ => break,
+            };
+            let path = head.target.as_str();
+            if path == "/chunked" {
+                connection.write_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+                write_chunk(&mut connection, "in ".bytes()).unwrap();
+                write_chunk(&mut connection, "pieces".bytes()).unwrap();
+                write_chunk(&mut connection, "".bytes()).unwrap();
+            } else if path == "/until-close" {
+                connection.write_str("HTTP/1.0 200 OK\r\n\r\nall of it").unwrap();
+                break;
+            } else {
+                connection.write_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn connections_are_kept() -> Result<(), Error> {
+    let listener = TcpListener::bind("127.0.0.1", 0).unwrap();
+    let raw_port = listener.port();
+    thread::spawn_with(listener, |listener| raw_server(listener)).detach();
+    let client = Client::new();
+    let base = format("http://127.0.0.1:{}", raw_port);
+    for _ in 0..3 {
+        let r = client.get(format("{}/plain", base).as_str())?;
+        assert_eq(r.text_body()?, "ok");
+    }
+    assert_eq(CONNECTIONS.load(), 1);
+    let r = client.get(format("{}/chunked", base).as_str())?;
+    assert_eq(r.status, 200);
+    assert_eq(r.text_body()?, "in pieces");
+    let r = client.get(format("{}/until-close", base).as_str())?;
+    assert_eq(r.status, 200);
+    assert_eq(r.text_body()?, "all of it");
+    // the server closed that one
+    let r = client.get(format("{}/plain", base).as_str())?;
+    assert_eq(r.text_body()?, "ok");
+    assert_eq(CONNECTIONS.load(), 2);
+    Ok(())
+}
+
+/// Start a server that answers every request with what it was asked, and give back its port.
+fn start_describing_server() -> u16 {
+    let server = Server::bind("127.0.0.1", 0).unwrap().limits(Limits { head_bytes: 200, headers: 10, body_bytes: 50 }).timeout(Some(Duration::from_secs(5)));
+    let port = server.port();
+    thread::spawn_with(server, |server| {
+            let _ = server.serve(2, |request| Response::text(200, format("{} {} [{}]", request.method, request.url.request_target(), request.text().unwrap_or(String::new())).as_str()));
+        }).detach();
+    port
+}
+
+/// Send `raw` on a connection of its own, and give back the answer's lines joined by `|`,
+/// without the date, which changes.
+fn raw_exchange(port: u16, raw: str) -> String {
+    let mut stream = TcpStream::connect("127.0.0.1", port).unwrap();
+    stream.set_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_str(raw).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let all = stream.read_to_string().unwrap_or(String::from("(nothing)"));
+    if all.is_empty() {
+        return String::from("(nothing)");
+    }
+    let mut joined = String::new();
+    let mut first = true;
+    for line in all.as_str().split("\r\n") {
+        if line.starts_with("Date:") {
+            continue;
+        }
+        if !first {
+            joined.push_str("|");
+        }
+        joined.push_str(line);
+        first = false;
+    }
+    joined
+}
+
+#[test]
+fn a_server_answers_requests_as_they_are_sent() {
+    let port = start_describing_server();
+    // two on one connection
+    assert_eq(raw_exchange(port, "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 200 OK|Content-Length: 9|Content-Type: text/plain; charset=utf-8||GET /a []HTTP/1.1 200 OK|Content-Length: 9|Content-Type: text/plain; charset=utf-8||GET /b []");
+    // HTTP/1.0 closes after one
+    assert_eq(raw_exchange(port, "GET /one HTTP/1.0\r\n\r\nGET /two HTTP/1.0\r\n\r\n"), "HTTP/1.1 200 OK|Content-Length: 11|Connection: close|Content-Type: text/plain; charset=utf-8||GET /one []");
+    assert_eq(raw_exchange(port, "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), "HTTP/1.1 200 OK|Content-Length: 16|Connection: close|Content-Type: text/plain; charset=utf-8||POST /up [abcde]");
+    assert_eq(raw_exchange(port, "POST /up HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"), "HTTP/1.1 100 Continue||HTTP/1.1 200 OK|Content-Length: 13|Connection: close|Content-Type: text/plain; charset=utf-8||POST /up [hi]");
+    // a HEAD is told the length, without the body
+    assert_eq(raw_exchange(port, "HEAD /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), "HTTP/1.1 200 OK|Content-Length: 10|Connection: close|Content-Type: text/plain; charset=utf-8||");
+}
+
+#[test]
+fn bad_requests_are_answered() {
+    let port = start_describing_server();
+    assert_eq(raw_exchange(port, "NONSENSE\r\n\r\n"), "HTTP/1.1 400 Bad Request|Content-Length: 49|Connection: close|Content-Type: text/plain; charset=utf-8||malformed HTTP: `NONSENSE` is not a request line\n");
+    assert_eq(raw_exchange(port, "GET / HTTP/1.1\r\n\r\n"), "HTTP/1.1 400 Bad Request|Content-Length: 48|Connection: close|Content-Type: text/plain; charset=utf-8||malformed HTTP: a request without a Host header\n");
+    assert_eq(raw_exchange(port, format("GET /{} HTTP/1.1\r\nHost: x\r\n\r\n", "x".repeat(300)).as_str()), "HTTP/1.1 431 Request Header Fields Too Large|Content-Length: 33|Connection: close|Content-Type: text/plain; charset=utf-8||too large: the head of a request\n");
+    // a body shorter than promised gets no answer
+    assert_eq(raw_exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99\r\n\r\nshort"), "(nothing)");
+    assert_eq(raw_exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"), "HTTP/1.1 400 Bad Request|Content-Length: 58|Connection: close|Content-Type: text/plain; charset=utf-8||malformed HTTP: both Transfer-Encoding and Content-Length\n");
+}

@@ -1,0 +1,196 @@
+//! `Result<T, E>`, success or failure, which the compiler knows: `Ok` and `Err` are in
+//! scope everywhere, `x?` hands an `Err` back from the function at once (wrapping it when
+//! the function's error type is an enum with one variant that holds it), and a `Result`
+//! that is ignored is a warning.
+
+/// Success (`Ok`) or failure (`Err`). Propagate failures with `?`.
+#[copy]
+#[reflect]
+pub enum Result<T, E> {
+    /// It worked, and this is what it gave.
+    Ok(T),
+    /// It failed, and this is why.
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    /// Whether this is `Ok`.
+    pub fn is_ok(&self) -> bool {
+        match self {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether this is `Err`.
+    pub fn is_err(&self) -> bool {
+        !self.is_ok()
+    }
+
+    /// The success value; panics with the error on `Err`.
+    #[track_caller]
+    pub fn unwrap(self) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => panic("called `Result::unwrap()` on an `Err` value: {}", e),
+        }
+    }
+
+    /// The success value; on `Err`, a panic that says `message` and then the error.
+    #[track_caller]
+    pub fn expect(self, message: str) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => panic("{}: {}", message, e),
+        }
+    }
+
+    /// The success value, or `default` when there is an error, which is dropped.
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(_) => default,
+        }
+    }
+
+    /// Discard the error.
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    /// Discard the success value.
+    pub fn err(self) -> Option<E> {
+        match self {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        }
+    }
+
+    /// Convert the error with a function, for example an enum variant: `.map_err(AppError::Io)`.
+    pub fn map_err<F>(self, f: |E| -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(f(e)),
+        }
+    }
+
+    /// Convert the success value with a function.
+    pub fn map<U>(self, f: |T| -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Continue with a step that can fail in the same way.
+    pub fn and_then<U>(self, f: |T| -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(v) => f(v),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The success value, or one made from the error.
+    pub fn unwrap_or_else(self, f: |E| -> T) -> T {
+        match self {
+            Ok(v) => v,
+            Err(e) => f(e),
+        }
+    }
+
+    /// This, or what `f` makes of the error.
+    pub fn or_else<F>(self, f: |E| -> Result<T, F>) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => f(e),
+        }
+    }
+
+    /// `other` when this is `Ok`, otherwise this error.
+    pub fn and<U>(self, other: Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(_) => other,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// This, or `other` when this is an error.
+    pub fn or<F>(self, other: Result<T, F>) -> Result<T, F> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(_) => other,
+        }
+    }
+
+    /// What `f` makes of the value, or `default` when there is an error.
+    pub fn map_or<U>(self, default: U, f: |T| -> U) -> U {
+        match self {
+            Ok(v) => f(v),
+            Err(_) => default,
+        }
+    }
+
+    /// What `f` makes of the value, or what `default` makes of the error.
+    pub fn map_or_else<U>(self, default: |E| -> U, f: |T| -> U) -> U {
+        match self {
+            Ok(v) => f(v),
+            Err(e) => default(e),
+        }
+    }
+
+    /// References to the value or the error.
+    pub fn as_ref(&self) -> Result<&T, &E> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The error; a panic when there is a value.
+    #[track_caller]
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(v) => panic("called `unwrap_err` on an `Ok` value: {}", v),
+            Err(e) => e,
+        }
+    }
+
+    /// The error; a panic saying `message` when there is a value.
+    #[track_caller]
+    pub fn expect_err(self, message: str) -> E {
+        match self {
+            Ok(v) => panic("{}: {}", message, v),
+            Err(e) => e,
+        }
+    }
+
+    /// Whether there is a value and `test` says yes to it.
+    pub fn is_ok_and(&self, test: |&T| -> bool) -> bool {
+        match self {
+            Ok(v) => test(v),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether there is an error and `test` says yes to it.
+    pub fn is_err_and(&self, test: |&E| -> bool) -> bool {
+        match self {
+            Ok(_) => false,
+            Err(e) => test(e),
+        }
+    }
+
+    /// The value, or the default of its type when there is an error.
+    pub fn unwrap_or_default(self) -> T
+        where
+        T: Default,
+    {
+        match self {
+            Ok(v) => v,
+            Err(_) => T::default(),
+        }
+    }
+}

@@ -1,0 +1,705 @@
+//! Starting programs on Windows: `CreateProcessW`, with the child's standard streams passed
+//! to it alone through a list of the handles it may inherit.
+
+// Windows hands a program its arguments as one line of text, which the program splits
+// itself. The line is written so that the usual C library splits it back into exactly the
+// arguments given. A batch file (`.bat`, `.cmd`) is run by `cmd.exe`, which reads the line
+// by rules of its own: an argument that `cmd.exe` could take for something other than text
+// is refused rather than passed on.
+
+use core::env;
+use core::fs::{File, OpenOptions};
+use core::io::{AsFd, Error, ErrorKind, Read};
+use core::os;
+use core::os::Fd;
+use core::path::{Path, PathBuf};
+use core::signal::Signal;
+use core::thread;
+use core::time::{Duration, Instant};
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn CreatePipe(read: *isize, write: *isize, security: *u8, size: u32) -> i32;
+    fn CreateProcessW(application: *u16, line: *u16, process_security: *u8, thread_security: *u8, inherit: i32, flags: u32, environment: *u16, directory: *u16, startup: *u8, information: *u8) -> i32;
+    fn InitializeProcThreadAttributeList(list: *u8, count: u32, flags: u32, size: *usize) -> i32;
+    fn UpdateProcThreadAttribute(list: *u8, flags: u32, attribute: usize, value: *u8, size: usize, previous: *u8, returned: *usize) -> i32;
+    fn DeleteProcThreadAttributeList(list: *u8);
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(process: isize, code: *u32) -> i32;
+    fn TerminateProcess(process: isize, code: u32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, id: u32) -> isize;
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcessId() -> u32;
+    fn DuplicateHandle(from_process: isize, handle: isize, to_process: isize, copy: *isize, access: u32, inherit: i32, options: u32) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+    fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> isize;
+    fn Process32FirstW(snapshot: isize, entry: *u8) -> i32;
+    fn Process32NextW(snapshot: isize, entry: *u8) -> i32;
+}
+
+#[cfg(os = "windows")]
+const STARTF_USESTDHANDLES: u32 = 0x100;
+#[cfg(os = "windows")]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+#[cfg(os = "windows")]
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+#[cfg(os = "windows")]
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x80000;
+#[cfg(os = "windows")]
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
+#[cfg(os = "windows")]
+const INFINITE: u32 = 0xFFFFFFFF;
+#[cfg(os = "windows")]
+const WAIT_OBJECT_0: u32 = 0;
+#[cfg(os = "windows")]
+const WAIT_TIMEOUT: u32 = 258;
+#[cfg(os = "windows")]
+const PROCESS_TERMINATE: u32 = 1;
+#[cfg(os = "windows")]
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+#[cfg(os = "windows")]
+const TH32CS_SNAPPROCESS: u32 = 2;
+/// `sizeof(STARTUPINFOEXW)`, and where the standard handles and the attribute list are.
+#[cfg(os = "windows")]
+const STARTUP_BYTES: usize = 112;
+/// `sizeof(PROCESSENTRY32W)`.
+#[cfg(os = "windows")]
+const PROCESS_ENTRY_BYTES: usize = 568;
+
+/// Milliseconds for a wait, rounded up, below `INFINITE`.
+#[cfg(os = "windows")]
+fn millis(limit: Duration) -> u32 {
+    let ms = (limit.as_nanos() + 999999) / 1000000;
+    if ms >= 0xFFFFFFFF { 0xFFFFFFFE } else { ms as u32 }
+}
+
+/// A copy of `handle` that a child may inherit, owned here and closed once the child has it.
+#[cfg(os = "windows")]
+fn inheritable(handle: isize) -> Result<Fd, Error> {
+    let mut copy: isize = -1;
+    let me = unchecked { GetCurrentProcess() };
+    if unchecked { DuplicateHandle(me, handle, me, &mut copy as *isize, 0, 1, DUPLICATE_SAME_ACCESS) } == 0 {
+        return Err(Error::from_code(os::last_error(), "passing a stream to a program"));
+    }
+    Ok(Fd::from_handle(copy))
+}
+
+/// `arg` as the C library splits it back out of a command line: in quotes when it has a space,
+/// a tab or a quote in it or is empty, with each quote and the backslashes before a quote or
+/// before the closing quote doubled up.
+#[cfg(os = "windows")]
+fn quote_arg(arg: str, out: &mut String) {
+    let bytes = arg.bytes();
+    let plain = bytes.len() > 0 && !arg.contains(" ") && !arg.contains("\t") && !arg.contains("\"") && !arg.contains("\n");
+    if plain {
+        out.push_str(arg);
+        return;
+    }
+    out.push_str("\"");
+    // backslashes count as themselves, except in a run right before a quote or before the
+    // closing quote, where each is doubled
+    let mut backslashes = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            backslashes += 1;
+        } else if b == b'"' {
+            out.push_str(arg.slice(start, i));
+            repeat(out, "\\", backslashes + 1);
+            out.push_str("\"");
+            start = i + 1;
+            backslashes = 0;
+        } else {
+            backslashes = 0;
+        }
+        i += 1;
+    }
+    out.push_str(arg.slice(start, arg.len()));
+    repeat(out, "\\", backslashes);
+    out.push_str("\"");
+}
+
+#[cfg(os = "windows")]
+fn repeat(out: &mut String, text: str, times: usize) {
+    let mut k = 0;
+    while k < times {
+        out.push_str(text);
+        k += 1;
+    }
+}
+
+/// Whether a program is a batch file, which `cmd.exe` runs.
+#[cfg(os = "windows")]
+fn is_batch(program: str) -> bool {
+    let lower = program.to_lower();
+    lower.as_str().ends_with(".bat") || lower.as_str().ends_with(".cmd")
+}
+
+/// An argument for a batch file: plain text, in quotes when it has a space or a tab. What
+/// `cmd.exe` would take as something else, a variable, an escape or a second command, is
+/// refused.
+#[cfg(os = "windows")]
+fn batch_arg(arg: str, out: &mut String) -> Result<(), Error> {
+    for c in ["\"", "%", "!", "^", "&", "|", "<", ">", "\r", "\n"] {
+        if arg.contains(c) {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: an argument a batch file cannot be given safely", arg).as_str()));
+        }
+    }
+    if arg.is_empty() || arg.contains(" ") || arg.contains("\t") {
+        out.push_str("\"");
+        out.push_str(arg);
+        out.push_str("\"");
+    } else {
+        out.push_str(arg);
+    }
+    Ok(())
+}
+
+/// Whether two environment variable names are the same, as Windows sees them: whatever the
+/// case.
+#[cfg(os = "windows")]
+fn same_name(a: str, b: str) -> bool {
+    a.to_upper() == b.to_upper()
+}
+
+/// Whether a program can be at `path`.
+#[cfg(os = "windows")]
+fn is_program(path: Path) -> bool {
+    core::fs::is_file(path)
+}
+
+#[cfg(os = "windows")]
+impl Command {
+    /// The `PATH` the child looks programs up in.
+    fn search_path(&self) -> String {
+        for (name, value) in &self.env {
+            if same_name(name.as_str(), "PATH") {
+                return match value {
+                    Some(value) => value.clone(),
+                    None => String::new(),
+                };
+            }
+        }
+        if self.clear_env {
+            return String::new();
+        }
+        match env::var("PATH") {
+            Some(path) => path,
+            None => String::new(),
+        }
+    }
+
+    /// The extensions a program name without one is tried with, from `PATHEXT`.
+    fn program_extensions(&self) -> Vec<String> {
+        let list = match env::var("PATHEXT") {
+            Some(list) => list,
+            None => String::from(".COM;.EXE;.BAT;.CMD"),
+        };
+        let mut out: Vec<String> = Vec::new();
+        for ext in list.as_str().split(";") {
+            if !ext.is_empty() {
+                out.push(String::from(ext));
+            }
+        }
+        out
+    }
+
+    /// Where the program is: its path when it has a separator in it, or the first match in
+    /// `PATH`, with the extensions of `PATHEXT` tried after the name as it is.
+    fn resolve(&self) -> Result<String, Error> {
+        if self.program.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "an empty program name"));
+        }
+        let given = Path::new(self.program.as_str());
+        let has_extension = given.extension().is_some();
+        if self.program.contains("/") || self.program.contains("\\") {
+            let mut path = given.to_path_buf();
+            if !given.is_absolute() {
+                if let Some(dir) = &self.dir {
+                    path = dir.join(given);
+                }
+            }
+            if !has_extension && !is_program(path.as_path()) {
+                let with_exe = PathBuf::from_string(format("{}.exe", path));
+                if is_program(with_exe.as_path()) {
+                    return Ok(with_exe.into_string());
+                }
+            }
+            return Ok(path.into_string());
+        }
+        let extensions = self.program_extensions();
+        let search = self.search_path();
+        for dir in search.as_str().split(";") {
+            if dir.is_empty() {
+                continue;
+            }
+            let base = Path::new(dir).join(self.program.as_str());
+            if has_extension && is_program(base.as_path()) {
+                return Ok(base.into_string());
+            }
+            for ext in &extensions {
+                let candidate = PathBuf::from_string(format("{}{}", base, ext));
+                if is_program(candidate.as_path()) {
+                    return Ok(candidate.into_string());
+                }
+            }
+        }
+        Err(Error::new(ErrorKind::NotFound, format("{}: program not found", self.program).as_str()))
+    }
+
+    /// The line the program is given: its name and its arguments.
+    fn command_line(&self, program: str) -> Result<String, Error> {
+        let mut line = String::new();
+        for arg in &self.args {
+            if arg.contains("\0") {
+                return Err(Error::new(ErrorKind::InvalidInput, format("{}: an argument with a NUL in it", self.describe()).as_str()));
+            }
+        }
+        if is_batch(program) {
+            // cmd /e:ON /v:OFF /d /c ""batch" args": the outer quotes are taken off as a whole
+            line.push_str("cmd.exe /e:ON /v:OFF /d /c \"");
+            line.push_str("\"");
+            line.push_str(program);
+            line.push_str("\"");
+            for arg in &self.args {
+                line.push_str(" ");
+                batch_arg(arg.as_str(), &mut line)?;
+            }
+            line.push_str("\"");
+            return Ok(line);
+        }
+        quote_arg(self.program.as_str(), &mut line);
+        for arg in &self.args {
+            line.push_str(" ");
+            quote_arg(arg.as_str(), &mut line);
+        }
+        Ok(line)
+    }
+
+    /// The child's environment as Windows takes it, or `None` to give it this program's: UTF-16
+    /// `NAME=value` with a NUL after each and one more at the end, sorted by name.
+    fn environment_block(&self) -> Option<Vec<u16>> {
+        if !self.clear_env && self.env.is_empty() {
+            return None;
+        }
+        let mut vars: Vec<(String, String)> = if self.clear_env { Vec::new() } else { env::vars() };
+        for (name, value) in &self.env {
+            let mut i = 0;
+            while i < vars.len() {
+                if same_name(vars[i].0.as_str(), name.as_str()) {
+                    vars.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(value) = value {
+                vars.push((name.clone(), value.clone()));
+            }
+        }
+        vars.sort_by(|a, b| a.0.to_upper().cmp(&b.0.to_upper()));
+        let mut units: Vec<u16> = Vec::new();
+        for (name, value) in &vars {
+            if name.contains("\0") || value.contains("\0") {
+                continue;
+            }
+            let entry = os::wide_units(format("{}={}", name, value).as_str());
+            let mut k = 0;
+            while k < entry.len() {
+                units.push(entry[k]);
+                k += 1;
+            }
+            units.push(0);
+        }
+        if units.is_empty() {
+            units.push(0);
+        }
+        units.push(0);
+        Some(units)
+    }
+
+    fn start(&self, stdin: StreamUse, stdout: StreamUse, stderr: StreamUse) -> Result<Child, Error> {
+        let program = self.resolve()?;
+        let line = self.command_line(program.as_str())?;
+        let mut wide_line = os::wide_units(line.as_str());
+        wide_line.push(0);
+        let application = if is_batch(program.as_str()) {
+            let comspec = match env::var("ComSpec") {
+                Some(path) => path,
+                None => String::from("C:\\Windows\\System32\\cmd.exe"),
+            };
+            os::wide(comspec.as_str())
+        } else {
+            os::wide(program.as_str())
+        };
+        let application = match application {
+            Some(name) => name,
+            None => return Err(Error::new(ErrorKind::InvalidInput, program.as_str())),
+        };
+        let directory = match &self.dir {
+            Some(dir) => match os::wide(dir.as_str()) {
+                Some(name) => Some(name),
+                None => return Err(Error::new(ErrorKind::InvalidInput, dir.as_str())),
+            },
+            None => None,
+        };
+        let environment = self.environment_block();
+
+        // the copies the child inherits, closed here once it has them
+        let mut given: Vec<Fd> = Vec::new();
+        let mut handles: [isize; 3] = [0; 3];
+        let mut parent_stdin: Option<Fd> = None;
+        let mut parent_stdout: Option<Fd> = None;
+        let mut parent_stderr: Option<Fd> = None;
+        let streams = [(&self.stdin, stdin, 0), (&self.stdout, stdout, 1), (&self.stderr, stderr, 2)];
+        for (chosen, default, target) in streams {
+            let source: isize = match chosen {
+                Some(Stdio::File(file)) => file.fd() as isize,
+                Some(Stdio::Fd(fd)) => fd.handle(),
+                _ => {
+                    let wanted = match chosen {
+                        Some(Stdio::Inherit) => StreamUse::Inherit,
+                        Some(Stdio::Pipe) => StreamUse::Pipe,
+                        Some(Stdio::Null) => StreamUse::Null,
+                        _ => default,
+                    };
+                    match wanted {
+                        StreamUse::Inherit => os::std_handle(target),
+                        StreamUse::Null => {
+                            let null_file = OpenOptions::new().read(target == 0).write(target != 0).open("NUL")?;
+                            let fd = null_file.into_fd();
+                            let handle = fd.handle();
+                            given.push(fd);
+                            handle
+                        }
+                        StreamUse::Pipe => {
+                            let (reader, writer) = make_pipe()?;
+                            if target == 0 {
+                                let handle = reader.handle();
+                                given.push(reader);
+                                parent_stdin = Some(writer);
+                                handle
+                            } else {
+                                let handle = writer.handle();
+                                given.push(writer);
+                                if target == 1 {
+                                    parent_stdout = Some(reader);
+                                } else {
+                                    parent_stderr = Some(reader);
+                                }
+                                handle
+                            }
+                        }
+                    }
+                }
+            };
+            // a program without a console has no standard streams to pass on
+            if source != 0 && source != -1 {
+                let copy = inheritable(source)?;
+                handles[target as usize] = copy.handle();
+                given.push(copy);
+            }
+        }
+        // each handle once in the list of those to inherit
+        let mut list: Vec<isize> = Vec::new();
+        let mut h = 0;
+        while h < 3 {
+            let handle = handles[h];
+            if handle != 0 && !list.contains(&handle) {
+                list.push(handle);
+            }
+            h += 1;
+        }
+
+        let mut startup: [u8; STARTUP_BYTES] = [0; STARTUP_BYTES];
+        let mut information: [u8; 24] = [0; 24];
+        let mut attributes: Vec<u8> = Vec::new();
+        let mut flags = CREATE_UNICODE_ENVIRONMENT;
+        if self.group.is_some() {
+            flags |= CREATE_NEW_PROCESS_GROUP;
+        }
+        // a child that writes to the same place as this program comes after what it printed
+        core::flush_stdout();
+        let created = unchecked {
+            let at = startup.as_mut_slice().ptr();
+            (at as *u32).write(STARTUP_BYTES as u32);
+            (at.add(60) as *u32).write(STARTF_USESTDHANDLES);
+            (at.add(80) as *isize).write(handles[0]);
+            (at.add(88) as *isize).write(handles[1]);
+            (at.add(96) as *isize).write(handles[2]);
+            let mut inherit = 0;
+            if !list.is_empty() {
+                let mut size: usize = 0;
+                InitializeProcThreadAttributeList(null(), 1, 0, &mut size as *usize);
+                attributes = Vec::with_capacity(size);
+                if InitializeProcThreadAttributeList(attributes.as_ptr(), 1, 0, &mut size as *usize) == 0 {
+                    drop_all(given);
+                    return Err(Error::from_code(os::last_error(), self.describe().as_str()));
+                }
+                if UpdateProcThreadAttribute(attributes.as_ptr(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list.as_ptr() as *u8, list.len() * 8, null(), null()) == 0 {
+                    let code = os::last_error();
+                    DeleteProcThreadAttributeList(attributes.as_ptr());
+                    drop_all(given);
+                    return Err(Error::from_code(code, self.describe().as_str()));
+                }
+                (at.add(104) as *usize).write(attributes.as_ptr() as usize);
+                flags |= EXTENDED_STARTUPINFO_PRESENT;
+                inherit = 1;
+            }
+            let environment_at = match &environment {
+                Some(block) => block.as_ptr(),
+                None => null(),
+            };
+            let directory_at = match &directory {
+                Some(name) => name.as_ptr(),
+                None => null(),
+            };
+            let ok = CreateProcessW(application.as_ptr(), wide_line.as_ptr(), null(), null(), inherit, flags, environment_at, directory_at, at, information.as_mut_slice().ptr());
+            let code = if ok == 0 { os::last_error() } else { 0 };
+            if !list.is_empty() {
+                DeleteProcThreadAttributeList(attributes.as_ptr());
+            }
+            code
+        };
+        drop_all(given);
+        if created != 0 {
+            let detail = if created == os::ENOENT {
+                match &self.dir {
+                    Some(dir) => format("{} in {}", self.describe(), dir),
+                    None => self.describe(),
+                }
+            } else {
+                self.describe()
+            };
+            return Err(Error::from_code(created, detail.as_str()));
+        }
+        let (process, thread, pid) = unchecked {
+            let at = information.as_slice().ptr();
+            ((at as *isize).read(), (at.add(8) as *isize).read(), (at.add(16) as *u32).read())
+        };
+        unchecked {
+            CloseHandle(thread);
+        }
+        Ok(Child {
+                pid: pid as i32,
+                handle: process,
+                status: None,
+                name: self.describe(),
+                stdin: wrap_stdin(parent_stdin),
+                stdout: wrap_out(parent_stdout),
+                stderr: wrap_err(parent_stderr),
+            })
+    }
+}
+
+/// A pipe whose ends programs this one starts do not inherit.
+#[cfg(os = "windows")]
+fn make_pipe() -> Result<(Fd, Fd), Error> {
+    let mut read: isize = -1;
+    let mut write: isize = -1;
+    if unchecked { CreatePipe(&mut read as *isize, &mut write as *isize, null(), 0) } == 0 {
+        return Err(Error::from_code(os::last_error(), "pipe"));
+    }
+    Ok((Fd::from_handle(read), Fd::from_handle(write)))
+}
+
+/// Read a child's stream to its end, on a thread of its own.
+#[cfg(os = "windows")]
+fn read_all<R: Read>(stream: R) -> Result<Vec<u8>, Error> {
+    let mut stream = stream;
+    let mut out: Vec<u8> = Vec::new();
+    stream.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Read a child's standard output and error to their ends, each on a thread of its own so
+/// that neither fills up and holds the child, and wait for it. A pipe cannot be waited on
+/// together with others on Windows.
+#[cfg(os = "windows")]
+fn collect(child: Child, deadline: Option<Instant>, command: &Command) -> Result<Output, Error> {
+    let mut child = child;
+    // nothing to write: the child sees the end of its input
+    child.stdin = None;
+    let out_reader = match child.stdout.take() {
+        Some(stream) => Some(thread::spawn_with(stream, |s| read_all(s))),
+        None => None,
+    };
+    let err_reader = match child.stderr.take() {
+        Some(stream) => Some(thread::spawn_with(stream, |s| read_all(s))),
+        None => None,
+    };
+    let status = match deadline {
+        None => child.wait()?,
+        Some(at) => match child.wait_timeout(at.remaining())? {
+            Some(status) => status,
+            None => {
+                stop(&mut child)?;
+                // what the readers still wait for may be held open by the child's children
+                if let Some(reader) = out_reader {
+                    reader.detach();
+                }
+                if let Some(reader) = err_reader {
+                    reader.detach();
+                }
+                return Err(command.timed_out());
+            }
+        },
+    };
+    let out = match out_reader {
+        Some(reader) => reader.join()?,
+        None => Vec::new(),
+    };
+    let err = match err_reader {
+        Some(reader) => reader.join()?,
+        None => Vec::new(),
+    };
+    Ok(Output { status, stdout: out, stderr: err })
+}
+
+#[cfg(os = "windows")]
+impl ExitStatus {
+    /// The exit code. Windows ends every program with one, a crash too.
+    pub fn code(&self) -> Option<i32> {
+        Some(self.raw)
+    }
+
+    /// Windows ends programs without signals.
+    pub fn signal(&self) -> Option<Signal> {
+        None
+    }
+}
+
+#[cfg(os = "windows")]
+impl Child {
+    /// The exit code of the child, which has ended.
+    fn exit_status(&mut self) -> Result<ExitStatus, Error> {
+        let mut code: u32 = 0;
+        if unchecked { GetExitCodeProcess(self.handle, &mut code as *u32) } == 0 {
+            return Err(Error::from_code(os::last_error(), self.name.as_str()));
+        }
+        let status = ExitStatus { raw: code as i32 };
+        self.status = Some(status);
+        Ok(status)
+    }
+
+    /// Wait for the program to end. Its standard input, if it was a pipe, is closed first,
+    /// so that a program reading it to the end can end.
+    pub fn wait(&mut self) -> Result<ExitStatus, Error> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        self.stdin = None;
+        if unchecked { WaitForSingleObject(self.handle, INFINITE) } != WAIT_OBJECT_0 {
+            return Err(Error::from_code(os::last_error(), self.name.as_str()));
+        }
+        self.exit_status()
+    }
+
+    /// How the program ended, or `None` while it still runs, without waiting.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
+        self.wait_timeout(Duration::zero())
+    }
+
+    /// Wait for the program to end for at most `limit`: `None` when it still runs then.
+    pub fn wait_timeout(&mut self, limit: Duration) -> Result<Option<ExitStatus>, Error> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        let waited = unchecked { WaitForSingleObject(self.handle, millis(limit)) };
+        if waited == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        if waited != WAIT_OBJECT_0 {
+            return Err(Error::from_code(os::last_error(), self.name.as_str()));
+        }
+        Ok(Some(self.exit_status()?))
+    }
+
+    /// End the program at once. A program that already ended is not an error.
+    pub fn kill(&mut self) -> Result<(), Error> {
+        self.signal(Signal::Kill)
+    }
+
+    /// Windows has no signals to send another program: `Kill` and `Term` both end it at
+    /// once, with exit code 1. Any other is `ErrorKind::Unsupported`.
+    pub fn signal(&mut self, signal: Signal) -> Result<(), Error> {
+        if self.status.is_some() {
+            return Ok(());
+        }
+        if signal != Signal::Kill && signal != Signal::Term {
+            return Err(Error::new(ErrorKind::Unsupported, format("sending {} on Windows", signal).as_str()));
+        }
+        if unchecked { TerminateProcess(self.handle, 1) } == 0 {
+            let code = os::last_error();
+            // one that ended meanwhile cannot be ended again
+            if let Ok(Some(_)) = self.try_wait() {
+                return Ok(());
+            }
+            return Err(Error::from_code(code, self.name.as_str()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(os = "windows")]
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unchecked {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// This program's process id.
+#[cfg(os = "windows")]
+pub fn id() -> i32 {
+    unchecked { GetCurrentProcessId() as i32 }
+}
+
+/// The process id of the program that started this one, from the system's list of
+/// processes; 0 when it is not there.
+#[cfg(os = "windows")]
+pub fn parent_id() -> i32 {
+    let me = unchecked { GetCurrentProcessId() };
+    let snapshot = unchecked { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == -1 {
+        return 0;
+    }
+    let owner = Fd::from_handle(snapshot);
+    let mut entry: [u8; PROCESS_ENTRY_BYTES] = [0; PROCESS_ENTRY_BYTES];
+    unchecked {
+        let at = entry.as_mut_slice().ptr();
+        (at as *u32).write(PROCESS_ENTRY_BYTES as u32);
+        let mut more = Process32FirstW(owner.handle(), at);
+        while more != 0 {
+            if (at.add(8) as *u32).read() == me {
+                return (at.add(32) as *u32).read() as i32;
+            }
+            more = Process32NextW(owner.handle(), at);
+        }
+    }
+    0
+}
+
+/// End the process `pid`. Windows can only end a process, not signal it: `Kill` and `Term`
+/// end it at once; any other signal, and a process group, are `ErrorKind::Unsupported`.
+#[cfg(os = "windows")]
+pub fn kill(pid: i32, signal: Signal) -> Result<(), Error> {
+    if pid <= 0 || (signal != Signal::Kill && signal != Signal::Term) {
+        return Err(Error::new(ErrorKind::Unsupported, format("sending {} to process {} on Windows", signal, pid).as_str()));
+    }
+    let process = unchecked { OpenProcess(PROCESS_TERMINATE, 0, pid as u32) };
+    if process == 0 {
+        return Err(Error::from_code(os::last_error(), format("process {}", pid).as_str()));
+    }
+    let owner = Fd::from_handle(process);
+    if unchecked { TerminateProcess(owner.handle(), 1) } == 0 {
+        return Err(Error::from_code(os::last_error(), format("process {}", pid).as_str()));
+    }
+    Ok(())
+}

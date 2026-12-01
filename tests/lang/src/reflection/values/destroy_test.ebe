@@ -1,0 +1,173 @@
+//! What a value seen through its description holds is destroyed exactly once.
+
+use core::reflect;
+use core::reflect::{Builder, Value};
+use core::sync::Mutex;
+
+/// The drops of `Loud` values and what the test noted between them, in order.
+static HAPPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(line: String) {
+    HAPPENED.lock().push(line);
+}
+
+fn happened() -> Vec<String> {
+    let lines = HAPPENED.lock();
+    let mut all: Vec<String> = Vec::new();
+    for line in lines.iter() {
+        all.push(line.clone());
+    }
+    all
+}
+
+#[reflect]
+struct Loud {
+    id: i32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        note(format("drop {}", self.id));
+    }
+}
+
+#[reflect]
+struct Trio {
+    a: Loud,
+    b: Loud,
+    c: Loud,
+}
+
+#[reflect]
+enum Holder {
+    Nothing,
+    One(Loud),
+    Two { left: Loud, right: Loud },
+}
+
+fn loud(id: i32) -> Value {
+    Value::of(Loud { id })
+}
+
+#[test]
+fn every_part_is_destroyed_exactly_once() {
+    note(String::from("-- a box that is dropped"));
+    {
+        let _boxed = loud(1);
+    }
+
+    note(String::from("-- a box that is opened"));
+    {
+        let opened = loud(2).take::<Loud>().ok().unwrap();
+        note(format("opened {}", opened.id));
+    }
+
+    note(String::from("-- a builder abandoned halfway"));
+    {
+        let mut trio = Builder::new(type_info::<Trio>()).unwrap();
+        trio.set_named("c", loud(13)).unwrap();
+        trio.set_named("a", loud(11)).unwrap();
+    }
+
+    note(String::from("-- a part given twice"));
+    {
+        let mut trio = Builder::new(type_info::<Trio>()).unwrap();
+        trio.set(0, loud(21)).unwrap();
+        trio.set(0, loud(22)).unwrap();
+        note(String::from("replaced"));
+    }
+
+    note(String::from("-- a part of the wrong type"));
+    {
+        let mut trio = Builder::new(type_info::<Trio>()).unwrap();
+        note(format("{}", trio.set(0, Value::of(Trio { a: Loud { id: 31 }, b: Loud { id: 32 }, c: Loud { id: 33 } })).is_err()));
+        note(String::from("refused"));
+    }
+
+    note(String::from("-- finish with a part missing"));
+    {
+        let mut trio = Builder::new(type_info::<Trio>()).unwrap();
+        trio.set(1, loud(42)).unwrap();
+        note(format("{}", trio.finish().is_err()));
+    }
+
+    note(String::from("-- a finished value"));
+    {
+        let mut trio = Builder::new(type_info::<Trio>()).unwrap();
+        trio.set(0, loud(51)).unwrap();
+        trio.set(1, loud(52)).unwrap();
+        trio.set(2, loud(53)).unwrap();
+        let value = trio.finish().unwrap();
+        note(String::from("finished"));
+        let trio = value.take::<Trio>().ok().unwrap();
+        note(format("taken {}", trio.b.id));
+    }
+
+    note(String::from("-- a variant abandoned, and one finished"));
+    {
+        let mut two = Builder::variant(type_info::<Holder>(), "Two").unwrap();
+        two.set_named("right", loud(62)).unwrap();
+        let mut one = Builder::variant(type_info::<Holder>(), "One").unwrap();
+        one.set(0, loud(63)).unwrap();
+        let _held = one.finish().unwrap();
+    }
+
+    note(String::from("-- a value replaced in place"));
+    {
+        let mut trio = Trio { a: Loud { id: 71 }, b: Loud { id: 72 }, c: Loud { id: 73 } };
+        let m = reflect::of_mut(&mut trio);
+        m.field("b").unwrap().set(loud(74)).unwrap();
+        note(format("{}", m.field("b").unwrap().set(Value::of(1)).is_err()));
+        note(String::from("replaced"));
+    }
+
+    note(String::from("-- a list and a map that are filled"));
+    {
+        let mut list = Value::list(type_info::<Vec<Loud>>()).unwrap();
+        list.as_mut().push(loud(81)).unwrap();
+        list.as_mut().push(loud(82)).unwrap();
+        note(format("{}", list.as_mut().push(Value::of(1)).is_err()));
+        let mut map = Value::map(type_info::<Map<i32, Loud>>()).unwrap();
+        map.as_mut().insert(Value::of(1), loud(83)).unwrap();
+        map.as_mut().insert(Value::of(1), loud(84)).unwrap();
+        note(String::from("filled"));
+    }
+
+    // a type with a destructor and no `clone` cannot be copied through its description
+    note(format("{}", reflect::of(&Loud { id: 91 }).to_value().is_none()));
+    note(String::from("-- end"));
+
+    let expected = [
+        "-- a box that is dropped", "drop 1",
+        "-- a box that is opened", "opened 2", "drop 2",
+        "-- a builder abandoned halfway", "drop 11", "drop 13",
+        "-- a part given twice", "drop 21", "replaced", "drop 22",
+        "-- a part of the wrong type", "drop 31", "drop 32", "drop 33", "true", "refused",
+        "-- finish with a part missing", "drop 42", "true",
+        "-- a finished value", "finished", "taken 52", "drop 51", "drop 52", "drop 53",
+        "-- a variant abandoned, and one finished", "drop 63", "drop 62",
+        "-- a value replaced in place", "drop 72", "true", "replaced", "drop 71", "drop 74", "drop 73",
+        "-- a list and a map that are filled", "true", "drop 83", "filled", "drop 84", "drop 82", "drop 81",
+        "true", "drop 91",
+        "-- end",
+    ];
+    let lines = happened();
+    let mut all = String::new();
+    for line in lines.iter() {
+        all.push_str(line.as_str());
+        all.push_str("\n");
+    }
+    assert_eq(all, format("{}\n", "\n".join(expected.as_slice())));
+
+    // and no destructor ran twice
+    let mut drops: Vec<String> = Vec::new();
+    for line in lines.iter() {
+        if line.starts_with("drop ") {
+            drops.push(line.clone());
+        }
+    }
+    let total = drops.len();
+    drops.sort();
+    drops.dedup();
+    assert_eq(drops.len(), total);
+}

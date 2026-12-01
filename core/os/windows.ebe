@@ -1,0 +1,650 @@
+//! The Windows side of `core::os`: handles behind `Fd`, UTF-16 text for the system's wide
+//! functions, and error codes.
+
+// A Windows handle, a socket among them, fits in 32 bits: the system keeps the upper half
+// a sign extension of the lower so 32-bit and 64-bit processes can share them. `Fd` keeps
+// the same `i32` it keeps on Unix; `handle()` widens it back.
+//
+// Errors are kept in the error codes of Unix, numbered as on Linux, so that code shared
+// between systems can compare them. `last_error()` turns what the system reported into one
+// and leaves it where `errno()` finds it.
+
+use core::char_from;
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn ReadFile(handle: isize, buffer: *u8, count: u32, done: *u32, overlapped: *u8) -> i32;
+    fn WriteFile(handle: isize, bytes: *u8, count: u32, done: *u32, overlapped: *u8) -> i32;
+    fn WriteConsoleW(handle: isize, units: *u16, count: u32, done: *u32, reserved: *u8) -> i32;
+    fn GetConsoleMode(handle: isize, mode: *u32) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcessId() -> u32;
+    fn DuplicateHandle(from_process: isize, handle: isize, to_process: isize, copy: *isize, access: u32, inherit: i32, options: u32) -> i32;
+    fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+    #[link_name("_errno")]
+    fn errno_location() -> *i32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "ws2_32")]
+extern "C" {
+    fn WSAGetLastError() -> i32;
+    fn closesocket(socket: isize) -> i32;
+    fn recv(socket: isize, buffer: *u8, count: i32, flags: i32) -> i32;
+    fn send(socket: isize, bytes: *u8, count: i32, flags: i32) -> i32;
+    fn ioctlsocket(socket: isize, command: i32, argument: *u32) -> i32;
+    fn WSADuplicateSocketW(socket: isize, process: u32, info: *u8) -> i32;
+    fn WSASocketW(family: i32, kind: i32, protocol: i32, info: *u8, group: u32, flags: u32) -> isize;
+    fn WSAStartup(version: u16, data: *u8) -> i32;
+    #[link_name("bind")]
+    fn ws_bind(socket: isize, address: *u8, length: i32) -> i32;
+    #[link_name("listen")]
+    fn ws_listen(socket: isize, backlog: i32) -> i32;
+    #[link_name("connect")]
+    fn ws_connect(socket: isize, address: *u8, length: i32) -> i32;
+    #[link_name("accept")]
+    fn ws_accept(socket: isize, address: *u8, length: *i32) -> isize;
+    #[link_name("getsockname")]
+    fn ws_getsockname(socket: isize, address: *u8, length: *i32) -> i32;
+}
+
+// Sockets: what `core::net` and the poller both need, kept here so neither depends on the
+// other.
+
+/// Whether Winsock was started in this process. Starting it twice does no harm.
+#[cfg(os = "windows")]
+static WINSOCK_STARTED: usize = 0;
+
+/// Start Winsock, once, before the first call that needs it.
+#[cfg(os = "windows")]
+pub fn winsock_startup() {
+    unchecked {
+        let started = &WINSOCK_STARTED as *usize;
+        if atomic_load(started) != 0 {
+            return;
+        }
+        // WSADATA is 408 bytes on 64-bit Windows
+        let mut data: [u8; 512] = [0; 512];
+        WSAStartup(0x0202, data.as_mut_slice().ptr());
+        atomic_store(started, 1);
+    }
+}
+
+/// A new TCP socket for IPv4 that programs this one starts do not inherit.
+#[cfg(os = "windows")]
+fn tcp_socket() -> Result<Fd, i32> {
+    winsock_startup();
+    // AF_INET, SOCK_STREAM
+    let made = unchecked { WSASocketW(2, 1, 0, null(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
+    if made == -1 {
+        return Err(last_socket_error());
+    }
+    Ok(Fd::from_socket(made))
+}
+
+/// Two connected sockets. Windows has no `socketpair`: a listener on the loopback interface
+/// takes one connection, and the pair is its two ends. The accepted end must be the one this
+/// connected, not another program's that got there first.
+#[cfg(os = "windows")]
+pub fn socket_pair() -> Result<(Fd, Fd), i32> {
+    let listener = tcp_socket()?;
+    // a `sockaddr_in` for 127.0.0.1, port 0: family, port, address
+    let mut local: [u8; 16] = [2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut at: [u8; 16] = [0; 16];
+    let mut at_length: i32 = 16;
+    unchecked {
+        if ws_bind(listener.handle(), local.as_mut_slice().ptr(), 16) != 0 || ws_listen(listener.handle(), 1) != 0 {
+            return Err(last_socket_error());
+        }
+        if ws_getsockname(listener.handle(), at.as_mut_slice().ptr(), &mut at_length as *i32) != 0 {
+            return Err(last_socket_error());
+        }
+    }
+    let first = tcp_socket()?;
+    let mut mine: [u8; 16] = [0; 16];
+    let mut mine_length: i32 = 16;
+    unchecked {
+        if ws_connect(first.handle(), at.as_mut_slice().ptr(), at_length) != 0 {
+            return Err(last_socket_error());
+        }
+        if ws_getsockname(first.handle(), mine.as_mut_slice().ptr(), &mut mine_length as *i32) != 0 {
+            return Err(last_socket_error());
+        }
+    }
+    loop {
+        let mut from: [u8; 16] = [0; 16];
+        let mut from_length: i32 = 16;
+        let taken = unchecked { ws_accept(listener.handle(), from.as_mut_slice().ptr(), &mut from_length as *i32) };
+        if taken == -1 {
+            return Err(last_socket_error());
+        }
+        let second = Fd::from_socket(taken);
+        // the same port as the connecting end; both are on 127.0.0.1
+        if from[2] == mine[2] && from[3] == mine[3] {
+            let _ = second.set_cloexec(true);
+            return Ok((first, second));
+        }
+    }
+}
+
+/// The error code of the last call into the system that failed, on this thread.
+#[cfg(os = "windows")]
+pub fn errno() -> i32 {
+    unchecked { errno_location().read() }
+}
+
+/// Set the error code, for calls that only report a failure through it.
+#[cfg(os = "windows")]
+pub fn set_errno(code: i32) {
+    unchecked {
+        errno_location().write(code);
+    }
+}
+
+/// The error the last failed call of the system on this thread reported, as a Unix error
+/// code, which `errno()` also returns from now on.
+#[cfg(os = "windows")]
+pub fn last_error() -> i32 {
+    let code = error_code(unchecked { GetLastError() });
+    set_errno(code);
+    code
+}
+
+/// The same for the last failed call of a socket function.
+#[cfg(os = "windows")]
+pub fn last_socket_error() -> i32 {
+    let code = error_code(unchecked { WSAGetLastError() } as u32);
+    set_errno(code);
+    code
+}
+
+/// The Unix error code a Windows error code stands for. A code with no counterpart comes
+/// back negated, so that it shows as itself and is never taken for a Unix code.
+#[cfg(os = "windows")]
+pub fn error_code(windows: u32) -> i32 {
+    let code = windows as i32;
+    if code == 0 {
+        return 0;
+    }
+    // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_BAD_NETPATH,
+    // ERROR_BAD_NET_NAME, ERROR_MOD_NOT_FOUND
+    if code == 2 || code == 3 || code == 15 || code == 53 || code == 67 || code == 126 {
+        return ENOENT;
+    }
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, WSAEACCES
+    if code == 5 || code == 32 || code == 33 || code == 10013 {
+        return EACCES;
+    }
+    // ERROR_PRIVILEGE_NOT_HELD
+    if code == 1314 {
+        return EPERM;
+    }
+    // ERROR_INVALID_HANDLE, WSAEBADF, WSAENOTSOCK
+    if code == 6 || code == 10009 || code == 10038 {
+        return EBADF;
+    }
+    // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, WSAENOBUFS
+    if code == 8 || code == 14 || code == 10055 {
+        return ENOMEM;
+    }
+    // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+    if code == 80 || code == 183 {
+        return EEXIST;
+    }
+    // ERROR_DIRECTORY: a directory name that is not one
+    if code == 267 {
+        return ENOTDIR;
+    }
+    // ERROR_DIR_NOT_EMPTY
+    if code == 145 {
+        return ENOTEMPTY;
+    }
+    // ERROR_INVALID_PARAMETER, ERROR_INVALID_NAME, ERROR_NEGATIVE_SEEK, ERROR_BAD_PATHNAME,
+    // WSAEINVAL, WSAEFAULT
+    if code == 87 || code == 123 || code == 131 || code == 161 || code == 10022 || code == 10014 {
+        return EINVAL;
+    }
+    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+    if code == 39 || code == 112 {
+        return ENOSPC;
+    }
+    // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, WSAESHUTDOWN
+    if code == 109 || code == 232 || code == 233 || code == 10058 {
+        return EPIPE;
+    }
+    // ERROR_TIMEOUT, WAIT_TIMEOUT, ERROR_SEM_TIMEOUT, WSAETIMEDOUT
+    if code == 1460 || code == 258 || code == 121 || code == 10060 {
+        return ETIMEDOUT;
+    }
+    // ERROR_OPERATION_ABORTED, WSAEINTR
+    if code == 995 || code == 10004 {
+        return EINTR;
+    }
+    // ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED, WSAEOPNOTSUPP
+    if code == 50 || code == 120 || code == 10045 {
+        return EOPNOTSUPP;
+    }
+    // ERROR_IO_PENDING, WSAEWOULDBLOCK
+    if code == 997 || code == 10035 {
+        return EAGAIN;
+    }
+    // ERROR_FILENAME_EXCED_RANGE
+    if code == 206 {
+        return ENAMETOOLONG;
+    }
+    // ERROR_NOT_SAME_DEVICE
+    if code == 17 {
+        return EXDEV;
+    }
+    // ERROR_CANT_RESOLVE_FILENAME: too many symbolic links
+    if code == 1921 {
+        return ELOOP;
+    }
+    if code == 10024 {
+        return EMFILE;
+    }
+    if code == 10036 {
+        return EINPROGRESS;
+    }
+    if code == 10037 {
+        return EALREADY;
+    }
+    if code == 10040 {
+        return EMSGSIZE;
+    }
+    if code == 10047 {
+        return EAFNOSUPPORT;
+    }
+    if code == 10048 {
+        return EADDRINUSE;
+    }
+    if code == 10049 {
+        return EADDRNOTAVAIL;
+    }
+    if code == 10050 {
+        return ENETDOWN;
+    }
+    if code == 10051 {
+        return ENETUNREACH;
+    }
+    if code == 10052 {
+        return ENETRESET;
+    }
+    if code == 10053 {
+        return ECONNABORTED;
+    }
+    if code == 10054 {
+        return ECONNRESET;
+    }
+    if code == 10056 {
+        return EISCONN;
+    }
+    if code == 10057 {
+        return ENOTCONN;
+    }
+    if code == 10061 {
+        return ECONNREFUSED;
+    }
+    if code == 10065 {
+        return EHOSTUNREACH;
+    }
+    -code
+}
+
+// Text.
+
+/// `text` as UTF-16 with a NUL after it, for a Windows function that takes a wide string;
+/// `None` when `text` has a NUL in it already, which Windows would take for its end.
+#[cfg(os = "windows")]
+pub fn wide(text: str) -> Option<Vec<u16>> {
+    if text.contains("\0") {
+        return None;
+    }
+    let mut units = wide_units(text);
+    units.push(0);
+    Some(units)
+}
+
+/// `text` as UTF-16, without a NUL after it.
+#[cfg(os = "windows")]
+pub fn wide_units(text: str) -> Vec<u16> {
+    let mut units: Vec<u16> = Vec::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        let code = c as u32;
+        if code < 0x10000 {
+            units.push(code as u16);
+        } else {
+            let rest = code - 0x10000;
+            units.push((0xD800 + (rest >> 10)) as u16);
+            units.push((0xDC00 + (rest & 0x3FF)) as u16);
+        }
+    }
+    units
+}
+
+/// UTF-16 from Windows as UTF-8. A surrogate without its other half becomes U+FFFD.
+#[cfg(os = "windows")]
+pub fn from_wide(units: [u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i] as u32;
+        i += 1;
+        if unit >= 0xD800 && unit <= 0xDBFF && i < units.len() {
+            let low = units[i] as u32;
+            if low >= 0xDC00 && low <= 0xDFFF {
+                i += 1;
+                out.push_char(char_from(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)));
+                continue;
+            }
+        }
+        // a lone surrogate is not a character; `char_from` makes it U+FFFD
+        out.push_char(char_from(unit));
+    }
+    out
+}
+
+/// A NUL-terminated wide string from Windows as UTF-8.
+#[cfg(os = "windows")]
+pub unchecked fn from_wide_ptr(text: *u16) -> String {
+    let mut len = 0;
+    while text.add(len).read() != 0 {
+        len += 1;
+    }
+    from_wide(slice_from_raw(text, len))
+}
+
+// Handles.
+
+#[cfg(os = "windows")]
+const HANDLE_FLAG_INHERIT: u32 = 1;
+#[cfg(os = "windows")]
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+#[cfg(os = "windows")]
+const FIONBIO: i32 = 0x8004667E as i32;
+#[cfg(os = "windows")]
+const ERROR_BROKEN_PIPE: u32 = 109;
+#[cfg(os = "windows")]
+const ERROR_HANDLE_EOF: u32 = 38;
+#[cfg(os = "windows")]
+const FROM_PROTOCOL_INFO: i32 = -1;
+#[cfg(os = "windows")]
+const WSA_FLAG_OVERLAPPED: u32 = 1;
+#[cfg(os = "windows")]
+const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+/// `sizeof(WSAPROTOCOL_INFOW)`.
+#[cfg(os = "windows")]
+const PROTOCOL_INFO_BYTES: usize = 628;
+
+/// The handle of a standard stream: 0 is input, 1 output and 2 error, as on Unix.
+#[cfg(os = "windows")]
+pub fn std_handle(fd: i32) -> isize {
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE are -10, -11 and -12
+    let which = (-10 - fd) as u32;
+    unchecked { GetStdHandle(which) }
+}
+
+/// Whether a handle is a console, which takes text as UTF-16 rather than bytes.
+#[cfg(os = "windows")]
+pub fn is_console(handle: isize) -> bool {
+    let mut mode: u32 = 0;
+    unchecked { GetConsoleMode(handle, &mut mode as *u32) != 0 }
+}
+
+/// Bytes the system takes at most in one read or write.
+#[cfg(os = "windows")]
+fn chunk(len: usize) -> u32 {
+    if len > 0x40000000 { 0x40000000 } else { len as u32 }
+}
+
+/// Write some of `bytes` to a file, a pipe or a console. A console gets them as UTF-16, so
+/// that text shows as it is whatever the console's code page.
+#[cfg(os = "windows")]
+pub fn write_handle(handle: isize, bytes: [u8]) -> Result<usize, i32> {
+    if bytes.len() == 0 {
+        return Ok(0);
+    }
+    if is_console(handle) {
+        let units = wide_units(String::from_utf8_lossy(bytes).as_str());
+        let mut done = 0;
+        while done < units.len() {
+            let mut wrote: u32 = 0;
+            let count = chunk(units.len() - done);
+            if unchecked { WriteConsoleW(handle, units.as_ptr().add(done), count, &mut wrote as *u32, null()) } == 0 {
+                return Err(last_error());
+            }
+            done += wrote as usize;
+        }
+        return Ok(bytes.len());
+    }
+    let mut wrote: u32 = 0;
+    if unchecked { WriteFile(handle, bytes.ptr(), chunk(bytes.len()), &mut wrote as *u32, null()) } == 0 {
+        return Err(last_error());
+    }
+    Ok(wrote as usize)
+}
+
+/// Read into `buffer` from a file, a pipe or a console. A pipe whose other end is closed
+/// reads as its end, as on Unix.
+#[cfg(os = "windows")]
+pub fn read_handle(handle: isize, buffer: [mut u8]) -> Result<usize, i32> {
+    if buffer.len() == 0 {
+        return Ok(0);
+    }
+    let mut got: u32 = 0;
+    if unchecked { ReadFile(handle, buffer.ptr(), chunk(buffer.len()), &mut got as *u32, null()) } == 0 {
+        let code = unchecked { GetLastError() };
+        if code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF {
+            return Ok(0);
+        }
+        let mapped = error_code(code);
+        set_errno(mapped);
+        return Err(mapped);
+    }
+    Ok(got as usize)
+}
+
+/// A copy of a handle in this process, which programs it starts do not inherit.
+#[cfg(os = "windows")]
+pub fn duplicate_handle(handle: isize) -> Result<isize, i32> {
+    let mut copy: isize = -1;
+    let me = unchecked { GetCurrentProcess() };
+    if unchecked { DuplicateHandle(me, handle, me, &mut copy as *isize, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+        return Err(last_error());
+    }
+    Ok(copy)
+}
+
+/// Whether programs this process starts inherit a handle.
+#[cfg(os = "windows")]
+pub fn set_inherit(handle: isize, on: bool) -> Result<(), i32> {
+    let flags = if on { HANDLE_FLAG_INHERIT } else { 0 };
+    if unchecked { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags) } == 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+#[cfg(os = "windows")]
+const FD_SOCKET: usize = 1;
+#[cfg(os = "windows")]
+const FD_NONBLOCKING: usize = 2;
+
+/// A handle of the operating system that this value owns: a file, a pipe, a console or a
+/// socket. It is closed when the value is dropped.
+#[cfg(os = "windows")]
+pub struct Fd {
+    raw: i32,
+    /// `FD_SOCKET` for a socket, and `FD_NONBLOCKING` once it was made not to wait, which
+    /// Windows cannot be asked about. Changed through a raw pointer by `&self` methods.
+    flags: usize,
+}
+
+#[cfg(os = "windows")]
+impl Fd {
+    /// Own a handle that the system handed out, as its 32 bits. Nothing else may close it.
+    pub fn from_raw(raw: i32) -> Fd {
+        Fd { raw, flags: 0 }
+    }
+
+    /// Own a handle that the system handed out.
+    pub fn from_handle(handle: isize) -> Fd {
+        Fd { raw: handle as i32, flags: 0 }
+    }
+
+    /// Own a socket that the system handed out.
+    pub fn from_socket(socket: isize) -> Fd {
+        Fd { raw: socket as i32, flags: FD_SOCKET }
+    }
+
+    /// The handle as its 32 bits.
+    pub fn raw(&self) -> i32 {
+        self.raw
+    }
+
+    /// The handle, as the system's functions take it.
+    pub fn handle(&self) -> isize {
+        self.raw as isize
+    }
+
+    /// Whether the handle is a socket, which Winsock calls take, rather than a file, a
+    /// pipe or a console.
+    pub fn is_socket(&self) -> bool {
+        self.flags() & FD_SOCKET != 0
+    }
+
+    fn flags(&self) -> usize {
+        unchecked { atomic_load(&self.flags as *usize) }
+    }
+
+    /// Give up ownership: the handle stays open and is the caller's to close.
+    pub fn into_raw(self) -> i32 {
+        let mut fd = self;
+        let raw = fd.raw;
+        fd.raw = -1;
+        raw
+    }
+
+    /// A second handle for the same file or socket, which programs this one starts do
+    /// not inherit. The result is the error code.
+    pub fn try_clone(&self) -> Result<Fd, i32> {
+        if !self.is_socket() {
+            return Ok(Fd::from_handle(duplicate_handle(self.handle())?));
+        }
+        let mut info: [u8; 640] = [0; 640];
+        unchecked {
+            if WSADuplicateSocketW(self.handle(), GetCurrentProcessId(), info.as_mut_slice().ptr()) != 0 {
+                return Err(last_socket_error());
+            }
+            let copy = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, info.as_mut_slice().ptr(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            if copy == -1 {
+                return Err(last_socket_error());
+            }
+            Ok(Fd::from_socket(copy))
+        }
+    }
+
+    /// Whether a read or write that cannot be done right away fails with `EAGAIN` instead
+    /// of waiting. Windows can only do this for sockets.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), i32> {
+        if !self.is_socket() {
+            return Err(EOPNOTSUPP);
+        }
+        let mut mode: u32 = if on { 1 } else { 0 };
+        if unchecked { ioctlsocket(self.handle(), FIONBIO, &mut mode as *u32) } != 0 {
+            return Err(last_socket_error());
+        }
+        let flags = if on { FD_SOCKET | FD_NONBLOCKING } else { FD_SOCKET };
+        unchecked {
+            atomic_store(&self.flags as *usize, flags);
+        }
+        Ok(())
+    }
+
+    /// Whether the handle is a socket made nonblocking by `set_nonblocking`.
+    pub fn is_nonblocking(&self) -> bool {
+        self.flags() & FD_NONBLOCKING != 0
+    }
+
+    /// Whether programs this one starts lose the handle. `core` makes every handle so.
+    pub fn set_cloexec(&self, on: bool) -> Result<(), i32> {
+        set_inherit(self.handle(), !on)
+    }
+
+    /// Read into `buffer`. Zero is the end; an error is the code.
+    pub fn read(&self, buffer: [mut u8]) -> Result<usize, i32> {
+        if buffer.len() == 0 {
+            return Ok(0);
+        }
+        if !self.is_socket() {
+            return read_handle(self.handle(), buffer);
+        }
+        let count = if buffer.len() > 0x7fffffff { 0x7fffffff } else { buffer.len() as i32 };
+        let got = unchecked { recv(self.handle(), buffer.ptr(), count, 0) };
+        if got < 0 {
+            return Err(last_socket_error());
+        }
+        Ok(got as usize)
+    }
+
+    /// Write some of `bytes`. The result is how many were written.
+    pub fn write(&self, bytes: [u8]) -> Result<usize, i32> {
+        if bytes.len() == 0 {
+            return Ok(0);
+        }
+        if !self.is_socket() {
+            return write_handle(self.handle(), bytes);
+        }
+        let count = if bytes.len() > 0x7fffffff { 0x7fffffff } else { bytes.len() as i32 };
+        let sent = unchecked { send(self.handle(), bytes.ptr(), count, 0) };
+        if sent < 0 {
+            return Err(last_socket_error());
+        }
+        Ok(sent as usize)
+    }
+
+    /// Write all of `bytes`.
+    pub fn write_all(&self, bytes: [u8]) -> Result<(), i32> {
+        let mut done = 0;
+        while done < bytes.len() {
+            let count = self.write(bytes[done..bytes.len()])?;
+            if count == 0 {
+                return Err(EIO);
+            }
+            done += count;
+        }
+        Ok(())
+    }
+
+    /// Close the handle now and say whether the system reported an error.
+    pub fn close(self) -> Result<(), i32> {
+        let socket = self.is_socket();
+        let handle = self.into_raw() as isize;
+        if socket {
+            if unchecked { closesocket(handle) } != 0 {
+                return Err(last_socket_error());
+            }
+        } else if unchecked { CloseHandle(handle) } == 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(os = "windows")]
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.raw != -1 {
+            unchecked {
+                if self.flags & FD_SOCKET != 0 {
+                    closesocket(self.raw as isize);
+                } else {
+                    CloseHandle(self.raw as isize);
+                }
+            }
+        }
+    }
+}

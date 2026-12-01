@@ -1,0 +1,126 @@
+//! Surfaces: pixels in memory, which the CPU draws on and textures are made from.
+
+use sdl3::sys;
+
+/// Pixels in memory. A handle: destroy it once with `destroy`.
+#[copy]
+pub struct Surface {
+    raw: *sys::SDL_Surface,
+}
+
+impl Surface {
+    /// A surface of `w` by `h` in a `PIXELFORMAT_..`, such as `PIXELFORMAT_RGBA32` (bytes R,
+    /// G, B, A in memory). Its pixels start transparent black.
+    pub fn new(w: i32, h: i32, format: i32) -> Result<Surface, String> {
+        let raw = unchecked { sys::SDL_CreateSurface(w, h, format) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Surface { raw: raw }) }
+    }
+
+    /// A BMP file.
+    pub fn load_bmp(path: str) -> Result<Surface, String> {
+        let raw = unchecked { sys::SDL_LoadBMP(cstr(path)) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Surface { raw: raw }) }
+    }
+
+    /// A surface SDL made elsewhere, which this one now stands for.
+    pub fn from_raw(raw: *sys::SDL_Surface) -> Surface {
+        Surface { raw: raw }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Surface {
+        self.raw
+    }
+
+    /// Save the surface as a BMP file.
+    pub fn save_bmp(self, path: str) -> Result<(), String> {
+        check(unchecked { sys::SDL_SaveBMP(self.raw, cstr(path)) })
+    }
+
+    /// The width in pixels.
+    pub fn width(self) -> i32 {
+        unchecked { (*self.raw).w }
+    }
+
+    /// The height in pixels.
+    pub fn height(self) -> i32 {
+        unchecked { (*self.raw).h }
+    }
+
+    /// Bytes from the start of one row to the next.
+    pub fn pitch(self) -> i32 {
+        unchecked { (*self.raw).pitch }
+    }
+
+    /// Its `PIXELFORMAT_..`.
+    pub fn format(self) -> i32 {
+        unchecked { (*self.raw).format }
+    }
+
+    /// The pixels, `pitch() * height()` bytes. Lock a surface with `lock` first if
+    /// `must_lock` says so (run-length encoded ones).
+    pub fn pixels(self) -> *u8 {
+        unchecked { (*self.raw).pixels }
+    }
+
+    /// The pixels as bytes, `pitch()` bytes a row.
+    pub fn bytes(self) -> [u8] {
+        unchecked { slice_from_raw((*self.raw).pixels, (self.pitch() * self.height()) as usize) }
+    }
+
+    /// Whether the surface has to be locked with `lock` before its `pixels` are read or written.
+    pub fn must_lock(self) -> bool {
+        unchecked { (*self.raw).flags & SURFACE_LOCK_NEEDED != 0 }
+    }
+
+    /// Make the pixels of a surface that `must_lock` readable and writable; `unlock` it afterwards.
+    pub fn lock(self) -> bool {
+        unchecked { sys::SDL_LockSurface(self.raw) }
+    }
+
+    /// End a `lock`.
+    pub fn unlock(self) {
+        unchecked {
+            sys::SDL_UnlockSurface(self.raw);
+        }
+    }
+
+    /// The colour of a pixel, whatever the format.
+    pub fn read_pixel(self, x: i32, y: i32) -> Option<Color> {
+        let mut c = Color::rgba(0, 0, 0, 0);
+        let ok = unchecked { sys::SDL_ReadSurfacePixel(self.raw, x, y, &mut c.r as *u8, &mut c.g as *u8, &mut c.b as *u8, &mut c.a as *u8) };
+        if ok { Some(c) } else { None }
+    }
+
+    /// Set one pixel.
+    pub fn write_pixel(self, x: i32, y: i32, c: Color) -> bool {
+        unchecked { sys::SDL_WriteSurfacePixel(self.raw, x, y, c.r, c.g, c.b, c.a) }
+    }
+
+    /// Fill a rectangle, or the whole surface, with a colour.
+    pub fn fill(self, rect: Option<Rect>, c: Color) -> bool {
+        unchecked {
+            let pixel = sys::SDL_MapSurfaceRGBA(self.raw, c.r, c.g, c.b, c.a);
+            sys::SDL_FillSurfaceRect(self.raw, ptr_or_null(&rect) as *sys::SDL_Rect, pixel)
+        }
+    }
+
+    /// A copy in another pixel format.
+    pub fn convert(self, format: i32) -> Result<Surface, String> {
+        let raw = unchecked { sys::SDL_ConvertSurface(self.raw, format) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Surface { raw: raw }) }
+    }
+
+    /// Copy `src` of this surface (all of it for `None`) onto `dst` at `at`.
+    pub fn blit(self, src: Option<Rect>, dst: Surface, at: Point) -> bool {
+        let to = Rect::new(at.x, at.y, 0, 0);
+        unchecked { sys::SDL_BlitSurface(self.raw, ptr_or_null(&src) as *sys::SDL_Rect, dst.raw, &to as *Rect as *sys::SDL_Rect) }
+    }
+
+    /// Free the surface and its pixels.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroySurface(self.raw);
+        }
+    }
+}

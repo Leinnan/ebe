@@ -1,0 +1,1346 @@
+//! Reflection: descriptions of types that a program can read while it runs.
+//!
+//! `type_info::<T>()` returns the description of a type marked `#[reflect]`. The compiler
+//! writes each description once, as read-only data; nothing is built at run time, and a
+//! type nobody asks about costs nothing.
+//!
+//! A [TypeInfo] gives a type's name, its [Kind], size and alignment, its fields or
+//! variants, the types it is made from, its `///` comments and the attributes written on
+//! it. Values are reached through their descriptions: [of] gives a [Ref] to read one,
+//! [of_mut] a [Mut] to change one in place, and a [Value] owns a value whose type is known
+//! only by its description. A [Builder] puts a struct, a tuple, an array or an enum variant
+//! together from its parts. What cannot be done is an [Error].
+//!
+//! [core::json] and the `#[reflect]` struct form of [core::cli] are built on this package.
+
+/// What sort of type a `TypeInfo` describes.
+#[copy]
+pub enum Kind {
+    /// `bool`.
+    Bool,
+    /// A signed integer; `size` tells which.
+    Int,
+    /// An unsigned integer; `size` tells which.
+    Uint,
+    /// `f32` or `f64`; `size` tells which.
+    Float,
+    /// `char`.
+    Char,
+    /// A borrowed `str`.
+    Str,
+    /// `()`.
+    Unit,
+    /// A struct: see `fields`.
+    Struct,
+    /// A tuple: `fields` are named `_0`, `_1`, ..
+    Tuple,
+    /// An enum: see `variants`.
+    Enum,
+    /// `Option<T>`: an enum whose `args[0]` is `T`.
+    Option,
+    /// An owned `String`.
+    String,
+    /// `Vec<T>`: `args[0]` is `T`.
+    List,
+    /// `Map<K, V>`: `args[0]` is `K` and `args[1]` is `V`.
+    Map,
+    /// `[T; N]`: `args[0]` is `T` and `len` is `N`.
+    Array,
+    /// `[T]`: `args[0]` is `T`.
+    Slice,
+    /// `&T`: `args[0]` is `T`.
+    Ref,
+    /// `*T`. What it points at is not described.
+    Pointer,
+    /// A function or a closure: something with no parts to look at.
+    Opaque,
+}
+
+/// How a variant of an enum is written.
+#[copy]
+pub enum VariantKind {
+    /// `Name`
+    Unit,
+    /// `Name(A, B)`: the fields are named `0`, `1`, ..
+    Tuple,
+    /// `Name { a: A, b: B }`
+    Record,
+}
+
+/// One argument of an attribute: `"text"` or `3` (no key), `flag` (no value) or
+/// `key = "text"`. Numbers and booleans are kept as they are written.
+#[copy]
+pub struct Arg {
+    /// The name before `=`, or of a bare `flag`; empty for an argument without a key.
+    pub key: str,
+    /// The value: the text of a string, without its quotes and escapes, or a number or
+    /// boolean as written. Empty for a bare `flag`.
+    pub value: str,
+}
+
+/// An attribute written on a field or a variant of a `#[reflect]` type, such as
+/// `#[range(min = 0, max = 100)]`. The compiler gives it no meaning.
+#[copy]
+pub struct Attr {
+    /// The name of the attribute: `range` for `#[range(min = 0)]`.
+    pub name: str,
+    /// The arguments in parentheses, in the order written; empty without parentheses.
+    pub args: [Arg],
+}
+
+/// A field of a struct, a tuple or an enum variant.
+#[copy]
+pub struct Field {
+    /// The name of the field: `_0`, `_1`, .. in a tuple and `0`, `1`, .. in a tuple
+    /// variant.
+    pub name: str,
+    /// The description of the field's type.
+    pub ty: &TypeInfo,
+    /// Where the field starts, in bytes from the start of the value that holds it.
+    pub offset: usize,
+    /// Whether the field is declared `pub`.
+    pub is_pub: bool,
+    /// The `///` comment above the field; empty when there is none.
+    pub doc: str,
+    /// The attributes written on the field, such as `#[json(rename = "id")]`.
+    pub attrs: [Attr],
+}
+
+/// A variant of an enum. A value of the enum starts with a `u32` that is the position of its
+/// variant in `TypeInfo::variants`.
+#[copy]
+pub struct Variant {
+    /// The name of the variant, without the enum's: `Circle`.
+    pub name: str,
+    /// The number the variant casts to with `as`.
+    pub value: i64,
+    /// How the variant is written: without fields, with a tuple of them or with named ones.
+    pub kind: VariantKind,
+    /// The fields of the variant; empty for a unit variant.
+    pub fields: [Field],
+    /// The `///` comment above the variant; empty when there is none.
+    pub doc: str,
+    /// The attributes written on the variant.
+    pub attrs: [Attr],
+}
+
+/// Functions the compiler generated for one type. Each is the address of a function, or null
+/// when the type has no such operation.
+#[copy]
+struct Ops {
+    /// `fn(value: *u8)`: destroy the value in place. Null when there is nothing to do.
+    drop: *u8,
+    /// `fn(from: *u8, to: *u8)`: write a copy of `*from` to the uninitialised `*to`. Null
+    /// when the type cannot be cloned.
+    clone: *u8,
+    /// `fn(value: *u8, out: &mut String)`: what `{}` prints.
+    fmt: *u8,
+    /// `fn(to: *u8)`: write an empty `Vec<T>` to the uninitialised `*to`.
+    list_new: *u8,
+    /// `fn(list: *u8) -> usize`
+    list_len: *u8,
+    /// `fn(list: *u8) -> *u8`: the first element.
+    list_data: *u8,
+    /// `fn(list: *u8, item: *u8)`: move `*item` to the end of the list.
+    list_push: *u8,
+    /// `fn(to: *u8)`: write an empty `Map<K, V>` to the uninitialised `*to`.
+    map_new: *u8,
+    /// `fn(map: *u8) -> usize`
+    map_len: *u8,
+    /// `fn(map: *u8) -> Vec<RawEntry>`
+    map_entries: *u8,
+    /// `fn(map: *u8, key: *u8) -> *u8`: the value stored under `*key`, or null.
+    map_get: *u8,
+    /// `fn(map: *u8, key: *u8, value: *u8)`: move `*key` and `*value` into the map.
+    map_insert: *u8,
+}
+
+/// The description of a type.
+pub struct TypeInfo {
+    /// The type as `{}` and error messages name it: `Vec<Player>`.
+    pub name: str,
+    /// The same with every struct and enum named by its package: `Vec<game::Player>`.
+    pub path: str,
+    /// A number made from `path`. It is the same in every build, so it can go into a file.
+    pub id: u64,
+    /// What sort of type this is, which says which of the other fields mean something.
+    pub kind: Kind,
+    /// How many bytes a value of the type takes.
+    pub size: usize,
+    /// The alignment of the type in bytes: a value's address is a multiple of it.
+    pub align: usize,
+    /// The fields of a struct or a tuple.
+    pub fields: [Field],
+    /// The variants of an enum.
+    pub variants: [Variant],
+    /// The types this one is made from: the element of a `Vec`, an array, a slice or a
+    /// reference, the key and value of a `Map`, the type arguments of a struct or an enum.
+    pub args: [&TypeInfo],
+    /// The length of an array.
+    pub len: usize,
+    /// The `///` comment above the type; empty when there is none.
+    pub doc: str,
+    /// The attributes written on a `#[reflect]` type other than the compiler's own, such as
+    /// `#[about("...")]`.
+    pub attrs: [Attr],
+    ops: Ops,
+}
+
+// A description is made by the compiler and never changes.
+
+unchecked impl Send for TypeInfo {}
+
+unchecked impl Sync for TypeInfo {}
+
+impl TypeInfo {
+    /// Whether two descriptions are of the same type. Every type has exactly one
+    /// description, so this compares where they are.
+    pub fn is(&self, other: &TypeInfo) -> bool {
+        (self as *TypeInfo) == (other as *TypeInfo)
+    }
+
+    /// The attribute with this name written on the type, if it has one.
+    pub fn attr(&self, name: str) -> Option<Attr> {
+        find_attr(self.attrs, name)
+    }
+
+    /// The field of a struct or a tuple with this name, and its position.
+    pub fn field(&self, name: str) -> Option<usize> {
+        index_of_field(self.fields, name)
+    }
+
+    /// The variant of an enum with this name, and its position.
+    pub fn variant(&self, name: str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.variants.len() {
+            if self.variants[i].name == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // `==`, `{}` and hashing of a description are about which type it is. Followed field by
+    // field, a type that holds itself would never end.
+}
+
+impl Eq for TypeInfo {
+    fn eq(&self, other: &TypeInfo) -> bool {
+        self.is(other)
+    }
+}
+
+impl Hash for TypeInfo {
+    fn hash(&self, state: u64) -> u64 {
+        hash_of(&self.id, state)
+    }
+}
+
+impl Fmt for TypeInfo {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.path);
+    }
+}
+
+impl Field {
+    /// The attribute with this name, if the field has one.
+    pub fn attr(&self, name: str) -> Option<Attr> {
+        find_attr(self.attrs, name)
+    }
+}
+
+impl Variant {
+    /// The attribute with this name, if the variant has one.
+    pub fn attr(&self, name: str) -> Option<Attr> {
+        find_attr(self.attrs, name)
+    }
+}
+
+impl Attr {
+    /// The value written as `key = value`. For `#[name("text")]` the key is empty:
+    /// `attr.get("")`.
+    pub fn get(&self, key: str) -> Option<str> {
+        for arg in self.args {
+            if arg.key == key {
+                return Some(arg.value);
+            }
+        }
+        None
+    }
+
+    /// Whether `key` is among the arguments, with a value or as a bare name.
+    pub fn has(&self, key: str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+fn find_attr(attrs: [Attr], name: str) -> Option<Attr> {
+    for attr in attrs {
+        if attr.name == name {
+            return Some(attr);
+        }
+    }
+    None
+}
+
+fn index_of_field(fields: [Field], name: str) -> Option<usize> {
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].name == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// --- operations the compiler instantiates for the types it describes ---------------------------
+
+/// A key and its value inside a map, as addresses.
+#[copy]
+struct RawEntry {
+    key: *u8,
+    value: *u8,
+}
+
+unchecked fn op_drop<T>(value: *u8) {
+    (value as *T).read();
+}
+
+unchecked fn op_clone<T>(from: *u8, to: *u8) {
+    let source = &*(from as *T);
+    (to as *T).write(source.clone());
+}
+
+unchecked fn op_fmt<T>(value: *u8, out: &mut String) {
+    fmt_into(&*(value as *T), out);
+}
+
+unchecked fn op_list_new<T>(to: *u8) {
+    let empty: Vec<T> = Vec::new();
+    (to as *Vec<T>).write(empty);
+}
+
+unchecked fn op_list_len<T>(list: *u8) -> usize {
+    let list = &*(list as *Vec<T>);
+    list.len()
+}
+
+unchecked fn op_list_data<T>(list: *u8) -> *u8 {
+    let list = &*(list as *Vec<T>);
+    list.as_ptr() as *u8
+}
+
+unchecked fn op_list_push<T>(list: *u8, item: *u8) {
+    let list = &mut *(list as *Vec<T>);
+    list.push((item as *T).read());
+}
+
+unchecked fn op_map_new<K, V>(to: *u8) {
+    let empty: Map<K, V> = Map::new();
+    (to as *Map<K, V>).write(empty);
+}
+
+unchecked fn op_map_len<K, V>(map: *u8) -> usize {
+    let map = &*(map as *Map<K, V>);
+    map.len()
+}
+
+unchecked fn op_map_entries<K, V>(map: *u8) -> Vec<RawEntry> {
+    let map = &*(map as *Map<K, V>);
+    let mut out: Vec<RawEntry> = Vec::new();
+    for (key, value) in map.iter() {
+        out.push(RawEntry { key: key as *K as *u8, value: value as *V as *u8 });
+    }
+    out
+}
+
+unchecked fn op_map_get<K, V>(map: *u8, key: *u8) -> *u8 {
+    let map = &*(map as *Map<K, V>);
+    match map.get(&*(key as *K)) {
+        Some(value) => value as *V as *u8,
+        None => null(),
+    }
+}
+
+unchecked fn op_map_insert<K, V>(map: *u8, key: *u8, value: *u8) {
+    let map = &mut *(map as *Map<K, V>);
+    map.insert((key as *K).read(), (value as *V).read());
+}
+
+// --- raw memory --------------------------------------------------------------------------------
+
+extern "C" {
+    fn malloc(size: usize) -> *u8;
+    fn free(ptr: *u8);
+    fn memcpy(dst: *u8, src: *u8, n: usize) -> *u8;
+    fn memset(dst: *u8, byte: i32, n: usize) -> *u8;
+}
+
+/// Room for one value of the described type, all zero. Never null, so that a type without
+/// any bytes still has an address.
+unchecked fn room_for(info: &TypeInfo) -> *u8 {
+    let mut bytes = info.size;
+    if bytes == 0 {
+        bytes = 1;
+    }
+    let ptr = malloc(bytes);
+    if ptr.is_null() {
+        panic("out of memory");
+    }
+    memset(ptr, 0, bytes);
+    ptr
+}
+
+/// Destroy the value at `ptr`, leaving its bytes behind.
+unchecked fn drop_in_place(ptr: *u8, info: &TypeInfo) {
+    if !info.ops.drop.is_null() {
+        let run = info.ops.drop as fn(*u8);
+        run(ptr);
+    }
+}
+
+unchecked fn read_signed(ptr: *u8, size: usize) -> i64 {
+    if size == 1 {
+        return *(ptr as *i8) as i64;
+    }
+    if size == 2 {
+        return *(ptr as *i16) as i64;
+    }
+    if size == 4 {
+        return *(ptr as *i32) as i64;
+    }
+    *(ptr as *i64)
+}
+
+unchecked fn read_unsigned(ptr: *u8, size: usize) -> u64 {
+    if size == 1 {
+        return *ptr as u64;
+    }
+    if size == 2 {
+        return *(ptr as *u16) as u64;
+    }
+    if size == 4 {
+        return *(ptr as *u32) as u64;
+    }
+    *(ptr as *u64)
+}
+
+/// Write the low `size` bytes of `bits`.
+unchecked fn write_bits(ptr: *u8, size: usize, bits: u64) {
+    if size == 1 {
+        (ptr as *u8).write(bits as u8);
+    } else if size == 2 {
+        (ptr as *u16).write(bits as u16);
+    } else if size == 4 {
+        (ptr as *u32).write(bits as u32);
+    } else {
+        (ptr as *u64).write(bits);
+    }
+}
+
+/// Whether a signed integer of `size` bytes can hold `value`.
+fn fits_signed(value: i64, size: usize) -> bool {
+    if size >= 8 {
+        return true;
+    }
+    let limit = (1 as i64) << ((size * 8 - 1) as i64);
+    value >= 0 - limit && value < limit
+}
+
+/// Whether an unsigned integer of `size` bytes can hold `value`.
+fn fits_unsigned(value: u64, size: usize) -> bool {
+    if size >= 8 {
+        return true;
+    }
+    value < (1 as u64) << ((size * 8) as u64)
+}
+
+// --- errors ------------------------------------------------------------------------------------
+
+/// Why a value could not be read, changed or built through its description.
+pub enum Error {
+    /// A value of one type was given where another is needed.
+    Mismatch { expected: str, found: str },
+    /// The type has no such operation: pushing to something that is not a list, say.
+    Unsupported { ty: str, operation: str },
+    /// A number that the type cannot hold.
+    OutOfRange { ty: str },
+    /// `finish` was called before every field had a value.
+    MissingField { ty: str, field: str },
+    /// [Builder::set] or [Builder::set_named] was given a field the type does not have.
+    UnknownField { ty: str, field: String },
+    /// [Builder::variant] was given the name of a variant the enum does not have.
+    UnknownVariant { ty: str, variant: String },
+    /// A value of the type cannot be made from its parts: a `str` or a reference borrows
+    /// from something else, and a pointer or a function has no parts.
+    CannotBuild { ty: str },
+}
+
+impl Error {
+    /// The error as a sentence.
+    pub fn message(&self) -> String {
+        match self {
+            Error::Mismatch { expected, found } => format("expected a `{}`, found a `{}`", expected, found),
+            Error::Unsupported { ty, operation } => format("cannot {} a `{}`", operation, ty),
+            Error::OutOfRange { ty } => format("the number does not fit in a `{}`", ty),
+            Error::MissingField { ty, field } => format("field `{}` of `{}` has no value", field, ty),
+            Error::UnknownField { ty, field } => format("`{}` has no field `{}`", ty, field),
+            Error::UnknownVariant { ty, variant } => format("`{}` has no variant `{}`", ty, variant),
+            Error::CannotBuild { ty } => format("a `{}` cannot be built from its parts", ty),
+        }
+    }
+}
+
+// --- reading -----------------------------------------------------------------------------------
+
+/// A value of any described type, borrowed: where it is and what it is. Like a reference, it
+/// is only good while the value it was made from is alive and is not moved.
+#[copy]
+pub struct Ref {
+    ptr: *u8,
+    info: &TypeInfo,
+}
+
+/// A key of a map and the value stored under it.
+#[copy]
+pub struct Entry {
+    /// The key, borrowed from the map.
+    pub key: Ref,
+    /// The value stored under the key, borrowed from the map.
+    pub value: Ref,
+}
+
+/// Look at a value through its description.
+pub fn of<T>(value: &T) -> Ref {
+    Ref { ptr: unchecked { value as *T as *u8 }, info: type_info::<T>() }
+}
+
+/// The fields a value has now: those of a struct or a tuple, or of the variant an enum
+/// holds.
+unchecked fn fields_at(ptr: *u8, info: &TypeInfo) -> [Field] {
+    match info.kind {
+        Kind::Enum | Kind::Option => info.variants[*(ptr as *u32) as usize].fields,
+        _ => info.fields,
+    }
+}
+
+/// How many elements a list, an array or a slice has.
+unchecked fn count_at(ptr: *u8, info: &TypeInfo) -> usize {
+    match info.kind {
+        Kind::List => {
+            let len = info.ops.list_len as fn(*u8) -> usize;
+            len(ptr)
+        }
+        Kind::Array => info.len,
+        Kind::Slice => *((ptr as *usize).add(1)),
+        Kind::Map => {
+            let len = info.ops.map_len as fn(*u8) -> usize;
+            len(ptr)
+        }
+        _ => 0,
+    }
+}
+
+/// Where element `index` of a list, an array or a slice is. Panics when there is none.
+unchecked fn element_at(ptr: *u8, info: &TypeInfo, index: usize) -> *u8 {
+    let count = count_at(ptr, info);
+    let first = match info.kind {
+        Kind::List => {
+            let data = info.ops.list_data as fn(*u8) -> *u8;
+            data(ptr)
+        }
+        Kind::Array => ptr,
+        Kind::Slice => *(ptr as **u8),
+        _ => panic("a `{}` has no elements", info.name),
+    };
+    if index >= count {
+        panic("index {} out of bounds (length {})", index, count);
+    }
+    first.add(index * info.args[0].size)
+}
+
+impl Ref {
+    /// The description of the value's type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// What sort of type the value has: `info().kind`.
+    pub fn kind(&self) -> Kind {
+        self.info.kind
+    }
+
+    /// The value as a `T`, when that is its type.
+    pub fn downcast<T>(&self) -> Option<&T> {
+        if self.info.is(type_info::<T>()) {
+            unchecked { Some(&*(self.ptr as *T)) }
+        } else {
+            None
+        }
+    }
+
+    /// An integer of any width, when an `i64` can hold it.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.info.kind {
+            Kind::Int => unchecked { Some(read_signed(self.ptr, self.info.size)) },
+            Kind::Uint => {
+                let value = unchecked { read_unsigned(self.ptr, self.info.size) };
+                if value > i64::MAX as u64 {
+                    None
+                } else {
+                    Some(value as i64)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// An integer of any width, when a `u64` can hold it.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.info.kind {
+            Kind::Uint => unchecked { Some(read_unsigned(self.ptr, self.info.size)) },
+            Kind::Int => {
+                let value = unchecked { read_signed(self.ptr, self.info.size) };
+                if value < 0 {
+                    None
+                } else {
+                    Some(value as u64)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// An `f32` or an `f64`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self.info.kind {
+            Kind::Float => unchecked {
+                if self.info.size == 4 {
+                    Some(*(self.ptr as *f32) as f64)
+                } else {
+                    Some(*(self.ptr as *f64))
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of a `bool`.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.info.kind {
+            Kind::Bool => unchecked { Some(*(self.ptr as *bool)) },
+            _ => None,
+        }
+    }
+
+    /// The value of a `char`.
+    pub fn as_char(&self) -> Option<char> {
+        match self.info.kind {
+            Kind::Char => unchecked { Some(*(self.ptr as *char)) },
+            _ => None,
+        }
+    }
+
+    /// The text of a `str` or a `String`.
+    pub fn as_str(&self) -> Option<str> {
+        match self.info.kind {
+            Kind::Str => unchecked { Some(*(self.ptr as *str)) },
+            Kind::String => unchecked {
+                let text = &*(self.ptr as *String);
+                Some(text.as_str())
+            },
+            _ => None,
+        }
+    }
+
+    /// The address a raw pointer holds.
+    pub fn as_address(&self) -> Option<usize> {
+        match self.info.kind {
+            Kind::Pointer => unchecked { Some(*(self.ptr as *usize)) },
+            _ => None,
+        }
+    }
+
+    /// The fields the value has now: those of a struct or a tuple, or of the variant an
+    /// enum holds. Empty for everything else.
+    pub fn fields(&self) -> [Field] {
+        unchecked { fields_at(self.ptr, self.info) }
+    }
+
+    /// The field at a position in `fields()`. Panics when there is none.
+    pub fn field_at(&self, index: usize) -> Ref {
+        let field = self.fields()[index];
+        Ref { ptr: unchecked { self.ptr.add(field.offset) }, info: field.ty }
+    }
+
+    /// The field with this name.
+    pub fn field(&self, name: str) -> Option<Ref> {
+        match index_of_field(self.fields(), name) {
+            Some(index) => Some(self.field_at(index)),
+            None => None,
+        }
+    }
+
+    /// The variant an enum holds.
+    pub fn variant(&self) -> Option<Variant> {
+        match self.info.kind {
+            Kind::Enum | Kind::Option => unchecked {
+                Some(self.info.variants[*(self.ptr as *u32) as usize])
+            },
+            _ => None,
+        }
+    }
+
+    /// What an `Option` holds, when it holds something.
+    pub fn some(&self) -> Option<Ref> {
+        match self.info.kind {
+            Kind::Option => {
+                if self.fields().len() == 1 {
+                    Some(self.field_at(0))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// How many elements a list, an array or a slice has, or entries a map.
+    pub fn len(&self) -> usize {
+        unchecked { count_at(self.ptr, self.info) }
+    }
+
+    /// An element of a list, an array or a slice. Panics when there is none.
+    pub fn at(&self, index: usize) -> Ref {
+        Ref { ptr: unchecked { element_at(self.ptr, self.info, index) }, info: self.info.args[0] }
+    }
+
+    /// The entries of a map, in no particular order.
+    pub fn entries(&self) -> Vec<Entry> {
+        let mut out: Vec<Entry> = Vec::new();
+        match self.info.kind {
+            Kind::Map => unchecked {
+                let list = self.info.ops.map_entries as fn(*u8) -> Vec<RawEntry>;
+                let raw = list(self.ptr);
+                for entry in raw {
+                    let key = Ref { ptr: entry.key, info: self.info.args[0] };
+                    let value = Ref { ptr: entry.value, info: self.info.args[1] };
+                    out.push(Entry { key, value });
+                }
+            },
+            _ => {}
+        }
+        out
+    }
+
+    /// The value a map stores under `key`.
+    pub fn get(&self, key: Ref) -> Option<Ref> {
+        match self.info.kind {
+            Kind::Map => {
+                if !key.info.is(self.info.args[0]) {
+                    return None;
+                }
+                unchecked {
+                    let find = self.info.ops.map_get as fn(*u8, *u8) -> *u8;
+                    let found = find(self.ptr, key.ptr);
+                    if found.is_null() {
+                        None
+                    } else {
+                        Some(Ref { ptr: found, info: self.info.args[1] })
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What a reference refers to; any other value as it is.
+    pub fn deref(&self) -> Ref {
+        match self.info.kind {
+            Kind::Ref => Ref { ptr: unchecked { *(self.ptr as **u8) }, info: self.info.args[0] },
+            _ => *self,
+        }
+    }
+
+    /// A copy of the value, when its type can be cloned.
+    pub fn to_value(&self) -> Option<Value> {
+        if self.info.ops.clone.is_null() {
+            return None;
+        }
+        unchecked {
+            let room = room_for(self.info);
+            let copy = self.info.ops.clone as fn(*u8, *u8);
+            copy(self.ptr, room);
+            Some(Value { ptr: room, info: self.info })
+        }
+    }
+}
+
+impl Fmt for Ref {
+    /// What `{}` prints for the value.
+    fn fmt(&self, out: &mut String) {
+        if self.info.ops.fmt.is_null() {
+            out.push_str("?");
+            return;
+        }
+        unchecked {
+            let print = self.info.ops.fmt as fn(*u8, &mut String);
+            print(self.ptr, out);
+        }
+    }
+}
+
+// --- changing in place -------------------------------------------------------------------------
+
+/// A value of any described type, borrowed for writing.
+#[copy]
+pub struct Mut {
+    ptr: *u8,
+    info: &TypeInfo,
+}
+
+/// Look at a value through its description, to change it.
+pub fn of_mut<T>(value: &mut T) -> Mut {
+    Mut { ptr: unchecked { value as *T as *u8 }, info: type_info::<T>() }
+}
+
+/// Move the value out of its box into `to`, which holds nothing.
+unchecked fn move_into(value: Value, to: *u8) {
+    memcpy(to, value.ptr, value.info.size);
+    free(value.ptr);
+    forget(value);
+}
+
+fn mismatch(expected: &TypeInfo, found: &TypeInfo) -> Error {
+    Error::Mismatch { expected: expected.name, found: found.name }
+}
+
+impl Mut {
+    /// The description of the value's type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// What sort of type the value has: `info().kind`.
+    pub fn kind(&self) -> Kind {
+        self.info.kind
+    }
+
+    /// The same value, for reading.
+    pub fn as_ref(&self) -> Ref {
+        Ref { ptr: self.ptr, info: self.info }
+    }
+
+    /// The value as a `T`, when that is its type.
+    pub fn downcast<T>(&self) -> Option<&mut T> {
+        if self.info.is(type_info::<T>()) {
+            unchecked { Some(&mut *(self.ptr as *T)) }
+        } else {
+            None
+        }
+    }
+
+    /// The field at a position in `as_ref().fields()`. Panics when there is none.
+    pub fn field_at(&self, index: usize) -> Mut {
+        let field = self.as_ref().fields()[index];
+        Mut { ptr: unchecked { self.ptr.add(field.offset) }, info: field.ty }
+    }
+
+    /// The field with this name.
+    pub fn field(&self, name: str) -> Option<Mut> {
+        match index_of_field(self.as_ref().fields(), name) {
+            Some(index) => Some(self.field_at(index)),
+            None => None,
+        }
+    }
+
+    /// What an `Option` holds, when it holds something.
+    pub fn some(&self) -> Option<Mut> {
+        match self.as_ref().some() {
+            Some(inner) => Some(Mut { ptr: inner.ptr, info: inner.info }),
+            None => None,
+        }
+    }
+
+    /// An element of a list, an array or a `[mut T]`. Panics when there is none.
+    pub fn at(&self, index: usize) -> Mut {
+        Mut { ptr: unchecked { element_at(self.ptr, self.info, index) }, info: self.info.args[0] }
+    }
+
+    /// The value a map stores under `key`.
+    pub fn get(&self, key: Ref) -> Option<Mut> {
+        match self.as_ref().get(key) {
+            Some(found) => Some(Mut { ptr: found.ptr, info: found.info }),
+            None => None,
+        }
+    }
+
+    /// Store an integer in an integer of any width.
+    pub fn set_i64(&self, value: i64) -> Result<(), Error> {
+        let size = self.info.size;
+        match self.info.kind {
+            Kind::Int => {
+                if !fits_signed(value, size) {
+                    return Err(Error::OutOfRange { ty: self.info.name });
+                }
+            }
+            Kind::Uint => {
+                if value < 0 || !fits_unsigned(value as u64, size) {
+                    return Err(Error::OutOfRange { ty: self.info.name });
+                }
+            }
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "i64" }),
+        }
+        unchecked {
+            write_bits(self.ptr, size, value as u64);
+        }
+        Ok(())
+    }
+
+    /// Store an integer in an integer of any width.
+    pub fn set_u64(&self, value: u64) -> Result<(), Error> {
+        let size = self.info.size;
+        match self.info.kind {
+            Kind::Uint => {
+                if !fits_unsigned(value, size) {
+                    return Err(Error::OutOfRange { ty: self.info.name });
+                }
+            }
+            Kind::Int => {
+                if value > i64::MAX as u64 || !fits_signed(value as i64, size) {
+                    return Err(Error::OutOfRange { ty: self.info.name });
+                }
+            }
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "u64" }),
+        }
+        unchecked {
+            write_bits(self.ptr, size, value);
+        }
+        Ok(())
+    }
+
+    /// Store a number in an `f32` or an `f64`.
+    pub fn set_f64(&self, value: f64) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::Float => unchecked {
+                if self.info.size == 4 {
+                    (self.ptr as *f32).write(value as f32);
+                } else {
+                    (self.ptr as *f64).write(value);
+                }
+            },
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "f64" }),
+        }
+        Ok(())
+    }
+
+    /// Replace a `bool`. [Error::Mismatch] for a value of any other type.
+    pub fn set_bool(&self, value: bool) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::Bool => unchecked {
+                (self.ptr as *bool).write(value);
+            },
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "bool" }),
+        }
+        Ok(())
+    }
+
+    /// Replace a `char`. [Error::Mismatch] for a value of any other type.
+    pub fn set_char(&self, value: char) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::Char => unchecked {
+                (self.ptr as *char).write(value);
+            },
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "char" }),
+        }
+        Ok(())
+    }
+
+    /// Replace the text of a `String`.
+    pub fn set_str(&self, value: str) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::String => unchecked {
+                let text = &mut *(self.ptr as *String);
+                *text = String::from(value);
+            },
+            _ => return Err(Error::Mismatch { expected: self.info.name, found: "str" }),
+        }
+        Ok(())
+    }
+
+    /// Replace the value with another of the same type. The old value is destroyed.
+    pub fn set(&self, value: Value) -> Result<(), Error> {
+        if !value.info.is(self.info) {
+            return Err(mismatch(self.info, value.info));
+        }
+        unchecked {
+            drop_in_place(self.ptr, self.info);
+            move_into(value, self.ptr);
+        }
+        Ok(())
+    }
+
+    /// Add an element to the end of a list.
+    pub fn push(&self, value: Value) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::List => {}
+            _ => return Err(Error::Unsupported { ty: self.info.name, operation: "push to" }),
+        }
+        if !value.info.is(self.info.args[0]) {
+            return Err(mismatch(self.info.args[0], value.info));
+        }
+        unchecked {
+            let push = self.info.ops.list_push as fn(*u8, *u8);
+            push(self.ptr, value.ptr);
+            free(value.ptr);
+            forget(value);
+        }
+        Ok(())
+    }
+
+    /// Store a value under a key of a map, replacing what was there.
+    pub fn insert(&self, key: Value, value: Value) -> Result<(), Error> {
+        match self.info.kind {
+            Kind::Map => {}
+            _ => return Err(Error::Unsupported { ty: self.info.name, operation: "insert into" }),
+        }
+        if !key.info.is(self.info.args[0]) {
+            return Err(mismatch(self.info.args[0], key.info));
+        }
+        if !value.info.is(self.info.args[1]) {
+            return Err(mismatch(self.info.args[1], value.info));
+        }
+        unchecked {
+            let insert = self.info.ops.map_insert as fn(*u8, *u8, *u8);
+            insert(self.ptr, key.ptr, value.ptr);
+            free(key.ptr);
+            free(value.ptr);
+            forget(key);
+            forget(value);
+        }
+        Ok(())
+    }
+}
+
+// --- owning and building -----------------------------------------------------------------------
+
+/// A value of any described type, owned: it lives in a box of its own and is destroyed with
+/// it.
+pub struct Value {
+    ptr: *u8,
+    info: &TypeInfo,
+}
+
+impl Value {
+    /// Box a value.
+    pub fn of<T>(value: T) -> Value {
+        let info = type_info::<T>();
+        unchecked {
+            let room = room_for(info);
+            (room as *T).write(value);
+            Value { ptr: room, info }
+        }
+    }
+
+    /// The value itself, when `T` is its type. Otherwise the box comes back untouched.
+    pub fn take<T>(self) -> Result<T, Value> {
+        if !self.info.is(type_info::<T>()) {
+            return Err(self);
+        }
+        unchecked {
+            let value = (self.ptr as *T).read();
+            free(self.ptr);
+            forget(self);
+            Ok(value)
+        }
+    }
+
+    /// The description of the value's type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// The value, borrowed for reading.
+    pub fn as_ref(&self) -> Ref {
+        Ref { ptr: self.ptr, info: self.info }
+    }
+
+    /// The value, borrowed for writing.
+    pub fn as_mut(&mut self) -> Mut {
+        Mut { ptr: self.ptr, info: self.info }
+    }
+
+    /// An integer of the described type.
+    pub fn from_i64(info: &TypeInfo, value: i64) -> Result<Value, Error> {
+        let mut out = Value { ptr: unchecked { room_for(info) }, info };
+        out.as_mut().set_i64(value)?;
+        Ok(out)
+    }
+
+    /// An integer of the described type.
+    pub fn from_u64(info: &TypeInfo, value: u64) -> Result<Value, Error> {
+        let mut out = Value { ptr: unchecked { room_for(info) }, info };
+        out.as_mut().set_u64(value)?;
+        Ok(out)
+    }
+
+    /// An `f32` or an `f64`.
+    pub fn from_f64(info: &TypeInfo, value: f64) -> Result<Value, Error> {
+        let mut out = Value { ptr: unchecked { room_for(info) }, info };
+        out.as_mut().set_f64(value)?;
+        Ok(out)
+    }
+
+    /// A `bool` of the described type. [Error::Mismatch] when it is not `bool`.
+    pub fn from_bool(info: &TypeInfo, value: bool) -> Result<Value, Error> {
+        let mut out = Value { ptr: unchecked { room_for(info) }, info };
+        out.as_mut().set_bool(value)?;
+        Ok(out)
+    }
+
+    /// A `char` of the described type. [Error::Mismatch] when it is not `char`.
+    pub fn from_char(info: &TypeInfo, value: char) -> Result<Value, Error> {
+        let mut out = Value { ptr: unchecked { room_for(info) }, info };
+        out.as_mut().set_char(value)?;
+        Ok(out)
+    }
+
+    /// A `String` with this text. A `str` cannot be built: it borrows its text.
+    pub fn from_str(info: &TypeInfo, value: str) -> Result<Value, Error> {
+        match info.kind {
+            Kind::String => Ok(Value::of(String::from(value))),
+            Kind::Str => Err(Error::CannotBuild { ty: info.name }),
+            _ => Err(Error::Mismatch { expected: info.name, found: "str" }),
+        }
+    }
+
+    /// The unit value `()`.
+    pub fn unit(info: &TypeInfo) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Unit => Ok(Value { ptr: unchecked { room_for(info) }, info }),
+            _ => Err(Error::Mismatch { expected: info.name, found: "()" }),
+        }
+    }
+
+    /// An empty list of the described type, to `push` to.
+    pub fn list(info: &TypeInfo) -> Result<Value, Error> {
+        match info.kind {
+            Kind::List => unchecked {
+                let room = room_for(info);
+                let new = info.ops.list_new as fn(*u8);
+                new(room);
+                Ok(Value { ptr: room, info })
+            },
+            _ => Err(Error::Unsupported { ty: info.name, operation: "make an empty list of" }),
+        }
+    }
+
+    /// An empty map of the described type, to `insert` into.
+    pub fn map(info: &TypeInfo) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Map => unchecked {
+                let room = room_for(info);
+                let new = info.ops.map_new as fn(*u8);
+                new(room);
+                Ok(Value { ptr: room, info })
+            },
+            _ => Err(Error::Unsupported { ty: info.name, operation: "make an empty map of" }),
+        }
+    }
+
+    /// `None` of the described `Option`.
+    pub fn none(info: &TypeInfo) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Option => Builder::variant(info, "None")?.finish(),
+            _ => Err(Error::Mismatch { expected: info.name, found: "None" }),
+        }
+    }
+
+    /// `Some(inner)` of the described `Option`.
+    pub fn some(info: &TypeInfo, inner: Value) -> Result<Value, Error> {
+        match info.kind {
+            Kind::Option => {
+                let mut builder = Builder::variant(info, "Some")?;
+                builder.set(0, inner)?;
+                builder.finish()
+            }
+            _ => Err(Error::Mismatch { expected: info.name, found: "Some" }),
+        }
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        unchecked {
+            drop_in_place(self.ptr, self.info);
+            free(self.ptr);
+        }
+    }
+}
+
+impl Fmt for Value {
+    fn fmt(&self, out: &mut String) {
+        self.as_ref().fmt(out);
+    }
+}
+
+/// A struct, a tuple, an array or a variant of an enum that is being put together from its
+/// parts. Parts can be given in any order; `finish` hands out the value once all are there.
+/// A builder that is dropped destroys the parts it was given.
+pub struct Builder {
+    ptr: *u8,
+    info: &TypeInfo,
+    /// The variant being built, for an enum.
+    variant: usize,
+    fields: [Field],
+    /// Which parts have a value.
+    given: Vec<bool>,
+}
+
+impl Builder {
+    fn start(info: &TypeInfo, variant: usize, fields: [Field], parts: usize) -> Builder {
+        let mut given: Vec<bool> = Vec::with_capacity(parts);
+        let mut i = 0;
+        while i < parts {
+            given.push(false);
+            i += 1;
+        }
+        Builder { ptr: unchecked { room_for(info) }, info, variant, fields, given }
+    }
+
+    /// Start a struct, a tuple or an array.
+    pub fn new(info: &TypeInfo) -> Result<Builder, Error> {
+        match info.kind {
+            Kind::Struct | Kind::Tuple => Ok(Builder::start(info, 0, info.fields, info.fields.len())),
+            Kind::Array => Ok(Builder::start(info, 0, info.fields, info.len)),
+            Kind::Enum | Kind::Option => {
+                Err(Error::Unsupported { ty: info.name, operation: "build without naming a variant of" })
+            }
+            _ => Err(Error::CannotBuild { ty: info.name }),
+        }
+    }
+
+    /// Start a variant of an enum.
+    pub fn variant(info: &TypeInfo, name: str) -> Result<Builder, Error> {
+        match info.kind {
+            Kind::Enum | Kind::Option => {}
+            _ => return Err(Error::Unsupported { ty: info.name, operation: "build a variant of" }),
+        }
+        match info.variant(name) {
+            Some(index) => {
+                let fields = info.variants[index].fields;
+                Ok(Builder::start(info, index, fields, fields.len()))
+            }
+            None => Err(Error::UnknownVariant { ty: info.name, variant: String::from(name) }),
+        }
+    }
+
+    /// The description of the value being built.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// The fields to give values to. Empty for an array, whose parts are its elements.
+    pub fn fields(&self) -> [Field] {
+        self.fields
+    }
+
+    /// How many parts the value has.
+    pub fn len(&self) -> usize {
+        self.given.len()
+    }
+
+    /// The type part `index` must have.
+    pub fn info_of(&self, index: usize) -> &TypeInfo {
+        match self.info.kind {
+            Kind::Array => self.info.args[0],
+            _ => self.fields[index].ty,
+        }
+    }
+
+    fn offset_of(&self, index: usize) -> usize {
+        match self.info.kind {
+            Kind::Array => index * self.info.args[0].size,
+            _ => self.fields[index].offset,
+        }
+    }
+
+    /// Whether part `index` has been given its value.
+    pub fn is_set(&self, index: usize) -> bool {
+        self.given[index]
+    }
+
+    /// Give part `index` its value. A value it already had is destroyed.
+    pub fn set(&mut self, index: usize, value: Value) -> Result<(), Error> {
+        if index >= self.given.len() {
+            return Err(Error::UnknownField { ty: self.info.name, field: format("{}", index) });
+        }
+        let expected = self.info_of(index);
+        if !value.info.is(expected) {
+            return Err(mismatch(expected, value.info));
+        }
+        unchecked {
+            let to = self.ptr.add(self.offset_of(index));
+            if self.given[index] {
+                drop_in_place(to, expected);
+            }
+            move_into(value, to);
+        }
+        self.given.as_mut_slice()[index] = true;
+        Ok(())
+    }
+
+    /// Give the field with this name its value.
+    pub fn set_named(&mut self, name: str, value: Value) -> Result<(), Error> {
+        match index_of_field(self.fields, name) {
+            Some(index) => self.set(index, value),
+            None => Err(Error::UnknownField { ty: self.info.name, field: String::from(name) }),
+        }
+    }
+
+    /// The finished value. Fails when a part is still missing.
+    pub fn finish(self) -> Result<Value, Error> {
+        let mut i = 0;
+        while i < self.given.len() {
+            if !self.given[i] {
+                let field = match self.info.kind {
+                    Kind::Array => "an element",
+                    _ => self.fields[i].name,
+                };
+                return Err(Error::MissingField { ty: self.info.name, field });
+            }
+            i += 1;
+        }
+        match self.info.kind {
+            Kind::Enum | Kind::Option => unchecked {
+                (self.ptr as *u32).write(self.variant as u32);
+            },
+            _ => {}
+        }
+        let value = Value { ptr: self.ptr, info: self.info };
+        // the parts now belong to the value
+        let mut spent = self;
+        spent.ptr = null();
+        Ok(value)
+    }
+}
+
+impl Drop for Builder {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        unchecked {
+            let mut i = 0;
+            while i < self.given.len() {
+                if self.given[i] {
+                    drop_in_place(self.ptr.add(self.offset_of(i)), self.info_of(i));
+                }
+                i += 1;
+            }
+            free(self.ptr);
+        }
+    }
+}

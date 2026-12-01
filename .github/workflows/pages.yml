@@ -1,0 +1,161 @@
+name: Deploy Website & Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "assets/**"
+      - "core/**"
+      - "vendor/**"
+      - "crates/**"
+      - "skills/**"
+      - "editors/vscode/syntaxes/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "assets/**"
+      - "core/**"
+      - "vendor/**"
+      - "crates/**"
+      - "skills/**"
+      - "editors/vscode/syntaxes/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+env:
+  ASTRO_TELEMETRY_DISABLED: "1"
+  CARGO_TERM_COLOR: always
+  # Where the site is served: the custom domain set in the repository's Pages settings, at
+  # its root, so the site also serves robots.txt, llms.txt and .well-known/ there. The
+  # repository variables EBE_SITE_URL and EBE_SITE_BASE override them (`/ebe` for a project
+  # page without a domain).
+  EBE_SITE_URL: ${{ vars.EBE_SITE_URL || 'https://ebe.mevlyshkin.com' }}
+  EBE_SITE_BASE: ${{ vars.EBE_SITE_BASE || '/' }}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  # What `#[cfg(..)]` keeps differs by system, so the libraries are described on each one;
+  # the build merges the descriptions (`ebe doc --merge`) and marks what only some have.
+  describe:
+    name: Describe the libraries (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the compiler
+        run: cargo build --locked --release -p ebe
+      - name: Describe core and the vendored packages
+        shell: bash
+        working-directory: site/api-workspace
+        run: |
+          ebe="$GITHUB_WORKSPACE/target/release/ebe"
+          "$ebe" doc --libraries --format raw --deny-warnings --out "$RUNNER_TEMP/raw"
+          "$ebe" daemon stop --all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: api-raw-${{ runner.os }}
+          path: ${{ runner.temp }}/raw/docs.json
+          retention-days: 3
+      # The Linux compiler merges the descriptions; the build needs no Rust of its own.
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebe-linux
+          path: target/release/ebe
+          retention-days: 3
+
+  build:
+    needs: describe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install dependencies
+        working-directory: site
+        run: npm ci
+      - name: Test the site's scripts (search ranking, links)
+        working-directory: site
+        run: npm test
+      - name: Merge the descriptions into the API reference's data
+        working-directory: site
+        run: |
+          chmod +x "$RUNNER_TEMP/artifacts/ebe-linux/ebe"
+          export EBE_BIN="$RUNNER_TEMP/artifacts/ebe-linux/ebe"
+          export EBE_API_RAW="$RUNNER_TEMP/artifacts/api-raw-Linux/docs.json:$RUNNER_TEMP/artifacts/api-raw-macOS/docs.json:$RUNNER_TEMP/artifacts/api-raw-Windows/docs.json"
+          npm run api
+      - name: Build the site and its offline Pagefind search index
+        working-directory: site
+        run: npm run build
+      - name: Audit privacy (zero external requests), links and agent files
+        working-directory: site
+        run: npm run audit
+      # Pull requests get the artifact too, to download and look at; only pushes deploy it.
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # What programs read is there once deployed: dot-directories and plain-text files are the
+  # easiest to lose in packaging.
+  check:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: The agent files are served
+        env:
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+        run: |
+          url="${PAGE_URL%/}"
+          curl -fsS "$url/llms.txt" | head -n 1 | grep -q '^# Ebe'
+          curl -fsS "$url/llms-full.txt" > /dev/null
+          curl -fsS "$url/api/llms.txt" > /dev/null
+          curl -fsS "$url/api/core/struct.Vec.md" | head -n 1 | grep -q 'core::Vec'
+          curl -fsS "$url/api/data/manifest.json" | grep -q '"schema"'
+          if [ "$EBE_SITE_BASE" = "/" ]; then
+            curl -fsS "$url/robots.txt" | grep -q '^Content-Signal:'
+            curl -fsS "$url/.well-known/agent-skills/index.json" | grep -q '"skills"'
+          fi

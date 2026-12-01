@@ -1,0 +1,35 @@
+// Tests of C strings and descriptors.
+
+#[test]
+fn c_strings_cannot_hold_a_zero_byte() {
+    assert(cstring("a\0b").is_none());
+    assert_eq(cstring("ab").map(|s: String| s.len()), Some(3));
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn pipe(ends: *i32) -> i32;
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn descriptors_of_the_system() {
+    let mut ends: [i32; 2] = [0; 2];
+    unchecked {
+        pipe(ends.as_mut_slice().ptr());
+    }
+    let reader = Fd::from_raw(ends[0]);
+    let writer = Fd::from_raw(ends[1]);
+    reader.set_nonblocking(true).unwrap();
+    assert(reader.is_nonblocking());
+    let mut room: [u8; 8] = [0; 8];
+    assert(reader.read(room.as_mut_slice()) == Err(EAGAIN));
+    writer.write_all("hello".bytes()).unwrap();
+    let copy = reader.try_clone().unwrap();
+    assert_ne(copy.raw(), reader.raw());
+    assert_eq(copy.read(room.as_mut_slice()), Ok(5));
+    reader.set_nonblocking(false).unwrap();
+    assert(!reader.is_nonblocking());
+    assert_eq(writer.close(), Ok(()));
+    assert_eq(reader.read(room.as_mut_slice()), Ok(0));
+}

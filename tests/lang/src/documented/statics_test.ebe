@@ -1,0 +1,49 @@
+//! docs/language/, "Statics".
+
+use core::thread;
+use core::Cell;
+use core::sync::{Atomic, Mutex};
+
+static REQUESTS: Atomic<u64> = Atomic::new(0);
+static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NAME_LIMIT: i32 = read_limit();
+
+#[thread_local]
+static DEPTH: Cell<i32> = Cell::new(0);
+
+/// How many times the value of `NAME_LIMIT` was made.
+static LIMIT_READS: Atomic<u32> = Atomic::new(0);
+
+fn read_limit() -> i32 {
+    LIMIT_READS.fetch_add(1);
+    3
+}
+
+fn record(name: str) {
+    REQUESTS.fetch_add(1);
+    NAMES.lock().push(String::from(name));
+}
+
+fn enter() {
+    DEPTH.set(DEPTH.get() + 1);
+}
+
+#[test]
+fn documented_statics() {
+    record("one");
+    let worker = thread::spawn(|| {
+            record("two");
+            enter();
+            DEPTH.get()
+        });
+    enter();
+    enter();
+    assert_eq(worker.join(), 1);
+    assert_eq(DEPTH.get(), 2);
+    // a static is made when it is first used
+    assert_eq(LIMIT_READS.load(), 0);
+    assert_eq(REQUESTS.load(), 2);
+    assert_eq(NAMES.lock().len(), 2);
+    assert_eq(NAME_LIMIT, 3);
+    assert_eq(LIMIT_READS.load(), 1);
+}

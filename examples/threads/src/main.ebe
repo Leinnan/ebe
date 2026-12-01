@@ -1,0 +1,132 @@
+// A tour of threads: work spread over every processor, a pool that takes jobs from a
+// queue, workers that report over a channel, a value all threads share behind a lock, and
+// a counter that lives as long as the program.
+//
+// The program counts the primes below a limit in several ways, which have to agree.
+
+use core::thread;
+use core::thread::Pool;
+use core::sync::{Arc, Atomic, Mutex, channel};
+
+/// How many numbers were tested, by any thread, since the program started.
+static TESTED: Atomic<u64> = Atomic::new(0);
+
+fn is_prime(n: u64) -> bool {
+    TESTED.fetch_add(1);
+    if n < 2 {
+        return false;
+    }
+    let mut d = 2;
+    while d * d <= n {
+        if n % d == 0 {
+            return false;
+        }
+        d += 1;
+    }
+    true
+}
+
+/// A part of the numbers to look at: from `start` up to `end`, not including it.
+#[copy]
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+fn count_primes(range: &Range) -> u64 {
+    let mut count = 0;
+    let mut n = range.start;
+    while n < range.end {
+        if is_prime(n) {
+            count += 1;
+        }
+        n += 1;
+    }
+    count
+}
+
+/// `0..limit` cut into pieces of `size` numbers.
+fn pieces(limit: u64, size: u64) -> Vec<Range> {
+    let mut out: Vec<Range> = Vec::new();
+    let mut start = 0;
+    while start < limit {
+        let end = if start + size > limit { limit } else { start + size };
+        out.push(Range { start, end });
+        start = end;
+    }
+    out
+}
+
+fn sum(counts: &Vec<u64>) -> u64 {
+    let mut total = 0;
+    for count in counts.iter() {
+        total += *count;
+    }
+    total
+}
+
+fn main() {
+    let limit = 200000;
+    let ranges = pieces(limit, 10000);
+    println("{} processors, {} pieces of work", thread::available_parallelism(), ranges.len());
+
+    // One thread, to compare with.
+    let alone = count_primes(&Range { start: 0, end: limit });
+
+    // A loop over every processor: the closure is called on several threads at once.
+    let counts = thread::par_map(ranges.as_slice(), |range| count_primes(range));
+    let in_parallel = sum(&counts);
+
+    // A pool: four threads take the pieces from a queue, and each job gives a result.
+    let pool = Pool::new(4);
+    let mut tasks: Vec<thread::Task<u64>> = Vec::new();
+    for range in ranges.iter() {
+        let range = *range;
+        tasks.push(pool.submit(|| count_primes(&range)));
+    }
+    let mut from_pool = 0;
+    for task in tasks.into_iter() {
+        from_pool += task.wait();
+    }
+
+    // Threads that report over a channel as they go, and the largest prime any of them
+    // found, kept behind a lock that all of them share.
+    let (reports, inbox) = channel::<u64>();
+    let largest = Arc::new(Mutex::new(0));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    for range in ranges.iter() {
+        let range = *range;
+        let (mine, best) = (reports.clone(), largest.clone());
+        workers.push(thread::spawn(|| {
+                    let mut n = range.start;
+                    while n < range.end {
+                        if is_prime(n) {
+                            mine.send(1).unwrap();
+                            let mut seen = best.lock();
+                            if n > *seen {
+                                *seen = n;
+                            }
+                        }
+                        n += 1;
+                    }
+                }));
+    }
+    // The inbox ends once every sender is gone, also this thread's own.
+    hang_up(reports);
+    let mut over_a_channel = 0;
+    for one in inbox {
+        over_a_channel += one;
+    }
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+
+    println("primes below {}: {}", limit, alone);
+    println("on every processor: {}", in_parallel);
+    println("from a pool: {}", from_pool);
+    println("over a channel: {}", over_a_channel);
+    println("the largest: {}", *largest.lock());
+    println("numbers tested: {}", TESTED.load());
+}
+
+fn hang_up<T>(_end: T) {}

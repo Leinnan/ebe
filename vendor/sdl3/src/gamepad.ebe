@@ -1,0 +1,78 @@
+//! Gamepads: controllers with the layout of an Xbox or PlayStation pad, whatever their make.
+
+use sdl3::sys;
+
+/// An open gamepad. A handle: close it once with `close`.
+#[copy]
+pub struct Gamepad {
+    raw: *sys::SDL_Gamepad,
+}
+
+/// The connected gamepads, by the ids `Gamepad::open` takes. Needs `INIT_GAMEPAD`.
+pub fn gamepads() -> Vec<u32> {
+    let mut count = 0;
+    let mut out = Vec::new();
+    unchecked {
+        let ids = sys::SDL_GetGamepads(&mut count as *i32);
+        if ids.is_null() {
+            return out;
+        }
+        let mut i = 0;
+        while i < count {
+            out.push(ids.add(i as usize).read());
+            i += 1;
+        }
+        sys::SDL_free(ids as *u8);
+    }
+    out
+}
+
+impl Gamepad {
+    /// Open the gamepad with that id, from `gamepads()` or `Event::GamepadAdded`.
+    pub fn open(id: u32) -> Result<Gamepad, String> {
+        let raw = unchecked { sys::SDL_OpenGamepad(id) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Gamepad { raw: raw }) }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Gamepad {
+        self.raw
+    }
+
+    /// The id events name the gamepad by.
+    pub fn id(self) -> u32 {
+        unchecked { sys::SDL_GetGamepadID(self.raw) }
+    }
+
+    /// The gamepad's name, such as "Xbox Series X Controller"; empty if it has none.
+    pub fn name(self) -> String {
+        from_c(unchecked { sys::SDL_GetGamepadName(self.raw) })
+    }
+
+    /// Whether the gamepad is still connected.
+    pub fn is_connected(self) -> bool {
+        unchecked { sys::SDL_GamepadConnected(self.raw) }
+    }
+
+    /// Whether a button (`GAMEPAD_BUTTON_SOUTH`, ..) is held.
+    pub fn button(self, button: i32) -> bool {
+        unchecked { sys::SDL_GetGamepadButton(self.raw, button) }
+    }
+
+    /// An axis (`GAMEPAD_AXIS_LEFTX`, ..), from -32768 to 32767; the triggers from 0.
+    pub fn axis(self, axis: i32) -> i16 {
+        unchecked { sys::SDL_GetGamepadAxis(self.raw, axis) }
+    }
+
+    /// Shake the gamepad's low and high frequency motors (0 to 65535) for `ms` milliseconds.
+    pub fn rumble(self, low: u16, high: u16, ms: u32) -> bool {
+        unchecked { sys::SDL_RumbleGamepad(self.raw, low, high, ms) }
+    }
+
+    /// Close the gamepad, also after it was disconnected. The handle is not to be used again.
+    pub fn close(self) {
+        unchecked {
+            sys::SDL_CloseGamepad(self.raw);
+        }
+    }
+}

@@ -1,0 +1,1085 @@
+//! Command-line arguments: say what a program takes, and get what it was given, with
+//! `--help`, `--version` and error messages made from that.
+//!
+//! The arguments themselves are a parameter of `main`, `fn main(args: Vec<String>)`, the
+//! program's name first; this package makes sense of them. There are two ways to describe
+//! what a program takes. A [Command] built from [Arg]s parses `args` into [Matches], which
+//! are asked for each argument by name. Or a struct marked `#[reflect]` describes them, and
+//! [parse] or [parse_or_exit] fills one in: each field is an argument, its `///` comment
+//! its help.
+//!
+//! Flags, counts (`-vvv`), options with values (`-n 5`, `--count=5`), positional arguments,
+//! defaults, environment variables, choices and subcommands are understood, with the
+//! conventions of common tools: `--` ends the options, and a mistake suggests the closest
+//! name. A mistake is an [Error]; [Command::parse_or_exit] and [Error::exit] print it and
+//! end the program with status [USAGE] (2), or 0 for `--help` and `--version`. Help and
+//! mistakes are coloured when [core::term::colors_enabled] allows it.
+
+use core::process;
+use core::term;
+use core::term::{Color, Stream, Style};
+
+/// The status a program ends with when its arguments are wrong.
+pub const USAGE: u8 = 2;
+
+/// What kind of argument an `Arg` is.
+#[copy]
+enum ArgKind {
+    /// `-v` or `--verbose`: there or not.
+    Flag,
+    /// `-v -v -v` or `-vvv`: how many times.
+    Count,
+    /// `-n 5`, `-n5`, `--count 5` or `--count=5`: with a value.
+    Option,
+    /// A value given by its place, not by a name.
+    Positional,
+}
+
+/// One argument a program takes, built a step at a time:
+///
+/// ```
+/// Arg::flag("ignore-case").short('i').help("Match without regard to case")
+/// Arg::option("max-count").short('m').value_name("N").default("100")
+/// Arg::positional("paths").many()
+/// ```
+///
+/// The name is how `Matches` finds the argument, and also its long form, `--name`,
+/// unless `long` says otherwise.
+pub struct Arg {
+    name: String,
+    kind: ArgKind,
+    short: Option<char>,
+    long: Option<String>,
+    help: String,
+    value_name: Option<String>,
+    required: bool,
+    many: bool,
+    default: Option<String>,
+    env: Option<String>,
+    choices: Vec<String>,
+    hidden: bool,
+}
+
+impl Arg {
+    fn make(name: str, kind: ArgKind) -> Arg {
+        let long = if kind == ArgKind::Positional { None } else { Some(String::from(name)) };
+        Arg {
+            name: String::from(name),
+            kind,
+            short: None,
+            long,
+            help: String::new(),
+            value_name: None,
+            required: false,
+            many: false,
+            default: None,
+            env: None,
+            choices: Vec::new(),
+            hidden: false,
+        }
+    }
+
+    /// A switch that is on when it is given: `--verbose`.
+    pub fn flag(name: str) -> Arg {
+        Arg::make(name, ArgKind::Flag)
+    }
+
+    /// A switch that counts how often it is given: `-vvv` is 3.
+    pub fn count(name: str) -> Arg {
+        Arg::make(name, ArgKind::Count)
+    }
+
+    /// A named argument with a value: `--output file.txt`.
+    pub fn option(name: str) -> Arg {
+        Arg::make(name, ArgKind::Option)
+    }
+
+    /// An argument given by its place among the others that are not named.
+    pub fn positional(name: str) -> Arg {
+        Arg::make(name, ArgKind::Positional)
+    }
+
+    /// The one-letter form: `-i`.
+    pub fn short(self, letter: char) -> Arg {
+        let mut me = self;
+        me.short = Some(letter);
+        me
+    }
+
+    /// The long form, when it is not the name: `long("color")` makes `--color`.
+    pub fn long(self, long: str) -> Arg {
+        let mut me = self;
+        me.long = Some(String::from(long));
+        me
+    }
+
+    /// What `--help` says about the argument.
+    pub fn help(self, help: str) -> Arg {
+        let mut me = self;
+        me.help = String::from(help);
+        me
+    }
+
+    /// What `--help` calls the value: `<N>`. The name in capitals unless set.
+    pub fn value_name(self, name: str) -> Arg {
+        let mut me = self;
+        me.value_name = Some(String::from(name));
+        me
+    }
+
+    /// The argument must be given (or come from `env` or `default`).
+    pub fn required(self) -> Arg {
+        let mut me = self;
+        me.required = true;
+        me
+    }
+
+    /// The argument may be given more than once, and a positional one takes every value
+    /// that is left.
+    pub fn many(self) -> Arg {
+        let mut me = self;
+        me.many = true;
+        me
+    }
+
+    /// The value when the argument is not given.
+    pub fn default(self, value: str) -> Arg {
+        let mut me = self;
+        me.default = Some(String::from(value));
+        me
+    }
+
+    /// An environment variable whose value is used when the argument is not given.
+    pub fn env(self, name: str) -> Arg {
+        let mut me = self;
+        me.env = Some(String::from(name));
+        me
+    }
+
+    /// The only values the argument may have.
+    pub fn choices(self, choices: [str]) -> Arg {
+        let mut me = self;
+        for choice in choices {
+            me.choices.push(String::from(choice));
+        }
+        me
+    }
+
+    /// Leave the argument out of `--help`.
+    pub fn hide(self) -> Arg {
+        let mut me = self;
+        me.hidden = true;
+        me
+    }
+
+    fn takes_value(&self) -> bool {
+        self.kind == ArgKind::Option || self.kind == ArgKind::Positional
+    }
+
+    fn shown_value_name(&self) -> String {
+        match &self.value_name {
+            Some(name) => name.clone(),
+            None => self.name.replace("-", "_").to_upper(),
+        }
+    }
+
+    /// How errors and usage show the argument: `--max-count <N>`, `<PATTERN>`, `-v`.
+    fn display(&self) -> String {
+        if self.kind == ArgKind::Positional {
+            let mut out = format("<{}>", self.shown_value_name());
+            if self.many {
+                out.push_str("...");
+            }
+            return out;
+        }
+        let mut out = match &self.long {
+            Some(long) => format("--{}", long),
+            None => match self.short {
+                Some(letter) => format("-{}", letter),
+                None => self.name.clone(),
+            },
+        };
+        if self.kind == ArgKind::Option {
+            out.push_str(format(" <{}>", self.shown_value_name()).as_str());
+        }
+        out
+    }
+}
+
+/// A program, or one of its subcommands, and the arguments it takes:
+///
+/// ```
+/// let cli = cli::Command::new("seek")
+///     .about("Search files for text")
+///     .version("0.1.0")
+///     .arg(Arg::flag("ignore-case").short('i').help("Match without regard to case"))
+///     .arg(Arg::positional("pattern").required().help("What to look for"))
+///     .arg(Arg::positional("paths").many().help("Where to look"));
+/// let found = cli.parse_or_exit(args.as_slice());
+/// if found.flag("ignore-case") { ... }
+/// ```
+///
+/// `-h`/`--help` prints the help and ends the program with status 0, as `-V`/`--version`
+/// does when there is a version; a mistake prints what went wrong and the usage, and ends
+/// it with status 2.
+pub struct Command {
+    name: String,
+    about: String,
+    version: String,
+    after_help: String,
+    args: Vec<Arg>,
+    subcommands: Vec<Command>,
+    subcommand_required: bool,
+}
+
+impl Command {
+    /// A program, or a subcommand, called `name`, with no arguments yet. The name of a
+    /// program shows in its usage; that of a subcommand is what selects it.
+    pub fn new(name: str) -> Command {
+        Command {
+            name: String::from(name),
+            about: String::new(),
+            version: String::new(),
+            after_help: String::new(),
+            args: Vec::new(),
+            subcommands: Vec::new(),
+            subcommand_required: false,
+        }
+    }
+
+    /// What the program does, at the top of `--help`, and next to a subcommand in its
+    /// parent's help.
+    pub fn about(self, about: str) -> Command {
+        let mut me = self;
+        me.about = String::from(about);
+        me
+    }
+
+    /// The version, which `-V`/`--version` prints.
+    pub fn version(self, version: str) -> Command {
+        let mut me = self;
+        me.version = String::from(version);
+        me
+    }
+
+    /// Text at the end of `--help`, such as examples.
+    pub fn after_help(self, text: str) -> Command {
+        let mut me = self;
+        me.after_help = String::from(text);
+        me
+    }
+
+    /// The command with `arg` added, after the arguments it already has. Positional
+    /// arguments are given in the order they are added.
+    pub fn arg(self, arg: Arg) -> Command {
+        let mut me = self;
+        me.args.push(arg);
+        me
+    }
+
+    /// The command with `command` as one of its subcommands, chosen by its name before any
+    /// positional argument; its own arguments come after its name. [Matches::subcommand]
+    /// tells which was given.
+    pub fn subcommand(self, command: Command) -> Command {
+        let mut me = self;
+        me.subcommands.push(command);
+        me
+    }
+
+    /// One of the subcommands must be given.
+    pub fn subcommand_required(self) -> Command {
+        let mut me = self;
+        me.subcommand_required = true;
+        me
+    }
+
+    /// The name the command was made with.
+    pub fn name(&self) -> str {
+        self.name.as_str()
+    }
+
+    /// Parse the arguments a program got: `main`'s `args`, the program's name first.
+    pub fn parse(&self, args: [String]) -> Result<Matches, Error> {
+        let mut rest: Vec<String> = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+        self.parse_from(self.name.as_str(), rest.as_slice())
+    }
+
+    /// `parse`, and on a mistake, `--help` or `--version`, print what should be printed and
+    /// end the program.
+    pub fn parse_or_exit(&self, args: [String]) -> Matches {
+        match self.parse(args) {
+            Ok(found) => found,
+            Err(e) => e.exit(),
+        }
+    }
+
+    /// The usage line: `Usage: seek [OPTIONS] <PATTERN> [PATHS]...`.
+    pub fn usage(&self) -> String {
+        self.usage_for(self.name.as_str())
+    }
+
+    /// The text `--help` prints.
+    pub fn help(&self) -> String {
+        self.help_for(self.name.as_str())
+    }
+
+    fn find_long(&self, long: str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.args.len() {
+            if let Some(own) = &self.args[i].long {
+                if own.as_str() == long {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_short(&self, letter: char) -> Option<usize> {
+        let mut i = 0;
+        while i < self.args.len() {
+            if self.args[i].short == Some(letter) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_subcommand(&self, name: str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.subcommands.len() {
+            if self.subcommands[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Parse `args` (without the program's name) for this command, whose full name in
+    /// messages is `path`.
+    fn parse_from(&self, path: str, args: [String]) -> Result<Matches, Error> {
+        let mut found = Matches { values: Vec::new(), counts: Vec::new(), explicit: Vec::new(), sub: None };
+        let mut positionals: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < self.args.len() {
+            if self.args[i].kind == ArgKind::Positional {
+                positionals.push(i);
+            }
+            i += 1;
+        }
+        let mut next_positional = 0;
+        let mut only_positional = false;
+        let mut at = 0;
+        while at < args.len() {
+            let arg = args[at].as_str();
+            at += 1;
+            if !only_positional && arg == "--" {
+                only_positional = true;
+                continue;
+            }
+            if !only_positional && arg.starts_with("--") {
+                let body = arg.slice(2, arg.len());
+                let (long, inline) = match body.split_once("=") {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (body, None),
+                };
+                if long == "help" {
+                    return Err(self.help_error(path));
+                }
+                if long == "version" && !self.version.is_empty() && self.find_long("version").is_none() {
+                    return Err(self.version_error());
+                }
+                let index = match self.find_long(long) {
+                    Some(index) => index,
+                    None => return Err(self.unknown(path, arg)),
+                };
+                let spec = &self.args[index];
+                if spec.takes_value() {
+                    let value = match inline {
+                        Some(value) => String::from(value),
+                        None => {
+                            if at >= args.len() {
+                                return Err(self.error(path, ErrorKind::MissingValue, format("a value is required for '{}' but none was supplied", spec.display()).as_str()));
+                            }
+                            at += 1;
+                            args[at - 1].clone()
+                        }
+                    };
+                    self.store(path, &mut found, index, value)?;
+                } else {
+                    if inline.is_some() {
+                        return Err(self.error(path, ErrorKind::UnexpectedValue, format("'{}' takes no value", spec.display()).as_str()));
+                    }
+                    found.bump(spec.name.as_str());
+                }
+                continue;
+            }
+            if !only_positional && arg.starts_with("-") && arg.len() > 1 && !self.is_negative_number(arg) {
+                let letters = arg.slice(1, arg.len()).chars().collect::<Vec<_>>();
+                let mut k = 0;
+                while k < letters.len() {
+                    let letter = letters[k];
+                    k += 1;
+                    if letter == 'h' && self.find_short('h').is_none() {
+                        return Err(self.help_error(path));
+                    }
+                    if letter == 'V' && !self.version.is_empty() && self.find_short('V').is_none() {
+                        return Err(self.version_error());
+                    }
+                    let index = match self.find_short(letter) {
+                        Some(index) => index,
+                        None => return Err(self.unknown(path, format("-{}", letter).as_str())),
+                    };
+                    let spec = &self.args[index];
+                    if spec.takes_value() {
+                        // the rest of the letters are the value, or the next argument is
+                        let mut value = String::new();
+                        while k < letters.len() {
+                            value.push_char(letters[k]);
+                            k += 1;
+                        }
+                        if value.is_empty() {
+                            if at >= args.len() {
+                                return Err(self.error(path, ErrorKind::MissingValue, format("a value is required for '{}' but none was supplied", spec.display()).as_str()));
+                            }
+                            value = args[at].clone();
+                            at += 1;
+                        }
+                        self.store(path, &mut found, index, value)?;
+                    } else {
+                        found.bump(spec.name.as_str());
+                    }
+                }
+                continue;
+            }
+            // a subcommand, before any positional argument of this command
+            if !only_positional && next_positional == 0 && !self.subcommands.is_empty() {
+                if let Some(index) = self.find_subcommand(arg) {
+                    let sub = &self.subcommands[index];
+                    let sub_path = format("{} {}", path, sub.name);
+                    let rest = args[at..args.len()];
+                    let inner = sub.parse_from(sub_path.as_str(), rest)?;
+                    found.sub = Some((sub.name.clone(), Box::new(inner)));
+                    at = args.len();
+                    continue;
+                }
+                if positionals.is_empty() {
+                    let mut names: Vec<str> = Vec::new();
+                    for sub in &self.subcommands {
+                        names.push(sub.name.as_str());
+                    }
+                    let mut message = format("unrecognized subcommand '{}'", arg);
+                    if let Some(close) = closest(arg, names.as_slice()) {
+                        message.push_str(format("\n\n  tip: a similar subcommand exists: '{}'", close).as_str());
+                    }
+                    return Err(self.error(path, ErrorKind::UnknownArgument, message.as_str()));
+                }
+            }
+            if next_positional >= positionals.len() {
+                return Err(self.error(path, ErrorKind::TooManyArguments, format("unexpected argument '{}' found", arg).as_str()));
+            }
+            let index = positionals[next_positional];
+            self.store(path, &mut found, index, String::from(arg))?;
+            if !self.args[index].many {
+                next_positional += 1;
+            }
+        }
+        // what was not given comes from the environment or the default, or is missing
+        let mut i = 0;
+        while i < self.args.len() {
+            let spec = &self.args[i];
+            if spec.takes_value() && found.get(spec.name.as_str()).is_none() {
+                let mut fallback: Option<String> = None;
+                if let Some(name) = &spec.env {
+                    if let Some(value) = core::env::var(name.as_str()) {
+                        fallback = Some(value);
+                    }
+                }
+                if fallback.is_none() {
+                    fallback = spec.default.clone();
+                }
+                match fallback {
+                    Some(value) => {
+                        self.check_choice(path, spec, value.as_str())?;
+                        found.values.push((spec.name.clone(), vec_of(value)));
+                    }
+                    None => {
+                        if spec.required {
+                            return Err(self.error(path, ErrorKind::MissingArgument, format("the following required argument was not provided:\n  {}", spec.display()).as_str()));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if self.subcommand_required && found.sub.is_none() {
+            return Err(self.error(path, ErrorKind::MissingSubcommand, "a subcommand is required but none was supplied"));
+        }
+        Ok(found)
+    }
+
+    fn is_negative_number(&self, arg: str) -> bool {
+        let rest = arg.slice(1, arg.len());
+        let starts_with_digit = rest.len() > 0 && rest.bytes()[0] >= b'0' && rest.bytes()[0] <= b'9';
+        starts_with_digit && rest.parse_float().is_ok() && self.find_short(rest.chars().next().unwrap_or(' ')).is_none()
+    }
+
+    fn store(&self, path: str, found: &mut Matches, index: usize, value: String) -> Result<(), Error> {
+        let spec = &self.args[index];
+        self.check_choice(path, spec, value.as_str())?;
+        found.explicit.push(spec.name.clone());
+        let mut i = 0;
+        while i < found.values.len() {
+            if found.values[i].0 == spec.name {
+                if !spec.many && spec.kind != ArgKind::Positional {
+                    // given again: the last one counts
+                    found.values[i].1.clear();
+                }
+                found.values[i].1.push(value);
+                return Ok(());
+            }
+            i += 1;
+        }
+        found.values.push((spec.name.clone(), vec_of(value)));
+        Ok(())
+    }
+
+    fn check_choice(&self, path: str, spec: &Arg, value: str) -> Result<(), Error> {
+        if spec.choices.is_empty() {
+            return Ok(());
+        }
+        for choice in &spec.choices {
+            if choice.as_str() == value {
+                return Ok(());
+            }
+        }
+        let mut list = String::new();
+        for choice in &spec.choices {
+            if !list.is_empty() {
+                list.push_str(", ");
+            }
+            list.push_str(choice.as_str());
+        }
+        Err(self.error(path, ErrorKind::InvalidValue, format("invalid value '{}' for '{}'\n  [possible values: {}]", value, spec.display(), list).as_str()))
+    }
+
+    fn unknown(&self, path: str, arg: str) -> Error {
+        let mut names: Vec<String> = Vec::new();
+        for spec in &self.args {
+            if let Some(long) = &spec.long {
+                names.push(format("--{}", long));
+            }
+        }
+        let mut views: Vec<str> = Vec::new();
+        for name in &names {
+            views.push(name.as_str());
+        }
+        let mut message = format("unexpected argument '{}' found", arg);
+        if arg.starts_with("--") {
+            if let Some(close) = closest(arg, views.as_slice()) {
+                message.push_str(format("\n\n  tip: a similar argument exists: '{}'", close).as_str());
+            }
+        } else if !arg.starts_with("-") || arg.len() > 2 {
+            message.push_str(format("\n\n  tip: to pass '{}' as a value, use '-- {}'", arg, arg).as_str());
+        }
+        self.error(path, ErrorKind::UnknownArgument, message.as_str())
+    }
+
+    fn error(&self, path: str, kind: ErrorKind, message: str) -> Error {
+        Error { kind, message: String::from(message), usage: self.usage_for(path) }
+    }
+
+    fn help_error(&self, path: str) -> Error {
+        Error { kind: ErrorKind::Help, message: self.help_for(path), usage: String::new() }
+    }
+
+    fn version_error(&self) -> Error {
+        Error { kind: ErrorKind::Version, message: format("{} {}\n", self.name, self.version), usage: String::new() }
+    }
+
+    fn has_options(&self) -> bool {
+        true
+    }
+
+    fn usage_for(&self, path: str) -> String {
+        let mut out = format("Usage: {}", path);
+        if self.has_options() {
+            out.push_str(" [OPTIONS]");
+        }
+        for spec in &self.args {
+            if spec.kind == ArgKind::Option && spec.required && !spec.hidden {
+                out.push_str(format(" {}", spec.display()).as_str());
+            }
+        }
+        for spec in &self.args {
+            if spec.kind == ArgKind::Positional && !spec.hidden {
+                let name = spec.shown_value_name();
+                if spec.required {
+                    out.push_str(format(" <{}>", name).as_str());
+                } else {
+                    out.push_str(format(" [{}]", name).as_str());
+                }
+                if spec.many {
+                    out.push_str("...");
+                }
+            }
+        }
+        if !self.subcommands.is_empty() {
+            if self.subcommand_required {
+                out.push_str(" <COMMAND>");
+            } else {
+                out.push_str(" [COMMAND]");
+            }
+        }
+        out
+    }
+
+    fn help_for(&self, path: str) -> String {
+        let colors = term::colors_enabled(Stream::Stdout);
+        let width = term::width();
+        let mut out = String::new();
+        if !self.about.is_empty() {
+            for line in &term::wrap(self.about.as_str(), width) {
+                out.push_str(line.as_str());
+                out.push_str("\n");
+            }
+            out.push_str("\n");
+        }
+        let usage = self.usage_for(path);
+        out.push_str(heading("Usage:", colors).as_str());
+        out.push_str(usage.slice(6, usage.len()));
+        out.push_str("\n");
+
+        // each section is rows of (left column, help)
+        let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        if !self.subcommands.is_empty() {
+            let mut rows: Vec<(String, String)> = Vec::new();
+            for sub in &self.subcommands {
+                let first = match sub.about.as_str().split_once("\n") {
+                    Some((line, _)) => String::from(line),
+                    None => sub.about.clone(),
+                };
+                rows.push((sub.name.clone(), first));
+            }
+            sections.push((String::from("Commands:"), rows));
+        }
+        let mut positional_rows: Vec<(String, String)> = Vec::new();
+        let mut option_rows: Vec<(String, String)> = Vec::new();
+        for spec in &self.args {
+            if spec.hidden {
+                continue;
+            }
+            let mut help = spec.help.clone();
+            if let Some(value) = &spec.default {
+                help.push_str(format(" [default: {}]", value).as_str());
+            }
+            if let Some(name) = &spec.env {
+                help.push_str(format(" [env: {}]", name).as_str());
+            }
+            if !spec.choices.is_empty() {
+                let mut list = String::new();
+                for choice in &spec.choices {
+                    if !list.is_empty() {
+                        list.push_str(", ");
+                    }
+                    list.push_str(choice.as_str());
+                }
+                help.push_str(format(" [possible values: {}]", list).as_str());
+            }
+            let help = String::from(help.trim());
+            if spec.kind == ArgKind::Positional {
+                let mut left = if spec.required { format("<{}>", spec.shown_value_name()) } else { format("[{}]", spec.shown_value_name()) };
+                if spec.many {
+                    left.push_str("...");
+                }
+                positional_rows.push((left, help));
+            } else {
+                let mut left = match spec.short {
+                    Some(letter) => format("-{}", letter),
+                    None => String::from("  "),
+                };
+                if let Some(long) = &spec.long {
+                    if spec.short.is_some() {
+                        left.push_str(", ");
+                    } else {
+                        left.push_str("  ");
+                    }
+                    left.push_str(format("--{}", long).as_str());
+                }
+                if spec.kind == ArgKind::Option {
+                    left.push_str(format(" <{}>", spec.shown_value_name()).as_str());
+                    if spec.many {
+                        left.push_str("...");
+                    }
+                }
+                if spec.kind == ArgKind::Count {
+                    left.push_str("...");
+                }
+                option_rows.push((left, help));
+            }
+        }
+        option_rows.push((String::from("-h, --help"), String::from("Print help")));
+        if !self.version.is_empty() {
+            option_rows.push((String::from("-V, --version"), String::from("Print version")));
+        }
+        if !positional_rows.is_empty() {
+            sections.push((String::from("Arguments:"), positional_rows));
+        }
+        sections.push((String::from("Options:"), option_rows));
+
+        // one column for every section, so the help lines up
+        let mut left_width = 0;
+        for (_, rows) in &sections {
+            for (left, _) in &rows {
+                let w = term::display_width(left.as_str());
+                if w > left_width && w <= 30 {
+                    left_width = w;
+                }
+            }
+        }
+        for (title, rows) in &sections {
+            out.push_str("\n");
+            out.push_str(heading(title.as_str(), colors).as_str());
+            out.push_str("\n");
+            for (left, help) in &rows {
+                let indent = 2 + left_width + 2;
+                let room = if width > indent + 20 { width - indent } else { 40 };
+                let lines = term::wrap(help.as_str(), room);
+                let left_text = if colors { format("{}{}{}", Style::new().bold().prefix(), left, term::RESET) } else { left.clone() };
+                let w = term::display_width(left.as_str());
+                out.push_str("  ");
+                out.push_str(left_text.as_str());
+                if help.is_empty() {
+                    out.push_str("\n");
+                    continue;
+                }
+                let mut first = true;
+                if w > left_width {
+                    out.push_str("\n");
+                    first = false;
+                } else {
+                    let mut pad = w;
+                    while pad < left_width + 2 {
+                        out.push_str(" ");
+                        pad += 1;
+                    }
+                }
+                for line in &lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if !first {
+                        let mut pad = 0;
+                        while pad < indent {
+                            out.push_str(" ");
+                            pad += 1;
+                        }
+                    }
+                    out.push_str(line.as_str());
+                    out.push_str("\n");
+                    first = false;
+                }
+                if first {
+                    out.push_str("\n");
+                }
+            }
+        }
+        if !self.after_help.is_empty() {
+            out.push_str("\n");
+            out.push_str(self.after_help.as_str());
+            if !self.after_help.ends_with("\n") {
+                out.push_str("\n");
+            }
+        }
+        out
+    }
+}
+
+fn heading(text: str, colors: bool) -> String {
+    if colors {
+        format("{}{}{}", Style::new().bold().underline().prefix(), text, term::RESET)
+    } else {
+        String::from(text)
+    }
+}
+
+fn vec_of(value: String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    out.push(value);
+    out
+}
+
+/// The name in `names` closest to `given`, if one is close enough to be what was meant.
+fn closest(given: str, names: [str]) -> Option<str> {
+    let mut best: Option<str> = None;
+    let mut best_distance = 3;
+    for name in names {
+        let distance = edit_distance(given, name);
+        if distance < best_distance {
+            best_distance = distance;
+            best = Some(name);
+        }
+    }
+    best
+}
+
+/// How many characters must be added, removed or changed to turn `a` into `b`.
+fn edit_distance(a: str, b: str) -> usize {
+    let left = a.chars().collect::<Vec<_>>();
+    let right = b.chars().collect::<Vec<_>>();
+    let mut row: Vec<usize> = Vec::new();
+    let mut j = 0;
+    while j <= right.len() {
+        row.push(j);
+        j += 1;
+    }
+    let mut i = 1;
+    while i <= left.len() {
+        let mut diagonal = row[0];
+        row[0] = i;
+        let mut j = 1;
+        while j <= right.len() {
+            let above = row[j];
+            let cost = if left[i - 1] == right[j - 1] { 0 } else { 1 };
+            let mut best = diagonal + cost;
+            if above + 1 < best {
+                best = above + 1;
+            }
+            if row[j - 1] + 1 < best {
+                best = row[j - 1] + 1;
+            }
+            row[j] = best;
+            diagonal = above;
+            j += 1;
+        }
+        i += 1;
+    }
+    row[right.len()]
+}
+
+/// What the arguments of a program said, as `Command::parse` found them.
+pub struct Matches {
+    values: Vec<(String, Vec<String>)>,
+    counts: Vec<(String, usize)>,
+    /// The arguments given on the command line, not by `env` or `default`.
+    explicit: Vec<String>,
+    sub: Option<(String, Box<Matches>)>,
+}
+
+impl Matches {
+    fn bump(&mut self, name: str) {
+        self.explicit.push(String::from(name));
+        let mut i = 0;
+        while i < self.counts.len() {
+            if self.counts[i].0.as_str() == name {
+                self.counts[i].1 += 1;
+                return;
+            }
+            i += 1;
+        }
+        self.counts.push((String::from(name), 1));
+    }
+
+    fn get(&self, name: str) -> Option<&Vec<String>> {
+        let mut i = 0;
+        while i < self.values.len() {
+            if self.values[i].0.as_str() == name {
+                return Some(&self.values[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Whether the flag `name` was given.
+    pub fn flag(&self, name: str) -> bool {
+        self.count(name) > 0
+    }
+
+    /// How many times the flag `name` was given.
+    pub fn count(&self, name: str) -> usize {
+        for (own, n) in &self.counts {
+            if own.as_str() == name {
+                return *n;
+            }
+        }
+        0
+    }
+
+    /// The value of `name`: given, from its environment variable, or its default. The last
+    /// one when it was given more than once.
+    pub fn value(&self, name: str) -> Option<str> {
+        match self.get(name) {
+            Some(values) => {
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values[values.len() - 1].as_str())
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Every value of `name`, in the order given.
+    pub fn values(&self, name: str) -> Vec<str> {
+        let mut out: Vec<str> = Vec::new();
+        if let Some(values) = self.get(name) {
+            let mut i = 0;
+            while i < values.len() {
+                out.push(values[i].as_str());
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether `name` was given on the command line, not by its environment variable or
+    /// default.
+    pub fn is_given(&self, name: str) -> bool {
+        for own in &self.explicit {
+            if own.as_str() == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The value of `name` as a whole number: `None` when there is none, an error when it
+    /// is not a number.
+    pub fn int(&self, name: str) -> Result<Option<i64>, Error> {
+        match self.value(name) {
+            None => Ok(None),
+            Some(text) => match text.parse_int() {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(invalid(name, text, "not a whole number")),
+            },
+        }
+    }
+
+    /// The value of `name` as a whole number of zero or more: `None` when there is none, an
+    /// error when it is not such a number.
+    pub fn uint(&self, name: str) -> Result<Option<u64>, Error> {
+        match self.value(name) {
+            None => Ok(None),
+            Some(text) => match text.parse_uint() {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(invalid(name, text, "not a whole number of zero or more")),
+            },
+        }
+    }
+
+    /// The value of `name` as a number, with or without a fraction: `None` when there is
+    /// none, an error when it is not a number.
+    pub fn float(&self, name: str) -> Result<Option<f64>, Error> {
+        match self.value(name) {
+            None => Ok(None),
+            Some(text) => match text.parse_float() {
+                Ok(n) => Ok(Some(n)),
+                Err(_) => Err(invalid(name, text, "not a number")),
+            },
+        }
+    }
+
+    /// The subcommand that was given, and what its own arguments said.
+    pub fn subcommand(&self) -> Option<(str, &Matches)> {
+        match &self.sub {
+            Some((name, inner)) => Some((name.as_str(), inner.as_ref())),
+            None => None,
+        }
+    }
+}
+
+fn invalid(name: str, text: str, why: str) -> Error {
+    Error { kind: ErrorKind::InvalidValue, message: format("invalid value '{}' for '{}': {}", text, name, why), usage: String::new() }
+}
+
+/// What went wrong with the arguments, or that `--help` or `--version` was asked for.
+#[copy]
+pub enum ErrorKind {
+    /// `--help`: the error's message is the help.
+    Help,
+    /// `--version`: the message is the version.
+    Version,
+    /// An option or subcommand the command does not have: `--colour` where there is
+    /// `--color`.
+    UnknownArgument,
+    /// An option given without its value: `--count` at the end.
+    MissingValue,
+    /// A value given to a flag: `--verbose=yes`.
+    UnexpectedValue,
+    /// A required argument that was not given.
+    MissingArgument,
+    /// A value that is not one of the choices, or not the number it should be; also what
+    /// [Error::new] makes.
+    InvalidValue,
+    /// A positional argument after all the ones the command takes.
+    TooManyArguments,
+    /// No subcommand, where one is required.
+    MissingSubcommand,
+}
+
+/// A mistake in the arguments, or a request for help or the version. `{}` prints it as the
+/// program should show it; `exit()` shows it and ends the program.
+pub struct Error {
+    /// What went wrong, or what was asked for.
+    pub kind: ErrorKind,
+    /// The message without the usage: what went wrong, or the whole help or version text.
+    pub message: String,
+    usage: String,
+}
+
+impl Error {
+    /// A mistake of the program's own making, after parsing, shown like the others:
+    /// `cli::Error::new("--from must come before --to")`.
+    pub fn new(message: str) -> Error {
+        Error { kind: ErrorKind::InvalidValue, message: String::from(message), usage: String::new() }
+    }
+
+    /// 0 for `--help` and `--version`, 2 for a mistake.
+    pub fn exit_code(&self) -> i32 {
+        match self.kind {
+            ErrorKind::Help => 0,
+            ErrorKind::Version => 0,
+            _ => USAGE as i32,
+        }
+    }
+
+    /// Print the help or the version to standard output, or the mistake to standard
+    /// error, and end the program with `exit_code()`.
+    pub fn exit(&self) -> ! {
+        match self.kind {
+            ErrorKind::Help => print("{}", self.message),
+            ErrorKind::Version => print("{}", self.message),
+            _ => eprint("{}", self.render(term::colors_enabled(Stream::Stderr))),
+        }
+        process::exit(self.exit_code())
+    }
+
+    fn render(&self, colors: bool) -> String {
+        let label = if colors { format("{}error:{}", Style::new().bold().fg(Color::Red).prefix(), term::RESET) } else { String::from("error:") };
+        let mut out = format("{} {}\n", label, self.message);
+        if !self.usage.is_empty() {
+            out.push_str(format("\n{}\n\nFor more information, try '--help'.\n", self.usage).as_str());
+        }
+        out
+    }
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        match self.kind {
+            ErrorKind::Help => out.push_str(self.message.as_str()),
+            ErrorKind::Version => out.push_str(self.message.as_str()),
+            _ => out.push_str(self.render(false).as_str()),
+        }
+    }
+}

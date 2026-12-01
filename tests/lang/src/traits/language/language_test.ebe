@@ -1,0 +1,191 @@
+//! The traits the language knows: how a type compares, hashes, prints, clones, is viewed
+//! and is dropped.
+
+use core::{alloc, dealloc};
+use core::sync::Atomic;
+
+// compared and hashed without regard to case, printed in brackets
+struct Name { text: String }
+
+impl Eq for Name {
+    fn eq(&self, other: &Name) -> bool { self.text.to_lower() == other.text.to_lower() }
+}
+
+impl Hash for Name {
+    fn hash(&self, state: u64) -> u64 { hash_of(&self.text.to_lower(), state) }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Name) -> Ordering { self.text.to_lower().cmp(&other.text.to_lower()) }
+}
+
+impl Fmt for Name {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "<{}>", self.text);
+    }
+}
+
+impl Clone for Name {
+    fn clone(&self) -> Name { Name { text: format("{}'", self.text) } }
+}
+
+fn name(text: str) -> Name { Name { text: String::from(text) } }
+
+struct Pair<T> { a: T, b: T }
+
+impl<T> Fmt for Pair<T> {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "{} & {}", self.a, self.b);
+    }
+}
+
+enum Level { Low, High }
+
+impl Fmt for Level {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(match self {
+                Level::Low => "low",
+                Level::High => "HIGH",
+            });
+    }
+}
+
+struct Holder { name: Name, level: Level }
+
+fn same<T>(a: &T, b: &T) -> bool { *a == *b }
+
+fn smallest<T>(items: &Vec<T>) -> &T {
+    let mut best = &items[0];
+    for item in &items {
+        if *item < *best {
+            best = item;
+        }
+    }
+    best
+}
+
+#[test]
+fn a_type_says_how_it_compares_prints_and_clones() {
+    assert(name("Ada") == name("ADA"));
+    assert(name("Ada") != name("Bob"));
+    assert(name("ada") < name("BOB"));
+    assert(name("Zed") <= name("zed"));
+    // inside other values, and where generic code compares
+    assert(Some(name("x")) == Some(name("X")));
+    assert(same(&name("q"), &name("Q")));
+    let mut names: Vec<Name> = Vec::new();
+    names.push(name("delta"));
+    names.push(name("Alpha"));
+    names.push(name("charlie"));
+    assert_eq(format("{}", smallest(&names)), "<Alpha>");
+    assert(names.contains(&name("ALPHA")));
+    names.sort();
+    assert_eq(format("{}", names), "[<Alpha>, <charlie>, <delta>]");
+    let pair = Pair { a: name("l"), b: name("r") };
+    assert_eq(format("{} {}", names.clone(), pair), "[<Alpha'>, <charlie'>, <delta'>] <l> & <r>");
+    let mut seen: Map<Name, i32> = Map::new();
+    seen.insert(name("Key"), 1);
+    seen.insert(name("KEY"), 2);
+    assert_eq(seen.len(), 1);
+    assert_eq(format("{}", seen.get(&name("key"))), "Some(2)");
+    let h = Holder { name: name("held"), level: Level::High };
+    assert_eq(format("{}", h), "Holder { name: <held>, level: HIGH }");
+    assert_eq(format("{}", Pair { a: Level::Low, b: Level::High }), "low & HIGH");
+    assert_eq(hash_of(&name("A"), 7), hash_of(&name("a"), 7));
+}
+
+struct Point { x: i32, y: i32 }
+struct Wrapper { inner: Vec<i32> }
+
+impl Fmt for Wrapper {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "wrapped {}", self.inner.len());
+    }
+}
+
+fn order<T: Ord>(a: &T, b: &T) -> str {
+    let c = a.cmp(b);
+    if c == Ordering::Less {
+        "less"
+    } else if c == Ordering::Greater {
+        "more"
+    } else {
+        "same"
+    }
+}
+
+fn show<T: Fmt>(value: &T) -> String {
+    let mut out = String::new();
+    value.fmt(&mut out);
+    out
+}
+
+fn both<T: Eq + Hash + Clone>(value: &T) -> bool {
+    let copy = value.clone();
+    value.eq(&copy) && value.hash(1) == copy.hash(1)
+}
+
+#[test]
+fn the_derived_operations_are_methods_of_their_traits() {
+    let (p, q) = (Point { x: 1, y: 2 }, Point { x: 1, y: 3 });
+    assert_eq((3.cmp(&5), "b".cmp(&"a"), p.cmp(&q)), (Ordering::Less, Ordering::Greater, Ordering::Less));
+    assert_eq((p.eq(&q), 4.eq(&4), String::from("s").eq(&String::from("s"))), (false, true, true));
+    assert_eq((order(&p, &q), order(&2.5, &1.5), order(&"x", &"x")), ("less", "more", "same"));
+    let w = Wrapper { inner: Vec::new() };
+    assert_eq(show(&p), "Point { x: 1, y: 2 }");
+    assert_eq(show(&w), "wrapped 0");
+    assert_eq(show(&7), "7");
+    assert(both(&p));
+    assert(both(&String::from("text")));
+    let mut out = String::new();
+    Fmt::fmt(&q, &mut out);
+    assert_eq(out, "Point { x: 1, y: 3 }");
+    assert_eq(Ord::cmp(&1, &1), Ordering::Equal);
+}
+
+struct Label { text: String }
+
+impl AsStr for Label {
+    fn as_str(&self) -> str { self.text.as_str() }
+}
+
+struct Ring { items: Vec<i32> }
+
+impl AsSlice for Ring {
+    type Item = i32;
+    fn as_slice(&self) -> [i32] { self.items.as_slice() }
+}
+
+static FREED: Atomic<i32> = Atomic::new(0);
+
+struct Buffer { ptr: *u8 }
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        FREED.fetch_add(1);
+        unchecked {
+            dealloc(self.ptr);
+        }
+    }
+}
+
+#[test]
+fn views_a_type_gives_of_itself() {
+    let label = Label { text: String::from("  hello world ") };
+    assert_eq((label.trim().len(), label.contains("wor"), label[2..7]), (11, true, "hello"));
+    let mut items = Vec::new();
+    items.push(3);
+    items.push(4);
+    items.push(5);
+    let ring = Ring { items };
+    let mut sum = 0;
+    for item in &ring {
+        sum += *item;
+    }
+    assert_eq((sum, ring[1], ring[1..].len()), (12, 4, 2));
+    {
+        let _buffer = Buffer { ptr: unchecked { alloc::<u8>(8) } };
+        assert_eq(FREED.load(), 0);
+    }
+    assert_eq(FREED.load(), 1);
+}

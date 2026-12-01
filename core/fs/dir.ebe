@@ -1,0 +1,607 @@
+//! Directories: listing ([read_dir], [list_dir]), walking a whole tree ([walk]), creating
+//! ([create_dir], [create_dir_all]) and removing them ([remove_dir], [remove_dir_all]).
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::os::{Fd, c_bytes, errno, set_errno};
+use core::path::{AsPath, Path, PathBuf};
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn mkdir(path: *u8, mode: u32) -> i32;
+    fn rmdir(path: *u8) -> i32;
+    fn openat(dirfd: i32, path: *u8, flags: i32, ...) -> i32;
+    fn unlinkat(dirfd: i32, path: *u8, flags: i32) -> i32;
+    fn closedir(dir: *u8) -> i32;
+}
+
+// How C lists a directory differs between systems.
+
+#[cfg(os = "macos", arch = "x86_64")]
+extern "C" {
+    #[link_name("opendir$INODE64")]
+    fn opendir(path: *u8) -> *u8;
+    #[link_name("fdopendir$INODE64")]
+    fn fdopendir(fd: i32) -> *u8;
+    #[link_name("readdir$INODE64")]
+    fn readdir(dir: *u8) -> *u8;
+}
+
+#[cfg(os = "macos", arch = "aarch64")]
+extern "C" {
+    fn opendir(path: *u8) -> *u8;
+    fn fdopendir(fd: i32) -> *u8;
+    fn readdir(dir: *u8) -> *u8;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    fn opendir(path: *u8) -> *u8;
+    fn fdopendir(fd: i32) -> *u8;
+    fn readdir(dir: *u8) -> *u8;
+}
+
+/// Where the type and the name of an entry are inside C's `struct dirent`.
+#[cfg(os = "macos")]
+const DIRENT_TYPE: usize = 20;
+#[cfg(os = "macos")]
+const DIRENT_NAME: usize = 21;
+
+#[cfg(os = "linux")]
+const DIRENT_TYPE: usize = 18;
+#[cfg(os = "linux")]
+const DIRENT_NAME: usize = 19;
+
+const DT_UNKNOWN: u8 = 0;
+const DT_FIFO: u8 = 1;
+const DT_CHR: u8 = 2;
+const DT_DIR: u8 = 4;
+const DT_BLK: u8 = 6;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+const DT_SOCK: u8 = 12;
+
+#[cfg(os = "macos")]
+const AT_REMOVEDIR: i32 = 128;
+#[cfg(os = "linux")]
+const AT_REMOVEDIR: i32 = 512;
+
+/// Make a directory. Its parent has to exist; `create_dir_all` makes the parents too.
+#[cfg(family = "unix")]
+pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    if unchecked { mkdir(name.as_str().ptr(), NEW_DIR_MODE) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(())
+}
+
+/// Make a directory and every directory above it that is missing. A directory that is
+/// already there is not an error.
+pub fn create_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path();
+    if path.is_empty() || is_dir(path) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    match create_dir(path) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // made meanwhile by someone else, or a path that ends in `..`
+            if is_dir(path) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Remove an empty directory.
+#[cfg(family = "unix")]
+pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    if unchecked { rmdir(name.as_str().ptr()) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(())
+}
+
+/// Remove a directory and everything in it. A link inside is removed, not followed: what
+/// it points at stays, even when a link is put in place of a directory while this runs.
+/// A `path` that is a file or a link is removed as one.
+#[cfg(family = "unix")]
+pub fn remove_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let found = symlink_metadata(path)?;
+    if !found.is_dir() {
+        return remove_file(path);
+    }
+    let name = c_path(path)?;
+    let dirfd = unchecked { openat(AT_FDCWD, name.as_str().ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
+    if dirfd < 0 {
+        return Err(Error::last(path));
+    }
+    remove_contents(dirfd, path)?;
+    remove_dir(path)
+}
+
+/// Remove everything in the open directory `dirfd`, and close it. `shown` is the path that
+/// errors name.
+#[cfg(family = "unix")]
+fn remove_contents(dirfd: i32, shown: str) -> Result<(), Error> {
+    let owner = Fd::from_raw(dirfd);
+    // the listing gets a descriptor of its own, which `closedir` closes; removing goes
+    // through `owner`, so that every step stays inside this directory
+    let listing = match owner.try_clone() {
+        Ok(fd) => fd,
+        Err(code) => return Err(Error::from_code(code, shown)),
+    };
+    let dir = unchecked { fdopendir(listing.raw()) };
+    if dir.is_null() {
+        return Err(Error::last(shown));
+    }
+    listing.into_raw();
+    // read the names first: removing entries while the directory is read can skip some
+    let listed = read_entries(dir, shown);
+    unchecked {
+        closedir(dir);
+    }
+    remove_entries(owner.raw(), shown, listed?)
+}
+
+#[cfg(family = "unix")]
+fn remove_entries(dirfd: i32, shown: str, entries: Vec<(String, u8)>) -> Result<(), Error> {
+    for (name, hint) in &entries {
+        let child = format("{}/{}", shown, name);
+        let cname = c_path(name.as_str())?;
+        let mut is_directory = *hint == DT_DIR;
+        if *hint == DT_UNKNOWN {
+            is_directory = stat_at(dirfd, name.as_str(), AT_SYMLINK_NOFOLLOW)?.is_dir();
+        }
+        if is_directory {
+            let inner = unchecked { openat(dirfd, cname.as_str().ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
+            if inner < 0 {
+                return Err(Error::last(child.as_str()));
+            }
+            remove_contents(inner, child.as_str())?;
+            if unchecked { unlinkat(dirfd, cname.as_str().ptr(), AT_REMOVEDIR) } != 0 {
+                return Err(Error::last(child.as_str()));
+            }
+        } else if unchecked { unlinkat(dirfd, cname.as_str().ptr(), 0) } != 0 {
+            return Err(Error::last(child.as_str()));
+        }
+    }
+    Ok(())
+}
+
+/// The names and type hints of the entries of an open directory, without `.` and `..`.
+#[cfg(family = "unix")]
+fn read_entries(dir: *u8, shown: str) -> Result<Vec<(String, u8)>, Error> {
+    let mut out: Vec<(String, u8)> = Vec::new();
+    loop {
+        match next_entry(dir, shown) {
+            Some(Ok(entry)) => out.push(entry),
+            Some(Err(e)) => return Err(e),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// The next entry of an open directory other than `.` and `..`: its name and C's guess at
+/// its type, `DT_UNKNOWN` when the file system does not say.
+#[cfg(family = "unix")]
+fn next_entry(dir: *u8, shown: str) -> Option<Result<(String, u8), Error>> {
+    loop {
+        let entry = unchecked {
+            set_errno(0);
+            readdir(dir)
+        };
+        if entry.is_null() {
+            if errno() != 0 {
+                return Some(Err(Error::last(shown)));
+            }
+            return None;
+        }
+        let bytes = unchecked { c_bytes(entry.add(DIRENT_NAME)) };
+        let hint = unchecked { entry.add(DIRENT_TYPE).read() };
+        if (bytes.len() == 1 && bytes[0] == b'.') || (bytes.len() == 2 && bytes[0] == b'.' && bytes[1] == b'.') {
+            continue;
+        }
+        return match String::from_utf8(bytes) {
+            Ok(name) => Some(Ok((name, hint))),
+            Err(e) => {
+                let detail = format("{}: a name that is not UTF-8 at byte {}", shown, e.offset);
+                Some(Err(Error::new(ErrorKind::InvalidData, detail.as_str())))
+            }
+        };
+    }
+}
+
+fn type_from_hint(hint: u8) -> Option<FileType> {
+    if hint == DT_REG {
+        Some(FileType::File)
+    } else if hint == DT_DIR {
+        Some(FileType::Dir)
+    } else if hint == DT_LNK {
+        Some(FileType::Symlink)
+    } else if hint == DT_FIFO {
+        Some(FileType::Fifo)
+    } else if hint == DT_SOCK {
+        Some(FileType::Socket)
+    } else if hint == DT_BLK {
+        Some(FileType::BlockDevice)
+    } else if hint == DT_CHR {
+        Some(FileType::CharDevice)
+    } else {
+        None
+    }
+}
+
+/// The entries of the directory at `path`, without `.` and `..`, in the order the file
+/// system keeps them. Each item is a `Result`: a name that is not UTF-8 is an error of
+/// kind `InvalidData`, and the listing goes on after it.
+///
+/// ```
+/// for entry in fs::read_dir("src")? {
+///     let entry = entry?;
+///     println("{} {}", entry.file_name(), entry.file_type()?.is_dir());
+/// }
+/// ```
+#[cfg(family = "unix")]
+pub fn read_dir<P: AsPath>(path: P) -> Result<ReadDir, Error> {
+    let path = path.as_path();
+    let name = c_path(path.as_str())?;
+    let dir = unchecked { opendir(name.as_str().ptr()) };
+    if dir.is_null() {
+        return Err(Error::last(path.as_str()));
+    }
+    Ok(ReadDir { dir, path: path.to_path_buf() })
+}
+
+/// The names in the directory at `path`, without `.` and `..`, in order: the short way to
+/// list one when nothing but the names is needed.
+pub fn list_dir<P: AsPath>(path: P) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in read_dir(path.as_path())? {
+        names.push(String::from(entry?.file_name()));
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The entries of a directory, as `read_dir` hands them out. The directory is closed when
+/// this is dropped.
+#[cfg(family = "unix")]
+pub struct ReadDir {
+    dir: *u8,
+    path: PathBuf,
+}
+
+#[cfg(family = "unix")]
+impl Iterator for ReadDir {
+    type Item = Result<DirEntry, Error>;
+
+    fn next(&mut self) -> Option<Result<DirEntry, Error>> {
+        if self.dir.is_null() {
+            return None;
+        }
+        match next_entry(self.dir, self.path.as_str()) {
+            Some(Ok((name, hint))) => Some(Ok(DirEntry { path: self.path.join(name.as_str()), hint })),
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        }
+    }
+}
+
+#[cfg(family = "unix")]
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        if !self.dir.is_null() {
+            unchecked {
+                closedir(self.dir);
+            }
+        }
+    }
+}
+
+/// One entry of a directory.
+pub struct DirEntry {
+    path: PathBuf,
+    hint: u8,
+}
+
+impl DirEntry {
+    /// The directory's path joined with the entry's name.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+
+    /// The directory's path joined with the entry's name, given up without copying.
+    pub fn into_path(self) -> PathBuf {
+        let mut me = self;
+        core::replace(&mut me.path, PathBuf::new())
+    }
+
+    /// The entry's name, without the directory.
+    pub fn file_name(&self) -> str {
+        self.path.file_name().unwrap_or("")
+    }
+
+    /// What the entry is, without following a link. Most file systems say this in the
+    /// listing itself; for the others it costs a `symlink_metadata`.
+    pub fn file_type(&self) -> Result<FileType, Error> {
+        match type_from_hint(self.hint) {
+            Some(kind) => Ok(kind),
+            None => Ok(symlink_metadata(self.path.as_path())?.file_type()),
+        }
+    }
+
+    /// What the system knows about the entry, without following a link.
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        symlink_metadata(self.path.as_path())
+    }
+}
+
+// Walking a tree of directories.
+
+/// Every file and directory under `root`, and `root` itself first, a directory before what
+/// is in it. Choose how with the methods of `Walk`:
+///
+/// ```
+/// let sources = fs::walk("src").sorted().prune(|e| e.file_name() == "target");
+/// for entry in sources {
+///     let entry = entry?;
+///     if entry.file_type().is_file() && entry.path().extension() == Some("ebe") {
+///         println("{}", entry.path());
+///     }
+/// }
+/// ```
+///
+/// Links are not followed unless `follow_links()` says so, and then a link back to a
+/// directory the walk is in is an error item, not an endless walk. A directory that cannot
+/// be read is an error item, and the walk goes on with the rest.
+pub fn walk<P: AsPath>(root: P) -> Walk {
+    Walk {
+        root: Some(root.as_path().to_path_buf()),
+        stack: Vec::new(),
+        min_depth: 0,
+        max_depth: usize::MAX,
+        follow_links: false,
+        skip_hidden: false,
+        sorted: false,
+        prune: None,
+    }
+}
+
+/// A walk through a tree of directories: see `fs::walk`.
+pub struct Walk {
+    /// The root, until it is handed out.
+    root: Option<PathBuf>,
+    /// The directories being walked, deepest last, with the entries still to hand out.
+    stack: Vec<Frame>,
+    min_depth: usize,
+    max_depth: usize,
+    follow_links: bool,
+    skip_hidden: bool,
+    sorted: bool,
+    prune: Option<|&WalkEntry| -> bool>,
+}
+
+struct Frame {
+    /// What is left of the directory, last first.
+    entries: Vec<WalkEntry>,
+    /// Which file the directory is, to notice a link back to it.
+    device: u64,
+    inode: u64,
+}
+
+impl Walk {
+    /// Go at most `depth` levels below the root: 0 is the root alone, 1 what is in it.
+    pub fn max_depth(self, depth: usize) -> Walk {
+        let mut me = self;
+        me.max_depth = depth;
+        me
+    }
+
+    /// Hand out nothing above `depth`: 1 leaves out the root.
+    pub fn min_depth(self, depth: usize) -> Walk {
+        let mut me = self;
+        me.min_depth = depth;
+        me
+    }
+
+    /// Go into the directories that links point at, and say what a link points at rather
+    /// than that it is a link.
+    pub fn follow_links(self) -> Walk {
+        let mut me = self;
+        me.follow_links = true;
+        me
+    }
+
+    /// Leave out every name that starts with `.`, and what is in such a directory.
+    pub fn skip_hidden(self) -> Walk {
+        let mut me = self;
+        me.skip_hidden = true;
+        me
+    }
+
+    /// Hand out the entries of each directory in the order of their names, rather than in
+    /// the order the file system keeps them.
+    pub fn sorted(self) -> Walk {
+        let mut me = self;
+        me.sorted = true;
+        me
+    }
+
+    /// Leave out each entry `leave_out` says yes to, and what is in it when it is a
+    /// directory: `prune(|e| e.file_name() == ".git")`.
+    pub fn prune(self, leave_out: |&WalkEntry| -> bool) -> Walk {
+        let mut me = self;
+        me.prune = Some(leave_out);
+        me
+    }
+
+    fn pruned(&self, entry: &WalkEntry) -> bool {
+        match &self.prune {
+            Some(leave_out) => leave_out(entry),
+            None => false,
+        }
+    }
+
+    /// Start walking the directory of `entry`; an error when it cannot be read or is a
+    /// directory the walk is already in.
+    fn enter(&mut self, entry: &WalkEntry) -> Result<(), Error> {
+        let found = metadata(entry.path.as_path())?;
+        let mut i = 0;
+        while i < self.stack.len() {
+            if self.stack[i].device == found.device() && self.stack[i].inode == found.inode() {
+                let detail = format("{}: a link back to a directory the walk is in", entry.path);
+                return Err(Error::new(ErrorKind::InvalidInput, detail.as_str()));
+            }
+            i += 1;
+        }
+        let mut entries: Vec<WalkEntry> = Vec::new();
+        for item in read_dir(entry.path.as_path())? {
+            let item = item?;
+            if self.skip_hidden && item.file_name().starts_with(".") {
+                continue;
+            }
+            let mut kind = item.file_type()?;
+            let mut link = false;
+            if kind.is_symlink() {
+                link = true;
+                if self.follow_links {
+                    // a link that points nowhere stays a link
+                    if let Ok(target) = metadata(item.path()) {
+                        kind = target.file_type();
+                    }
+                }
+            }
+            entries.push(WalkEntry { path: item.into_path(), depth: entry.depth + 1, kind, link });
+        }
+        if self.sorted {
+            entries.sort_by(|a, b| b.path.cmp(&a.path));
+        } else {
+            entries.reverse();
+        }
+        self.stack.push(Frame { entries, device: found.device(), inode: found.inode() });
+        Ok(())
+    }
+
+    /// Whether to go into `entry`.
+    fn descends(&self, entry: &WalkEntry) -> bool {
+        entry.kind.is_dir() && entry.depth < self.max_depth && (!entry.link || self.follow_links)
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Result<WalkEntry, Error>;
+
+    fn next(&mut self) -> Option<Result<WalkEntry, Error>> {
+        if let Some(root) = self.root.take() {
+            // the root is looked at through a link, so that a link to a directory can be
+            // walked
+            let kind = match metadata(root.as_path()) {
+                Ok(found) => found.file_type(),
+                Err(e) => return Some(Err(e)),
+            };
+            let link = match symlink_metadata(root.as_path()) {
+                Ok(found) => found.is_symlink(),
+                Err(_) => false,
+            };
+            let entry = WalkEntry { path: root, depth: 0, kind, link };
+            if self.pruned(&entry) {
+                return None;
+            }
+            if entry.kind.is_dir() && self.max_depth > 0 {
+                if let Err(e) = self.enter(&entry) {
+                    return Some(Err(e));
+                }
+            }
+            if self.min_depth == 0 {
+                return Some(Ok(entry));
+            }
+        }
+        loop {
+            let last = self.stack.len();
+            if last == 0 {
+                return None;
+            }
+            let entry = match self.stack[last - 1].entries.pop() {
+                Some(entry) => entry,
+                None => {
+                    self.stack.pop();
+                    continue;
+                }
+            };
+            if self.pruned(&entry) {
+                continue;
+            }
+            if self.descends(&entry) {
+                if let Err(e) = self.enter(&entry) {
+                    return Some(Err(e));
+                }
+            }
+            if entry.depth >= self.min_depth {
+                return Some(Ok(entry));
+            }
+        }
+    }
+}
+
+/// A file or directory found by `fs::walk`.
+pub struct WalkEntry {
+    path: PathBuf,
+    depth: usize,
+    kind: FileType,
+    link: bool,
+}
+
+impl WalkEntry {
+    /// The entry's path: the root as it was given, and below it the root joined with the
+    /// names on the way down.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+
+    /// The entry's path, given up without copying.
+    pub fn into_path(self) -> PathBuf {
+        let mut me = self;
+        core::replace(&mut me.path, PathBuf::new())
+    }
+
+    /// The entry's name, without the directories above it; for a root such as `.` or `/`
+    /// that has no name, the whole path.
+    pub fn file_name(&self) -> str {
+        self.path.file_name().unwrap_or(self.path.as_str())
+    }
+
+    /// How far below the root: 0 for the root.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// What the entry is. When links are followed, this is what a link points at.
+    pub fn file_type(&self) -> FileType {
+        self.kind
+    }
+
+    /// Whether the entry is a link, whether or not it is followed.
+    pub fn is_symlink(&self) -> bool {
+        self.link
+    }
+
+    /// What the system knows about the entry; through a link when links are followed.
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        if self.link && !self.kind.is_symlink() {
+            metadata(self.path.as_path())
+        } else {
+            symlink_metadata(self.path.as_path())
+        }
+    }
+}

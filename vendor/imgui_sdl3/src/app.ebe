@@ -1,0 +1,190 @@
+//! Dear ImGui in an SDL window: SDL opens it and reads the input, SDL's renderer draws.
+//!
+//!     let app = imgui_sdl3::App::new("Tool", 1280, 800).unwrap();
+//!     while app.begin_frame() {
+//!         if imgui::begin("Hello") {
+//!             imgui::text("hi");
+//!         }
+//!         imgui::end();
+//!         app.end_frame(imgui::vec4(0.1, 0.1, 0.1, 1.0));
+//!     }
+
+use core::Cell;
+use imgui;
+use imgui::Vec4;
+use sdl3;
+use sdl3::{Event, Renderer, Window};
+
+extern "C" {
+    // ImGui's backends, through dear_bindings' C API
+    fn cImGui_ImplSDL3_InitForSDLRenderer(window: *sdl3::sys::SDL_Window, renderer: *sdl3::sys::SDL_Renderer) -> bool;
+    fn cImGui_ImplSDL3_Shutdown();
+    fn cImGui_ImplSDL3_NewFrame();
+    fn cImGui_ImplSDL3_ProcessEvent(event: *sdl3::sys::SDL_Event) -> bool;
+    fn cImGui_ImplSDLRenderer3_Init(renderer: *sdl3::sys::SDL_Renderer) -> bool;
+    fn cImGui_ImplSDLRenderer3_Shutdown();
+    fn cImGui_ImplSDLRenderer3_NewFrame();
+    fn cImGui_ImplSDLRenderer3_RenderDrawData(draw_data: *imgui::sys::ImDrawData, renderer: *sdl3::sys::SDL_Renderer);
+}
+
+/// The window, its renderer and ImGui's context. Dropping it closes the window, releases
+/// both and stops SDL.
+pub struct App {
+    window: Window,
+    renderer: Renderer,
+    context: imgui::Context,
+    /// The window is shown: false after the user closed it or `close`.
+    open: Cell<bool>,
+    /// The events of the frame, for the program.
+    events: Cell<Vec<Event>>,
+}
+
+impl App {
+    /// Start SDL, open a resizable window of `width` by `height` (scaled up on displays the
+    /// system scales, and with all the pixels of high-density screens) with a renderer that
+    /// waits for the display, and make ImGui's context with the dark style, keyboard and
+    /// gamepad navigation.
+    pub fn new(title: str, width: i32, height: i32) -> Result<App, String> {
+        sdl3::init(sdl3::INIT_VIDEO | sdl3::INIT_GAMEPAD)?;
+        // the display's scale, such as 1.5 for a Windows desktop at 150%: a high-density
+        // screen's extra pixels are in the window's pixel density, which the renderer's scale
+        // takes care of in `draw_ui`
+        let mut scale = sdl3::display_content_scale(sdl3::primary_display());
+        if scale <= 0.0 {
+            scale = 1.0;
+        }
+        let flags = sdl3::WINDOW_RESIZABLE | sdl3::WINDOW_HIGH_PIXEL_DENSITY | sdl3::WINDOW_HIDDEN;
+        let window = Window::new(title, (width as f32 * scale) as i32, (height as f32 * scale) as i32, flags)?;
+        let renderer = match Renderer::new(window) {
+            Ok(r) => r,
+            Err(e) => {
+                window.destroy();
+                return Err(e);
+            }
+        };
+        renderer.set_vsync(1);
+        let context = imgui::create_context();
+        let io = imgui::io();
+        io.set_config_flags(io.config_flags() | imgui::CONFIG_FLAGS_NAV_ENABLE_KEYBOARD | imgui::CONFIG_FLAGS_NAV_ENABLE_GAMEPAD);
+        let style = imgui::style();
+        style.colors_dark();
+        style.scale_all_sizes(scale);
+        unchecked {
+            (*style.raw()).FontScaleDpi = scale;
+            cImGui_ImplSDL3_InitForSDLRenderer(window.raw(), renderer.raw());
+            cImGui_ImplSDLRenderer3_Init(renderer.raw());
+        }
+        window.show();
+        Ok(App { window: window, renderer: renderer, context: context, open: Cell::new(true), events: Cell::new(Vec::new()) })
+    }
+
+    /// Read the input, handing it to ImGui and keeping it for `take_events`, and start an
+    /// ImGui frame; false when the window is to close, and then there is no frame to end.
+    /// While the window is minimised this waits.
+    pub fn begin_frame(&self) -> bool {
+        let mut events = Vec::new();
+        let mut raw = sdl3::sys::SDL_Event { data: [0; 16] };
+        loop {
+            while sdl3::poll_raw(&mut raw) {
+                unchecked {
+                    cImGui_ImplSDL3_ProcessEvent(&raw as *sdl3::sys::SDL_Event);
+                }
+                let event = Event::from_raw(&raw);
+                match &event {
+                    Event::Quit => self.open.set(false),
+                    Event::Window { kind, window_id, .. } => {
+                        if *kind == sdl3::EVENT_WINDOW_CLOSE_REQUESTED && *window_id == self.window.id() {
+                            self.open.set(false);
+                        }
+                    }
+                    _ => {}
+                }
+                events.push(event);
+            }
+            if !self.open.get() {
+                return false;
+            }
+            if self.window.flags() & sdl3::WINDOW_MINIMIZED == 0 {
+                break;
+            }
+            sdl3::delay(10);
+        }
+        self.events.set(events);
+        unchecked {
+            cImGui_ImplSDLRenderer3_NewFrame();
+            cImGui_ImplSDL3_NewFrame();
+        }
+        imgui::new_frame();
+        true
+    }
+
+    /// The events `begin_frame` read for this frame, once: ImGui saw them too, so check
+    /// `imgui::io().want_capture_mouse()` and `want_capture_keyboard()` before acting on them.
+    pub fn take_events(&self) -> Vec<Event> {
+        self.events.replace(Vec::new())
+    }
+
+    /// End the ImGui frame, clear the window to `clear`, draw the frame on it and show it.
+    /// To draw under ImGui with `renderer()`, clear and draw yourself and end with
+    /// `end_frame_over`.
+    pub fn end_frame(&self, clear: Vec4) {
+        unchecked {
+            sdl3::sys::SDL_SetRenderDrawColorFloat(self.renderer.raw(), clear.x, clear.y, clear.z, clear.w);
+            sdl3::sys::SDL_RenderClear(self.renderer.raw());
+        }
+        self.draw_ui();
+        self.renderer.present();
+    }
+
+    /// End the ImGui frame, draw it over what the program drew with `renderer()` since
+    /// `begin_frame` and show it.
+    pub fn end_frame_over(&self) {
+        self.draw_ui();
+        self.renderer.present();
+    }
+
+    /// End the ImGui frame and draw it, without showing it: then `renderer().read_pixels(..)`
+    /// takes a screenshot with ImGui in it, and `renderer().present()` shows the frame.
+    pub fn draw_ui(&self) {
+        imgui::render();
+        let scale = imgui::io().display_framebuffer_scale();
+        unchecked {
+            sdl3::sys::SDL_SetRenderScale(self.renderer.raw(), scale.x, scale.y);
+            cImGui_ImplSDLRenderer3_RenderDrawData(imgui::draw_data(), self.renderer.raw());
+            sdl3::sys::SDL_SetRenderScale(self.renderer.raw(), 1.0, 1.0);
+        }
+    }
+
+    /// Make the next `begin_frame` return false, as the window's close button does.
+    pub fn close(&self) {
+        self.open.set(false);
+    }
+
+    /// Change the window's title.
+    pub fn set_title(&self, title: str) {
+        self.window.set_title(title);
+    }
+
+    /// The SDL window, for SDL calls of your own.
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// The SDL renderer, to draw under ImGui.
+    pub fn renderer(&self) -> Renderer {
+        self.renderer
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unchecked {
+            cImGui_ImplSDLRenderer3_Shutdown();
+            cImGui_ImplSDL3_Shutdown();
+        }
+        self.context.destroy();
+        self.renderer.destroy();
+        self.window.destroy();
+        sdl3::quit();
+    }
+}

@@ -1,0 +1,305 @@
+//! The handles (`World`, `Body`, `Shape`, `Joint`, `Contact`) and the small values that Box3D
+//! passes around: mass data, collision filters, surface materials, spheres and capsules.
+
+use box3d::sys;
+
+/// A physics world: bodies, their shapes and joints, stepped together. Made by [World::new],
+/// released with [World::destroy]. A copy refers to the same world.
+#[copy]
+pub struct World {
+    id: sys::b3WorldId,
+}
+
+/// A rigid body. Made by [World::create_body], released with [Body::destroy] or with its
+/// world. A copy refers to the same body.
+#[copy]
+pub struct Body {
+    id: sys::b3BodyId,
+}
+
+/// A shape attached to a body, which gives it extent, mass and a surface to collide with.
+/// Made by the `add_..` methods of [Body]. A copy refers to the same shape.
+#[copy]
+pub struct Shape {
+    id: sys::b3ShapeId,
+}
+
+/// A constraint between two bodies. Made by the `create_.._joint` methods of [World]; the
+/// methods of each kind of joint are on its own type ([RevoluteJoint], ...), which
+/// [Joint::as_revolute] and the others give. A copy refers to the same joint.
+#[copy]
+pub struct Joint {
+    id: sys::b3JointId,
+}
+
+/// A contact between two shapes, as contact events name it.
+#[copy]
+pub struct Contact {
+    id: sys::b3ContactId,
+}
+
+impl World {
+    /// The id of the world in `box3d::sys`.
+    pub fn raw(self) -> sys::b3WorldId {
+        self.id
+    }
+
+    /// The world with an id from `box3d::sys`.
+    pub fn from_raw(id: sys::b3WorldId) -> World {
+        World { id }
+    }
+
+    /// Whether the world exists: made and not destroyed.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::b3World_IsValid(self.id) }
+    }
+}
+
+impl Body {
+    /// The id of the body in `box3d::sys`.
+    pub fn raw(self) -> sys::b3BodyId {
+        self.id
+    }
+
+    /// The body with an id from `box3d::sys`.
+    pub fn from_raw(id: sys::b3BodyId) -> Body {
+        Body { id }
+    }
+
+    /// Whether the body exists: made and not destroyed.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::b3Body_IsValid(self.id) }
+    }
+}
+
+impl Shape {
+    /// The id of the shape in `box3d::sys`.
+    pub fn raw(self) -> sys::b3ShapeId {
+        self.id
+    }
+
+    /// The shape with an id from `box3d::sys`.
+    pub fn from_raw(id: sys::b3ShapeId) -> Shape {
+        Shape { id }
+    }
+
+    /// Whether the shape exists: made and not destroyed.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::b3Shape_IsValid(self.id) }
+    }
+}
+
+impl Joint {
+    /// The id of the joint in `box3d::sys`.
+    pub fn raw(self) -> sys::b3JointId {
+        self.id
+    }
+
+    /// The joint with an id from `box3d::sys`.
+    pub fn from_raw(id: sys::b3JointId) -> Joint {
+        Joint { id }
+    }
+
+    /// Whether the joint exists: made and not destroyed.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::b3Joint_IsValid(self.id) }
+    }
+}
+
+impl Contact {
+    /// The id of the contact in `box3d::sys`.
+    pub fn raw(self) -> sys::b3ContactId {
+        self.id
+    }
+
+    /// Whether the contact still exists.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::b3Contact_IsValid(self.id) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Values
+
+/// The mass of a body, where its center of mass is, and its rotational inertia there.
+#[copy]
+#[reflect]
+pub struct MassData {
+    /// The mass, usually in kilograms.
+    pub mass: f32,
+    /// The center of mass, relative to the body's origin.
+    pub center: Vec3,
+    /// The rotational inertia about the center of mass, in the body's frame.
+    pub inertia: Matrix3,
+}
+
+impl MassData {
+    fn to_c(self) -> sys::b3MassData {
+        sys::b3MassData { mass: self.mass, center: self.center.to_c(), inertia: self.inertia.to_c() }
+    }
+
+    fn from_c(m: sys::b3MassData) -> MassData {
+        MassData { mass: m.mass, center: Vec3::from_c(m.center), inertia: Matrix3::from_c(m.inertia) }
+    }
+}
+
+/// Which shapes collide: two shapes collide when each one's category is in the other's mask,
+/// unless they share a group index, which decides on its own (positive: always collide,
+/// negative: never).
+#[copy]
+#[reflect]
+pub struct Filter {
+    /// The categories the shape is in, one bit each.
+    pub category_bits: u64,
+    /// The categories the shape collides with.
+    pub mask_bits: u64,
+    /// The group: shapes of the same non-zero group always (positive) or never (negative)
+    /// collide.
+    pub group_index: i32,
+}
+
+impl Filter {
+    /// Box3D's default: in category 1, colliding with everything.
+    pub fn new() -> Filter {
+        Filter::from_c(unchecked { sys::b3DefaultFilter() })
+    }
+
+    fn to_c(self) -> sys::b3Filter {
+        sys::b3Filter { categoryBits: self.category_bits, maskBits: self.mask_bits, groupIndex: self.group_index }
+    }
+
+    fn from_c(f: sys::b3Filter) -> Filter {
+        Filter { category_bits: f.categoryBits, mask_bits: f.maskBits, group_index: f.groupIndex }
+    }
+}
+
+/// Which shapes a query (ray cast, overlap test) finds: a shape is found when its category is
+/// in the query's mask and the query's category is in the shape's mask.
+#[copy]
+#[reflect]
+pub struct QueryFilter {
+    /// The categories of the query.
+    pub category_bits: u64,
+    /// The categories the query finds.
+    pub mask_bits: u64,
+}
+
+impl QueryFilter {
+    /// Box3D's default: finds every shape.
+    pub fn new() -> QueryFilter {
+        let c = unchecked { sys::b3DefaultQueryFilter() };
+        QueryFilter { category_bits: c.categoryBits, mask_bits: c.maskBits }
+    }
+
+    fn to_c(self) -> sys::b3QueryFilter {
+        let mut c = unchecked { sys::b3DefaultQueryFilter() };
+        c.categoryBits = self.category_bits;
+        c.maskBits = self.mask_bits;
+        c
+    }
+
+    fn from_c(f: sys::b3QueryFilter) -> QueryFilter {
+        QueryFilter { category_bits: f.categoryBits, mask_bits: f.maskBits }
+    }
+}
+
+/// How a surface behaves in contact.
+#[copy]
+#[reflect]
+pub struct SurfaceMaterial {
+    /// The Coulomb friction coefficient, usually between 0 and 1.
+    pub friction: f32,
+    /// How much of the speed a collision gives back, between 0 (none) and 1 (all).
+    pub restitution: f32,
+    /// The rolling resistance, usually between 0 and 1.
+    pub rolling_resistance: f32,
+    /// The speed of the surface along itself, for conveyor belts.
+    pub tangent_velocity: Vec3,
+    /// A number of your own, which friction and restitution callbacks are handed.
+    pub user_material_id: u64,
+    /// A color for debug drawing, `0xRRGGBB`; 0 for the default.
+    pub custom_color: u32,
+}
+
+impl SurfaceMaterial {
+    /// Box3D's default material.
+    pub fn new() -> SurfaceMaterial {
+        SurfaceMaterial::from_c(unchecked { sys::b3DefaultSurfaceMaterial() })
+    }
+
+    fn to_c(self) -> sys::b3SurfaceMaterial {
+        sys::b3SurfaceMaterial {
+            friction: self.friction,
+            restitution: self.restitution,
+            rollingResistance: self.rolling_resistance,
+            tangentVelocity: self.tangent_velocity.to_c(),
+            userMaterialId: self.user_material_id,
+            customColor: self.custom_color,
+            padding: 0,
+        }
+    }
+
+    fn from_c(m: sys::b3SurfaceMaterial) -> SurfaceMaterial {
+        SurfaceMaterial {
+            friction: m.friction,
+            restitution: m.restitution,
+            rolling_resistance: m.rollingResistance,
+            tangent_velocity: Vec3::from_c(m.tangentVelocity),
+            user_material_id: m.userMaterialId,
+            custom_color: m.customColor,
+        }
+    }
+}
+
+/// A sphere, in a body's frame.
+#[copy]
+#[reflect]
+pub struct Sphere {
+    /// The center.
+    pub center: Vec3,
+    /// The radius.
+    pub radius: f32,
+}
+
+impl Sphere {
+    /// A sphere of `radius` around `center`.
+    pub fn new(center: Vec3, radius: f32) -> Sphere {
+        Sphere { center, radius }
+    }
+
+    fn to_c(self) -> sys::b3Sphere {
+        sys::b3Sphere { center: self.center.to_c(), radius: self.radius }
+    }
+
+    fn from_c(s: sys::b3Sphere) -> Sphere {
+        Sphere { center: Vec3::from_c(s.center), radius: s.radius }
+    }
+}
+
+/// A capsule: the points within `radius` of the segment from `center1` to `center2`, in a
+/// body's frame.
+#[copy]
+#[reflect]
+pub struct Capsule {
+    /// One end of the segment.
+    pub center1: Vec3,
+    /// The other end of the segment.
+    pub center2: Vec3,
+    /// The radius.
+    pub radius: f32,
+}
+
+impl Capsule {
+    /// A capsule around the segment from `center1` to `center2`.
+    pub fn new(center1: Vec3, center2: Vec3, radius: f32) -> Capsule {
+        Capsule { center1, center2, radius }
+    }
+
+    fn to_c(self) -> sys::b3Capsule {
+        sys::b3Capsule { center1: self.center1.to_c(), center2: self.center2.to_c(), radius: self.radius }
+    }
+
+    fn from_c(c: sys::b3Capsule) -> Capsule {
+        Capsule { center1: Vec3::from_c(c.center1), center2: Vec3::from_c(c.center2), radius: c.radius }
+    }
+}

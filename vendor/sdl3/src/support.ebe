@@ -1,0 +1,113 @@
+//! Helpers the safe functions share: C strings, SDL's error message, pointers to the value
+//! types.
+//!
+//! SDL copies the strings it is given or uses them during the call only. The wrappers copy
+//! their `str` arguments into one buffer per thread that only grows, so a call costs no
+//! allocation; the pointers stay valid until the next wrapper call on the thread.
+
+use core::Cell;
+use core::{alloc, grow};
+use sdl3::sys;
+
+struct Scratch {
+    ptr: Cell<*u8>,
+    cap: Cell<usize>,
+}
+
+#[thread_local]
+static SCRATCH: Scratch = Scratch { ptr: Cell::new(null::<u8>()), cap: Cell::new(0) };
+
+/// Room for at least `size` bytes in the buffer.
+fn scratch(size: usize) -> *u8 {
+    let mut ptr = SCRATCH.ptr.get();
+    let cap = SCRATCH.cap.get();
+    if size > cap {
+        let mut wanted = cap * 2;
+        if wanted < 256 {
+            wanted = 256;
+        }
+        if wanted < size {
+            wanted = size;
+        }
+        unchecked {
+            ptr = if ptr.is_null() { alloc::<u8>(wanted) } else { grow(ptr, wanted) };
+        }
+        SCRATCH.ptr.set(ptr);
+        SCRATCH.cap.set(wanted);
+    }
+    ptr
+}
+
+/// `text` and a NUL at `at`; the address after the NUL.
+unchecked fn put(at: *u8, text: str) -> *u8 {
+    sys::SDL_memcpy(at, text.ptr(), text.len());
+    at.add(text.len()).write(0);
+    at.add(text.len() + 1)
+}
+
+/// A NUL-terminated copy of `text`, valid until the next wrapper call on this thread.
+pub fn cstr(text: str) -> *u8 {
+    let at = scratch(text.len() + 1);
+    unchecked {
+        put(at, text);
+    }
+    at
+}
+
+/// Two NUL-terminated copies, side by side.
+pub fn cstr2(a: str, b: str) -> (*u8, *u8) {
+    let at = scratch(a.len() + b.len() + 2);
+    unchecked {
+        let second = put(at, a);
+        put(second, b);
+        (at, second)
+    }
+}
+
+/// Three NUL-terminated copies, side by side.
+pub fn cstr3(a: str, b: str, c: str) -> (*u8, *u8, *u8) {
+    let at = scratch(a.len() + b.len() + c.len() + 3);
+    unchecked {
+        let second = put(at, a);
+        let third = put(second, b);
+        put(third, c);
+        (at, second, third)
+    }
+}
+
+/// A NUL-terminated C string copied into a `String`; empty for a null pointer.
+pub fn from_c(text: *u8) -> String {
+    if unchecked { text.is_null() } {
+        return String::new();
+    }
+    unchecked { String::from_utf8_lossy(slice_from_raw(text, sys::SDL_strlen(text))) }
+}
+
+/// What SDL says went wrong last on this thread.
+pub fn error() -> String {
+    from_c(unchecked { sys::SDL_GetError() })
+}
+
+/// `Ok` when SDL reports success, else SDL's message.
+pub fn check(ok: bool) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(error()) }
+}
+
+/// Memory SDL allocated and hands over, as a `String`; the memory is freed.
+fn take_c(text: *u8) -> String {
+    let out = from_c(text);
+    unchecked {
+        if !text.is_null() {
+            sys::SDL_free(text);
+        }
+    }
+    out
+}
+
+/// The address of `value`, or null.
+fn ptr_or_null<T>(value: &Option<T>) -> *T {
+    match value {
+        Some(v) => v as *T,
+        None => null::<T>(),
+    }
+}

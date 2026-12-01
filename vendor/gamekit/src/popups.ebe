@@ -1,0 +1,170 @@
+//! Floating text: damage numbers and the like that pop up over a point of the world or the
+//! screen, drift upwards and fade.
+
+use raylib;
+use raylib::{Camera3D, Color, Vector2, Vector3};
+
+/// Where a popup sits: over a point of the world (it follows the camera) or of the screen.
+#[copy]
+#[reflect]
+pub enum Anchor {
+    /// A point of the world, which the popup stays over as the camera moves.
+    World(Vector3),
+    /// A point of the screen, in pixels.
+    Screen(Vector2),
+}
+
+/// One floating text.
+#[reflect]
+pub struct Popup {
+    /// What it says.
+    pub text: String,
+    /// Where it rises from.
+    pub anchor: Anchor,
+    /// The colour of its text.
+    pub color: Color,
+    /// A big one pops larger and shudders at first.
+    pub big: bool,
+    /// Seconds since it appeared, and how long it lasts.
+    pub age: f32,
+    /// Seconds it lasts.
+    pub life: f32,
+    /// Which way it drifts sideways as it rises, from -1 (left) to 1 (right).
+    pub drift: f32,
+}
+
+impl Popup {
+    /// How far through its life it is, from 0 to 1.
+    pub fn progress(&self) -> f32 {
+        if self.life <= 0.0 { 1.0 } else { (self.age / self.life).clamp(0.0, 1.0) }
+    }
+
+    /// Its size relative to the base size: it pops in past its size, settles, then shrinks a
+    /// little as it goes.
+    pub fn scale(&self) -> f32 {
+        let u = self.progress();
+        let peak = if self.big { 2.1 } else { 1.6 };
+        if u < 0.12 {
+            0.4f32.lerp(peak, Ease::BackOut.apply(u / 0.12))
+        } else if u < 0.3 {
+            peak.lerp(1.0, Ease::QuadOut.apply((u - 0.12) / 0.18))
+        } else {
+            1.0f32.lerp(0.85, (u - 0.3) / 0.7)
+        }
+    }
+
+    /// How opaque it is: it comes in fast, holds, and fades over its last third.
+    pub fn alpha(&self) -> f32 {
+        let u = self.progress();
+        if u < 0.06 {
+            u / 0.06
+        } else if u > 2.0 / 3.0 {
+            (1.0 - (u - 2.0 / 3.0) * 3.0).max(0.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// How far it has moved from its anchor, in pixels, `rise` being how high it goes.
+    pub fn offset(&self, rise: f32) -> Vector2 {
+        let u = self.progress();
+        let k = Ease::CubicOut.apply(u);
+        let mut o = Vector2::new(self.drift * rise * 0.3 * k, -rise * k);
+        if self.big && u < 0.22 {
+            let d = 1.0 - u / 0.22;
+            let t = self.age;
+            o = o + Vector2::new((t * 95.0).sin(), (t * 70.0).cos()) * (7.0 * d * d);
+        }
+        o
+    }
+}
+
+/// The floating texts on show. `push` new ones, step them with `update` and draw them with
+/// `draw` after the 3D scene.
+#[reflect]
+pub struct Popups {
+    /// The texts on show.
+    pub items: Vec<Popup>,
+    /// The size of the text before it is scaled, in pixels.
+    pub size: f32,
+    /// How long each lasts, in seconds.
+    pub life: f32,
+    /// How far each rises, in pixels.
+    pub rise: f32,
+    pushed: u32,
+}
+
+impl Popups {
+    /// None on show yet, with text `size` pixels high that lasts 1.25 seconds and rises 80
+    /// pixels.
+    pub fn new(size: f32) -> Popups {
+        Popups { items: Vec::new(), size, life: 1.25, rise: 80.0, pushed: 0 }
+    }
+
+    /// Show `text` in `color`, rising from `anchor`.
+    pub fn push(&mut self, anchor: Anchor, text: str, color: Color) {
+        self.add(anchor, text, color, false);
+    }
+
+    /// One that pops larger and shudders, for a big hit.
+    pub fn push_big(&mut self, anchor: Anchor, text: str, color: Color) {
+        self.add(anchor, text, color, true);
+    }
+
+    fn add(&mut self, anchor: Anchor, text: str, color: Color, big: bool) {
+        // drift to either side in turn, by varying amounts, so close ones do not overlap
+        let drifts = [0.6f32, -0.5, 0.25, -0.8, 0.0, 0.9, -0.3];
+        let drift = drifts[(self.pushed % 7) as usize];
+        self.pushed += 1;
+        self.items.push(Popup { text: String::from(text), anchor, color, big, age: 0.0, life: self.life, drift });
+    }
+
+    /// Move on by `dt` seconds; the ones past their life go.
+    pub fn update(&mut self, dt: f32) {
+        for p in self.items.iter_mut() {
+            p.age += dt;
+        }
+        self.items.retain(|p: &Popup| p.age < p.life);
+    }
+
+    /// How many are on show.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Remove them all.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Draw them, the ones anchored in the world where `camera` sees their points; those
+    /// behind it are left out.
+    pub fn draw(&self, ui: &Ui, camera: Camera3D) {
+        for p in self.items.iter() {
+            let base = match p.anchor {
+                Anchor::World(at) => match project(at, camera) {
+                    Some(s) => s,
+                    None => continue,
+                },
+                Anchor::Screen(at) => at,
+            };
+            let size = self.size * p.scale();
+            let alpha = p.alpha();
+            let text = p.text.as_str();
+            let m = ui.measure(text, size);
+            let at = base + p.offset(self.rise) - m * 0.5;
+            let at = Vector2::new(at.x.round(), at.y.round());
+            ui.text_shadowed(text, at, size, p.color.with_alpha(alpha), Color::black().with_alpha(alpha * alpha));
+        }
+    }
+}
+
+/// Where on the screen `camera` sees the point `position`, or `None` when it is behind the
+/// camera (where raylib's projection would mirror it onto the screen).
+pub fn project(position: Vector3, camera: Camera3D) -> Option<Vector2> {
+    let forward = (camera.target - camera.position).normalize();
+    if (position - camera.position).dot(forward) <= 0.05 {
+        return None;
+    }
+    Some(raylib::world_to_screen(position, camera))
+}

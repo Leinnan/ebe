@@ -1,0 +1,204 @@
+//! What goes wrong with files, streams and sockets: an [Error] carries an [ErrorKind] to
+//! match on, the system's error code, and the path or address it was about.
+
+use core::os;
+
+/// What kind of failure an `Error` is, for code that handles some of them:
+/// `if error.kind == ErrorKind::NotFound { ... }`.
+#[copy]
+pub enum ErrorKind {
+    /// No such file or directory (`ENOENT`).
+    NotFound,
+    /// The program may not do this (`EACCES`, `EPERM`).
+    PermissionDenied,
+    /// The file or directory is there already (`EEXIST`).
+    AlreadyExists,
+    /// An argument that cannot be right: a path with a NUL byte in it, an address that is
+    /// not one.
+    InvalidInput,
+    /// What was read is not what it should be: text that is not UTF-8, a message that
+    /// breaks its protocol.
+    InvalidData,
+    /// The end came before everything that was asked for.
+    UnexpectedEof,
+    /// A write that took nothing.
+    WriteZero,
+    /// A time limit ran out.
+    TimedOut,
+    /// A descriptor that does not wait has nothing to give, or no room, right now.
+    WouldBlock,
+    /// Nothing listens at the address (`ECONNREFUSED`).
+    ConnectionRefused,
+    /// The other side ended the connection abruptly.
+    ConnectionReset,
+    /// The connection was aborted on this side (`ECONNABORTED`).
+    ConnectionAborted,
+    /// Writing to a connection or pipe the other side has closed.
+    BrokenPipe,
+    /// The socket is not connected (`ENOTCONN`).
+    NotConnected,
+    /// Another socket has the address already (`EADDRINUSE`).
+    AddressInUse,
+    /// The address is not one of this machine's (`EADDRNOTAVAIL`).
+    AddressNotAvailable,
+    /// No route to the network (`ENETUNREACH`).
+    NetworkUnreachable,
+    /// No route to the host (`EHOSTUNREACH`).
+    HostUnreachable,
+    /// No address was found for a host name.
+    NotResolved,
+    /// A file was wanted and the path is a directory (`EISDIR`).
+    IsADirectory,
+    /// A directory was wanted, or a part of the path is not one (`ENOTDIR`).
+    NotADirectory,
+    /// A directory to remove still has entries (`ENOTEMPTY`).
+    DirectoryNotEmpty,
+    /// Something this system cannot do.
+    Unsupported,
+    /// Any other failure; the error's `code` says which, when the system gave one.
+    Other,
+}
+
+impl ErrorKind {
+    /// The kind of failure an error code of the system stands for.
+    pub fn from_code(code: i32) -> ErrorKind {
+        if code == os::ENOENT {
+            return ErrorKind::NotFound;
+        }
+        if code == os::EACCES || code == os::EPERM {
+            return ErrorKind::PermissionDenied;
+        }
+        if code == os::EEXIST {
+            return ErrorKind::AlreadyExists;
+        }
+        if code == os::EINVAL {
+            return ErrorKind::InvalidInput;
+        }
+        if code == os::ETIMEDOUT {
+            return ErrorKind::TimedOut;
+        }
+        if code == os::EAGAIN {
+            return ErrorKind::WouldBlock;
+        }
+        if code == os::ECONNREFUSED {
+            return ErrorKind::ConnectionRefused;
+        }
+        if code == os::ECONNRESET {
+            return ErrorKind::ConnectionReset;
+        }
+        if code == os::ECONNABORTED {
+            return ErrorKind::ConnectionAborted;
+        }
+        if code == os::EPIPE {
+            return ErrorKind::BrokenPipe;
+        }
+        if code == os::ENOTCONN {
+            return ErrorKind::NotConnected;
+        }
+        if code == os::EADDRINUSE {
+            return ErrorKind::AddressInUse;
+        }
+        if code == os::EADDRNOTAVAIL {
+            return ErrorKind::AddressNotAvailable;
+        }
+        if code == os::ENETUNREACH {
+            return ErrorKind::NetworkUnreachable;
+        }
+        if code == os::EHOSTUNREACH {
+            return ErrorKind::HostUnreachable;
+        }
+        if code == os::EISDIR {
+            return ErrorKind::IsADirectory;
+        }
+        if code == os::ENOTDIR {
+            return ErrorKind::NotADirectory;
+        }
+        if code == os::ENOTEMPTY {
+            return ErrorKind::DirectoryNotEmpty;
+        }
+        if code == os::EOPNOTSUPP {
+            return ErrorKind::Unsupported;
+        }
+        ErrorKind::Other
+    }
+
+    /// The kind in a few words, as an error message says it.
+    pub fn describe(&self) -> str {
+        match self {
+            ErrorKind::NotFound => "not found",
+            ErrorKind::PermissionDenied => "permission denied",
+            ErrorKind::AlreadyExists => "already exists",
+            ErrorKind::InvalidInput => "invalid input",
+            ErrorKind::InvalidData => "invalid data",
+            ErrorKind::UnexpectedEof => "unexpected end",
+            ErrorKind::WriteZero => "nothing could be written",
+            ErrorKind::TimedOut => "timed out",
+            ErrorKind::WouldBlock => "would block",
+            ErrorKind::ConnectionRefused => "connection refused",
+            ErrorKind::ConnectionReset => "connection reset",
+            ErrorKind::ConnectionAborted => "connection aborted",
+            ErrorKind::BrokenPipe => "the other side has closed",
+            ErrorKind::NotConnected => "not connected",
+            ErrorKind::AddressInUse => "address in use",
+            ErrorKind::AddressNotAvailable => "address not available",
+            ErrorKind::NetworkUnreachable => "network unreachable",
+            ErrorKind::HostUnreachable => "host unreachable",
+            ErrorKind::NotResolved => "no address found",
+            ErrorKind::IsADirectory => "is a directory",
+            ErrorKind::NotADirectory => "not a directory",
+            ErrorKind::DirectoryNotEmpty => "directory not empty",
+            ErrorKind::Unsupported => "not supported",
+            ErrorKind::Other => "failed",
+        }
+    }
+}
+
+/// Why an operation on a file, a stream or a socket failed: its `kind`, the error code of
+/// the system when there was one (zero otherwise), and what it was about, a path or an
+/// address. `{}` prints it as `notes.txt: not found`.
+pub struct Error {
+    /// What kind of failure it is.
+    pub kind: ErrorKind,
+    /// The error code of the system, as in [core::os], or zero when no call of the
+    /// system failed.
+    pub code: i32,
+    /// What the operation was about: a path, an address, `<stdin>`; empty when nothing.
+    pub detail: String,
+}
+
+impl Error {
+    /// An error of a kind, about `detail`, that no call of the system reported.
+    pub fn new(kind: ErrorKind, detail: str) -> Error {
+        Error { kind, code: 0, detail: String::from(detail) }
+    }
+
+    /// The error a code of the system stands for.
+    pub fn from_code(code: i32, detail: str) -> Error {
+        Error { kind: ErrorKind::from_code(code), code, detail: String::from(detail) }
+    }
+
+    /// The error the last failed call of the system on this thread reported.
+    pub fn last(detail: str) -> Error {
+        Error::from_code(os::errno(), detail)
+    }
+
+    /// Whether the error is of `kind`.
+    pub fn is(&self, kind: ErrorKind) -> bool {
+        self.kind == kind
+    }
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        if !self.detail.is_empty() {
+            out.push_str(self.detail.as_str());
+            out.push_str(": ");
+        }
+        out.push_str(self.kind.describe());
+        if self.kind == ErrorKind::Other && self.code != 0 {
+            out.push_str(" (error ");
+            fmt_into(&self.code, out);
+            out.push_str(")");
+        }
+    }
+}

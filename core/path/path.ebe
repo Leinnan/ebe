@@ -1,0 +1,755 @@
+//! Paths of files and directories, as the system writes them. On Unix parts are separated
+//! by `/`, and a path that starts with `/` begins at the root. On Windows `\` separates
+//! parts as well as `/`, and a path can start with a prefix: a drive (`C:`), a share
+//! (`\\server\share`) or a verbatim or device path (`\\?\..`, `\\.\..`).
+//!
+//! [Path] is a view of a path in text that belongs to something else, and copies freely as
+//! a `str` does; [PathBuf] owns its text and is built up a part at a time with
+//! [PathBuf::push]. Both take a path apart ([Path::components], [Path::parent],
+//! [Path::file_name], [Path::extension]) and put one together ([Path::join],
+//! [Path::with_extension]). Two paths are equal when their parts are, so `a//b/` is `a/b`.
+//!
+//! Everything here works on the text alone and never looks at the disk: [Path::normalize]
+//! cannot know that a part is a link, and nothing checks that a path exists. Reading,
+//! writing and listing is [core::fs], which takes any [AsPath] (a `str`, a `String`, a
+//! [Path] or a [PathBuf]) wherever it wants a path, and [core::glob] matches paths against
+//! wildcard patterns.
+
+use core::{fmt_str_debug, hash_mix, hash_str, str_cmp};
+
+/// A path, seen in text that belongs to something else: a `str`, a `String` or a
+/// `PathBuf`. It is a view and copies freely, as a `str` does.
+///
+/// ```
+/// let p = Path::new("src/net/tcp.ebe");
+/// p.file_name()     // Some("tcp.ebe")
+/// p.extension()     // Some("ebe")
+/// p.parent()        // Some(Path("src/net"))
+/// p.join("x")       // PathBuf("src/net/tcp.ebe/x")
+/// ```
+///
+/// Two paths are equal when their parts are: `a//b/` and `a/./b` are the same path as
+/// `a/b`, while `a/../b` is not the same as `b`, since `a` may be a link.
+#[copy]
+#[reflect]
+pub struct Path {
+    text: str,
+}
+
+/// One part of a path.
+#[copy]
+pub enum Component {
+    /// What a Windows path starts with before its root: `C:`, `\\server\share`. Never on
+    /// Unix.
+    Prefix(str),
+    /// The `/` (on Windows also `\`) an absolute path starts with, after its prefix.
+    RootDir,
+    /// A `.` at the start of a relative path.
+    CurDir,
+    /// `..`.
+    ParentDir,
+    /// A name.
+    Normal(str),
+}
+
+impl Component {
+    /// The part as it is written: the prefix, the separator, `.`, `..` or the name.
+    pub fn text(&self) -> str {
+        match self {
+            Component::Prefix(prefix) => *prefix,
+            Component::RootDir => SEPARATOR,
+            Component::CurDir => ".",
+            Component::ParentDir => "..",
+            Component::Normal(name) => *name,
+        }
+    }
+}
+
+impl Fmt for Component {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.text());
+    }
+}
+
+impl Path {
+    /// The path written in `text`, which it views without copying.
+    pub fn new(text: str) -> Path {
+        Path { text }
+    }
+
+    /// Whether the path starts at the root. On Windows that takes a prefix as well:
+    /// `C:\x` and `\\server\share\x` are absolute, `\x` and `C:x` are not.
+    #[cfg(family = "unix")]
+    pub fn is_absolute(&self) -> bool {
+        self.text.starts_with("/")
+    }
+
+    /// Whether the path starts at the root. On Windows that takes a prefix as well:
+    /// `C:\x` and `\\server\share\x` are absolute, `\x` and `C:x` are not.
+    #[cfg(os = "windows")]
+    pub fn is_absolute(&self) -> bool {
+        let bytes = self.text.bytes();
+        let prefix = prefix_len(self.text);
+        if prefix == 0 {
+            return false;
+        }
+        // a share, a verbatim and a device path stand at a root of their own
+        is_separator(bytes[0]) || (prefix < bytes.len() && is_separator(bytes[prefix]))
+    }
+
+    /// Whether the path does not start at the root: `a/b`, and on Windows also `\x` and
+    /// `C:x`, which are taken from the current drive.
+    pub fn is_relative(&self) -> bool {
+        !self.is_absolute()
+    }
+
+    /// Whether the path is the empty text, which names no file.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The parts of the path, in order. Separators are not parts, nor is a `.` that does
+    /// not start the path.
+    pub fn components(&self) -> Components {
+        Components { text: self.text, at: 0, front: true }
+    }
+
+    /// The last part, when it is a name: `None` for `/`, for the empty path and for a
+    /// path that ends in `..`.
+    pub fn file_name(&self) -> Option<str> {
+        match last_part(self.text) {
+            Some((Component::Normal(name), _)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Everything before the last part: `None` for `/` and for the empty path. The parent
+    /// of a single relative name is the empty path.
+    pub fn parent(&self) -> Option<Path> {
+        match last_part(self.text) {
+            Some((Component::RootDir, _)) => None,
+            Some((Component::Prefix(_), _)) => None,
+            Some((_, start)) => {
+                let mut end = start;
+                let floor = root_end(self.text);
+                while end > floor && is_separator(self.text.bytes()[end - 1]) {
+                    end -= 1;
+                }
+                Some(Path { text: self.text.slice(0, end) })
+            }
+            None => None,
+        }
+    }
+
+    /// The file name without its extension: `archive.tar` for `archive.tar.gz`, `.bashrc`
+    /// for `.bashrc`.
+    pub fn file_stem(&self) -> Option<str> {
+        let name = self.file_name()?;
+        match extension_dot(name) {
+            Some(dot) => Some(name.slice(0, dot)),
+            None => Some(name),
+        }
+    }
+
+    /// What follows the last `.` of the file name: `gz` for `archive.tar.gz`. A name that
+    /// starts with its only `.`, such as `.bashrc`, has none.
+    pub fn extension(&self) -> Option<str> {
+        let name = self.file_name()?;
+        let dot = extension_dot(name)?;
+        Some(name.slice(dot + 1, name.len()))
+    }
+
+    /// This path with `more` after it. An absolute `more` replaces the path.
+    pub fn join<P: AsPath>(&self, more: P) -> PathBuf {
+        let mut out = self.to_path_buf();
+        out.push(more);
+        out
+    }
+
+    /// This path with its extension replaced by `extension`, or taken away when
+    /// `extension` is empty.
+    pub fn with_extension(&self, extension: str) -> PathBuf {
+        let mut out = self.to_path_buf();
+        out.set_extension(extension);
+        out
+    }
+
+    /// This path with its file name replaced by `name`.
+    pub fn with_file_name(&self, name: str) -> PathBuf {
+        let mut out = self.to_path_buf();
+        out.set_file_name(name);
+        out
+    }
+
+    /// Whether `base` is the first parts of this path, part by part: `/usr/lib` starts with
+    /// `/usr` but not with `/us`.
+    pub fn starts_with<P: AsPath>(&self, base: P) -> bool {
+        self.strip_prefix(base).is_some()
+    }
+
+    /// Whether `tail` is the last parts of this path, part by part.
+    pub fn ends_with<P: AsPath>(&self, tail: P) -> bool {
+        let mine = self.parts();
+        let theirs = tail.as_path().parts();
+        if theirs.len() > mine.len() {
+            return false;
+        }
+        let skip = mine.len() - theirs.len();
+        let mut i = 0;
+        while i < theirs.len() {
+            if !same_part(mine[skip + i], theirs[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// What is left of this path after `base`, when it starts with `base`:
+    /// `Path::new("/usr/lib/x").strip_prefix("/usr")` is `lib/x`.
+    pub fn strip_prefix<P: AsPath>(&self, base: P) -> Option<Path> {
+        let mut mine = self.components();
+        let mut theirs = base.as_path().components();
+        loop {
+            let before = mine.at;
+            match theirs.next() {
+                None => {
+                    let mut rest = self.text.slice(before, self.text.len());
+                    while !rest.is_empty() && is_separator(rest.bytes()[0]) {
+                        rest = rest.slice(1, rest.len());
+                    }
+                    return Some(Path { text: rest });
+                }
+                Some(part) => match mine.next() {
+                    Some(own) => {
+                        if !same_part(own, part) {
+                            return None;
+                        }
+                    }
+                    None => return None,
+                },
+            }
+        }
+    }
+
+    /// The path with `.` parts taken out and each `..` taken out with the name before it,
+    /// worked out from the text alone. A `..` at the start of a relative path stays, one
+    /// right after the root goes. An empty result is `.`.
+    ///
+    /// When a part is a link, `a/link/..` and `a` can be different directories: use
+    /// `fs::canonicalize` to follow links.
+    pub fn normalize(&self) -> PathBuf {
+        let mut kept: Vec<Component> = Vec::new();
+        let mut absolute = false;
+        let mut prefix = "";
+        for part in self.components() {
+            match part {
+                Component::Prefix(text) => prefix = text,
+                Component::RootDir => absolute = true,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let last = kept.len();
+                    if last > 0 && is_normal(kept[last - 1]) {
+                        kept.pop();
+                    } else if !absolute {
+                        kept.push(part);
+                    }
+                }
+                Component::Normal(_) => kept.push(part),
+            }
+        }
+        let mut text = String::from(prefix);
+        if absolute {
+            text.push_str(SEPARATOR);
+        }
+        let mut i = 0;
+        while i < kept.len() {
+            if i > 0 {
+                text.push_str(SEPARATOR);
+            }
+            text.push_str(kept[i].text());
+            i += 1;
+        }
+        if text.is_empty() {
+            text.push_str(".");
+        }
+        PathBuf::from_string(text)
+    }
+
+    /// The paths this one is in, from itself up: `a/b/c`, `a/b`, `a`, and the empty path.
+    pub fn ancestors(&self) -> Vec<Path> {
+        let mut out: Vec<Path> = Vec::new();
+        let mut at = Some(*self);
+        while let Some(path) = at {
+            out.push(path);
+            at = path.parent();
+        }
+        out
+    }
+
+    /// An owned copy.
+    pub fn to_path_buf(&self) -> PathBuf {
+        PathBuf::from(self.text)
+    }
+
+    fn parts(&self) -> Vec<Component> {
+        let mut out: Vec<Component> = Vec::new();
+        for part in self.components() {
+            out.push(part);
+        }
+        out
+    }
+}
+
+impl AsStr for Path {
+    fn as_str(&self) -> str {
+        self.text
+    }
+}
+
+impl Fmt for Path {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.text);
+    }
+}
+
+impl Path {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, out: &mut String) {
+        fmt_str_debug(out, self.text);
+    }
+}
+
+impl Eq for Path {
+    fn eq(&self, other: &Path) -> bool {
+        compare(*self, *other) == Ordering::Equal
+    }
+}
+
+impl Ord for Path {
+    /// Paths are ordered part by part.
+    fn cmp(&self, other: &Path) -> Ordering {
+        compare(*self, *other)
+    }
+}
+
+impl Hash for Path {
+    fn hash(&self, state: u64) -> u64 {
+        let mut h = state;
+        for part in self.components() {
+            h = hash_str(h, part.text());
+        }
+        hash_mix(h, 47)
+    }
+}
+
+/// The parts of a path, as `Path::components` hands them out.
+pub struct Components {
+    text: str,
+    at: usize,
+    front: bool,
+}
+
+impl Iterator for Components {
+    type Item = Component;
+
+    fn next(&mut self) -> Option<Component> {
+        let bytes = self.text.bytes();
+        if self.front {
+            if self.at == 0 {
+                let prefix = prefix_len(self.text);
+                if prefix > 0 {
+                    // the root, if any, comes on the next call
+                    self.at = prefix;
+                    return Some(Component::Prefix(self.text.slice(0, prefix)));
+                }
+            }
+            self.front = false;
+            if self.at < bytes.len() && is_separator(bytes[self.at]) {
+                while self.at < bytes.len() && is_separator(bytes[self.at]) {
+                    self.at += 1;
+                }
+                return Some(Component::RootDir);
+            }
+            let end = part_end(bytes, self.at);
+            if end == self.at + 1 && bytes[self.at] == b'.' {
+                self.at = skip_slashes(bytes, end);
+                return Some(Component::CurDir);
+            }
+        }
+        loop {
+            if self.at >= bytes.len() {
+                return None;
+            }
+            let start = self.at;
+            let end = part_end(bytes, start);
+            self.at = skip_slashes(bytes, end);
+            let part = self.text.slice(start, end);
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                return Some(Component::ParentDir);
+            }
+            return Some(Component::Normal(part));
+        }
+    }
+}
+
+/// A path that owns its text, which can be built up a part at a time.
+///
+/// ```
+/// let mut p = PathBuf::from("/var/log");
+/// p.push("app");
+/// p.push("today.log");
+/// p.set_extension("old");     // /var/log/app/today.old
+/// ```
+///
+/// It has every method of `Path`. A function that takes any path (`P: AsPath`) takes a
+/// `PathBuf` that is kept as `p.as_path()`, the way a `String` is passed as `as_str()`.
+#[reflect]
+pub struct PathBuf {
+    text: String,
+    /// The text as a `Path`, for `Deref`. It is made again after every change; the text
+    /// stays where it is when the `PathBuf` moves, so the view stays right.
+    view: Path,
+}
+
+impl PathBuf {
+    /// The empty path, to push parts onto.
+    pub fn new() -> PathBuf {
+        PathBuf::from_string(String::new())
+    }
+
+    /// A path that owns a copy of `text`.
+    pub fn from(text: str) -> PathBuf {
+        PathBuf::from_string(String::from(text))
+    }
+
+    /// A path that owns `text`, which it takes without copying.
+    pub fn from_string(text: String) -> PathBuf {
+        let mut out = PathBuf { text, view: Path { text: "" } };
+        out.refresh();
+        out
+    }
+
+    /// The path as a [Path] viewing its text, valid while this `PathBuf` is not changed.
+    pub fn as_path(&self) -> Path {
+        self.view
+    }
+
+    /// The text of the path, given up without copying.
+    pub fn into_string(self) -> String {
+        let mut me = self;
+        core::replace(&mut me.text, String::new())
+    }
+
+    /// Add `more` at the end, with a separator between. An absolute `more` replaces the
+    /// path. On Windows so does one with a prefix, and one that starts at the root keeps
+    /// only the prefix of this path: `C:\a` with `\b` is `C:\b`.
+    pub fn push<P: AsPath>(&mut self, more: P) {
+        let more = more.as_path().text;
+        let own_prefix = prefix_len(self.text.as_str());
+        if prefix_len(more) > 0 || (own_prefix == 0 && more.starts_with("/")) {
+            self.text.clear();
+        } else if !more.is_empty() && is_separator(more.bytes()[0]) {
+            self.text.truncate(own_prefix);
+        } else if !self.text.is_empty() && !ends_with_separator(self.text.as_str()) && !more.is_empty()
+            && !(own_prefix == self.text.len() && is_drive(self.text.as_str()))
+        {
+            // `C:` with `x` is `C:x`, relative to the working directory of that drive
+            self.text.push_str(SEPARATOR);
+        }
+        self.text.push_str(more);
+        self.refresh();
+    }
+
+    /// Take the last part away; `false` when there is no parent to go to.
+    pub fn pop(&mut self) -> bool {
+        match self.view.parent() {
+            Some(parent) => {
+                let len = parent.text.len();
+                self.text.truncate(len);
+                self.refresh();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace the file name, or add `name` when there is none.
+    pub fn set_file_name(&mut self, name: str) {
+        if self.view.file_name().is_some() {
+            self.pop();
+        }
+        self.push(name);
+    }
+
+    /// Replace the extension of the file name with `extension`, or take it away when
+    /// `extension` is empty. `false` when there is no file name.
+    pub fn set_extension(&mut self, extension: str) -> bool {
+        let stem = match self.view.file_stem() {
+            Some(stem) => stem,
+            None => return false,
+        };
+        let mut name = String::from(stem);
+        if !extension.is_empty() {
+            name.push_str(".");
+            name.push_str(extension);
+        }
+        self.set_file_name(name.as_str());
+        true
+    }
+
+    fn refresh(&mut self) {
+        let text = self.text.as_str();
+        // a trailing `/` stays in the text: it says the path is a directory
+        self.view = Path { text };
+    }
+}
+
+impl Deref for PathBuf {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.view
+    }
+}
+
+impl Clone for PathBuf {
+    fn clone(&self) -> PathBuf {
+        PathBuf::from(self.text.as_str())
+    }
+}
+
+impl Fmt for PathBuf {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.text.as_str());
+    }
+}
+
+impl PathBuf {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, out: &mut String) {
+        fmt_str_debug(out, self.text.as_str());
+    }
+}
+
+impl Eq for PathBuf {
+    fn eq(&self, other: &PathBuf) -> bool {
+        compare(self.view, other.view) == Ordering::Equal
+    }
+}
+
+impl Ord for PathBuf {
+    fn cmp(&self, other: &PathBuf) -> Ordering {
+        compare(self.view, other.view)
+    }
+}
+
+impl Hash for PathBuf {
+    fn hash(&self, state: u64) -> u64 {
+        self.view.hash(state)
+    }
+}
+
+/// Anything a path can be seen in: `str`, `String`, `Path` and `PathBuf`. Functions that
+/// take a path take one of these: `fs::read("notes.txt")`, `fs::read(dir.join("x"))`.
+pub trait AsPath {
+    /// The path, as a view of this value's text.
+    fn as_path(&self) -> Path;
+}
+
+impl AsPath for str {
+    fn as_path(&self) -> Path {
+        Path { text: *self }
+    }
+}
+
+impl AsPath for String {
+    fn as_path(&self) -> Path {
+        Path { text: self.as_str() }
+    }
+}
+
+impl AsPath for Path {
+    fn as_path(&self) -> Path {
+        *self
+    }
+}
+
+impl AsPath for PathBuf {
+    fn as_path(&self) -> Path {
+        self.view
+    }
+}
+
+/// What goes between the parts of a path this module puts together.
+#[cfg(family = "unix")]
+pub const SEPARATOR: str = "/";
+/// What goes between the parts of a path this module puts together.
+#[cfg(os = "windows")]
+pub const SEPARATOR: str = "\\";
+
+/// Whether a byte separates the parts of a path: `/`, and on Windows `\` as well.
+#[cfg(family = "unix")]
+pub fn is_separator(b: u8) -> bool {
+    b == b'/'
+}
+
+/// Whether a byte separates the parts of a path: `/`, and on Windows `\` as well.
+#[cfg(os = "windows")]
+pub fn is_separator(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+fn ends_with_separator(text: str) -> bool {
+    let bytes = text.bytes();
+    bytes.len() > 0 && is_separator(bytes[bytes.len() - 1])
+}
+
+/// How long the prefix a path starts with is: never anything on Unix.
+#[cfg(family = "unix")]
+fn prefix_len(text: str) -> usize {
+    0
+}
+
+/// How long the prefix of a Windows path is: `C:`, `\\server\share`, `\\?\UNC\server\share`,
+/// `\\?\C:`, or `\\?\` and `\\.\` with the name after them.
+#[cfg(os = "windows")]
+fn prefix_len(text: str) -> usize {
+    let bytes = text.bytes();
+    if is_drive(text) {
+        return 2;
+    }
+    if bytes.len() < 2 || !is_separator(bytes[0]) || !is_separator(bytes[1]) {
+        return 0;
+    }
+    if bytes.len() >= 4 && (bytes[2] == b'?' || bytes[2] == b'.') && is_separator(bytes[3]) {
+        let rest = text.slice(4, text.len());
+        if rest.len() >= 4 && (rest.starts_with("UNC\\") || rest.starts_with("UNC/")) {
+            return 8 + share_len(rest.slice(4, rest.len()));
+        }
+        if is_drive(rest) {
+            return 6;
+        }
+        return 4 + part_end(rest.bytes(), 0);
+    }
+    2 + share_len(text.slice(2, text.len()))
+}
+
+/// The length of `server\share` at the start of `text`.
+#[cfg(os = "windows")]
+fn share_len(text: str) -> usize {
+    let bytes = text.bytes();
+    let server = part_end(bytes, 0);
+    if server >= bytes.len() {
+        return server;
+    }
+    part_end(bytes, server + 1)
+}
+
+/// Whether `text` starts with a drive: a letter and a colon.
+fn is_drive(text: str) -> bool {
+    let bytes = text.bytes();
+    bytes.len() >= 2 && bytes[1] == b':' && ((bytes[0] >= b'a' && bytes[0] <= b'z') || (bytes[0] >= b'A' && bytes[0] <= b'Z'))
+        && prefix_drives()
+}
+
+#[cfg(family = "unix")]
+fn prefix_drives() -> bool {
+    false
+}
+
+#[cfg(os = "windows")]
+fn prefix_drives() -> bool {
+    true
+}
+
+/// Where the root of a path ends: after its prefix and the separator that follows it.
+fn root_end(text: str) -> usize {
+    let prefix = prefix_len(text);
+    let bytes = text.bytes();
+    if prefix < bytes.len() && is_separator(bytes[prefix]) { prefix + 1 } else { prefix }
+}
+
+fn part_end(bytes: [u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && !is_separator(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn skip_slashes(bytes: [u8], start: usize) -> usize {
+    let mut at = start;
+    while at < bytes.len() && is_separator(bytes[at]) {
+        at += 1;
+    }
+    at
+}
+
+/// The last part of `text` and the offset it starts at.
+fn last_part(text: str) -> Option<(Component, usize)> {
+    let mut parts = Components { text, at: 0, front: true };
+    let mut last: Option<(Component, usize)> = None;
+    loop {
+        let start = skip_slashes(text.bytes(), parts.at);
+        match parts.next() {
+            Some(part) => {
+                let at = match part {
+                    Component::Prefix(_) => 0,
+                    Component::RootDir => prefix_len(text),
+                    _ => start,
+                };
+                last = Some((part, at));
+            }
+            None => return last,
+        }
+    }
+}
+
+/// Where the `.` before the extension of a file name is.
+fn extension_dot(name: str) -> Option<usize> {
+    if name == ".." {
+        return None;
+    }
+    let bytes = name.bytes();
+    let mut i = bytes.len();
+    while i > 1 {
+        i -= 1;
+        if bytes[i] == b'.' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_normal(part: Component) -> bool {
+    match part {
+        Component::Normal(_) => true,
+        _ => false,
+    }
+}
+
+fn same_part(a: Component, b: Component) -> bool {
+    a.text() == b.text()
+}
+
+fn compare(a: Path, b: Path) -> Ordering {
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = str_cmp(x.text(), y.text());
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
+}

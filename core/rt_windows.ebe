@@ -1,0 +1,108 @@
+//! The calls the runtime makes, as Windows provides them. They keep the names of their Unix
+//! counterparts so the runtime reads the same on every system; only the compiler's runtime
+//! uses them.
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetCurrentThreadId() -> u32;
+    fn SwitchToThread() -> i32;
+    fn FlsAlloc(callback: fn(*u8)) -> u32;
+    fn FlsGetValue(index: u32) -> *u8;
+    fn FlsSetValue(index: u32, value: *u8) -> i32;
+    fn GetCommandLineW() -> *u16;
+    fn LocalFree(memory: *u8) -> *u8;
+    fn _set_abort_behavior(flags: u32, mask: u32) -> u32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "shell32")]
+extern "C" {
+    fn CommandLineToArgvW(line: *u16, count: *i32) -> **u16;
+}
+
+/// Whether standard input (0), output (1) or error (2) is a console.
+#[cfg(os = "windows")]
+fn isatty(fd: i32) -> i32 {
+    if core::os::is_console(core::os::std_handle(fd)) { 1 } else { 0 }
+}
+
+/// Write to standard output (1) or error (2), as the runtime does.
+#[cfg(os = "windows")]
+fn write(fd: i32, bytes: *u8, count: usize) -> isize {
+    match core::os::write_handle(core::os::std_handle(fd), unchecked { slice_from_raw(bytes, count) }) {
+        Ok(done) => done as isize,
+        Err(_) => -1,
+    }
+}
+
+#[cfg(os = "windows")]
+fn pthread_self() -> usize {
+    unchecked { GetCurrentThreadId() as usize }
+}
+
+#[cfg(os = "windows")]
+fn sched_yield() -> i32 {
+    unchecked {
+        SwitchToThread();
+    }
+    0
+}
+
+/// A slot every thread has a value of its own in, as fiber-local storage: unlike thread-local
+/// storage it calls `destroy` with a thread's value when the thread ends.
+#[cfg(os = "windows")]
+fn pthread_key_create(key: *usize, destroy: fn(*u8)) -> i32 {
+    unchecked {
+        let index = FlsAlloc(destroy);
+        if index == 0xFFFFFFFF {
+            return 1;
+        }
+        key.write(index as usize);
+    }
+    0
+}
+
+#[cfg(os = "windows")]
+fn pthread_getspecific(key: usize) -> *u8 {
+    unchecked { FlsGetValue(key as u32) }
+}
+
+#[cfg(os = "windows")]
+fn pthread_setspecific(key: usize, value: *u8) -> i32 {
+    if unchecked { FlsSetValue(key as u32, value) } == 0 { 1 } else { 0 }
+}
+
+/// Before `abort`: end at once, without the C library's message box or a report to
+/// Windows Error Reporting, as a failed program on Unix ends.
+#[cfg(os = "windows")]
+pub fn quiet_abort() {
+    // _WRITE_ABORT_MSG | _CALL_REPORTFAULT
+    unchecked {
+        _set_abort_behavior(0, 3);
+    }
+}
+
+/// Nothing to do on Unix, where `abort` ends the program quietly already.
+#[cfg(family = "unix")]
+pub fn quiet_abort() {}
+
+/// The arguments of the program as Windows keeps them, in UTF-16, so that none is lost to
+/// the code page `main`'s narrow arguments are in.
+#[cfg(os = "windows")]
+fn program_args() -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    unchecked {
+        let mut count: i32 = 0;
+        let list = CommandLineToArgvW(GetCommandLineW(), &mut count as *i32);
+        if list.is_null() {
+            return args;
+        }
+        let mut i = 0;
+        while i < count {
+            args.push(core::os::from_wide_ptr(list.add(i as usize).read()));
+            i += 1;
+        }
+        LocalFree(list as *u8);
+    }
+    args
+}

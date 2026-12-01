@@ -1,0 +1,484 @@
+//! Wildcard patterns for paths, as shells write them: `*.ebe`, `src/**/test_?.ebe`,
+//! `{docs,examples}/*.md`.
+//!
+//! A [Pattern] is compiled once and says whether a path [Pattern::matches] it; the free
+//! function [matches] does the same for a pattern used once. [glob] finds the paths that
+//! exist and match, sorted, by walking the directories below the pattern's first wildcard
+//! with [core::fs::walk]. Matching itself works on the text of a path alone, part by part,
+//! as [core::path::Path::components] splits it, and never touches the disk.
+//!
+//! As in shells, a name that starts with `.` is matched only by a pattern part that starts
+//! with `.`: `*` does not match `.git` and `**` does not go into it. On Windows `\`
+//! separates parts as `/` does and is no escape, so a pattern can start with a path of the
+//! system's own; write `[*]` for a literal `*` there.
+
+use core::fs;
+use core::io::{Error, ErrorKind};
+use core::path::{AsPath, Component, Path, PathBuf};
+
+/// One piece of a part of a pattern.
+enum Token {
+    Literal(char),
+    /// `*`: any number of characters.
+    Star,
+    /// `?`: one character.
+    One,
+    /// `[a-z_]` or `[!0-9]`: one character from (or not from) the ranges.
+    Class(bool, Vec<(char, char)>),
+}
+
+/// One part of a pattern between `/`s.
+enum Part {
+    /// `**`: any number of whole parts, none of which starts with `.`.
+    AnyParts,
+    Tokens(Vec<Token>, bool),
+}
+
+/// A wildcard pattern for paths:
+///
+/// | Pattern | Matches |
+/// |---|---|
+/// | `*` | any characters within one part of a path, but not a `/` |
+/// | `?` | one character |
+/// | `[abc]`, `[a-z]`, `[!0-9]` | one character from the set, or not from it |
+/// | `**` | as a whole part, any number of directories: `src/**/*.ebe` |
+/// | `{a,b}` | either `a` or `b`: `*.{ebe,md}` |
+/// | `\*` | a `*` itself |
+///
+/// A name that starts with `.` is matched only by a pattern part that starts with `.`, as
+/// shells do: `*` does not match `.git`, and `**` does not go into it. Paths are compared
+/// part by part, so `a//b` matches `a/b`.
+///
+/// ```
+/// let sources = Pattern::new("src/**/*.ebe")?;
+/// sources.matches("src/net/tcp.ebe")     // true
+/// sources.matches("src/.hidden/x.ebe")   // false
+/// ```
+pub struct Pattern {
+    text: String,
+    /// The pattern after `{,}` is worked out: each of these is one way to match.
+    choices: Vec<Choice>,
+}
+
+struct Choice {
+    absolute: bool,
+    parts: Vec<Part>,
+}
+
+impl Pattern {
+    /// `ErrorKind::InvalidInput` for a `[` or `{` that is not closed.
+    pub fn new(text: str) -> Result<Pattern, Error> {
+        let mut choices: Vec<Choice> = Vec::new();
+        let native = native_pattern(text);
+        for alternative in &expand_braces(native.as_str())? {
+            choices.push(compile(alternative.as_str())?);
+        }
+        Ok(Pattern { text: String::from(text), choices })
+    }
+
+    /// Whether `path` matches the whole pattern.
+    pub fn matches<P: AsPath>(&self, path: P) -> bool {
+        let path = path.as_path();
+        let mut names: Vec<str> = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Normal(name) => names.push(name),
+                Component::ParentDir => names.push(".."),
+                _ => {}
+            }
+        }
+        for choice in &self.choices {
+            if choice.absolute == rooted(path) && match_parts(choice.parts.as_slice(), 0, names.as_slice(), 0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the pattern has wildcards at all; one without them names one path.
+    pub fn is_literal(&self) -> bool {
+        !has_wildcards(self.text.as_str())
+    }
+}
+
+impl AsStr for Pattern {
+    fn as_str(&self) -> str {
+        self.text.as_str()
+    }
+}
+
+impl Fmt for Pattern {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.text.as_str());
+    }
+}
+
+/// Whether `path` matches the pattern `pattern`; a pattern that is not valid matches
+/// nothing.
+pub fn matches<P: AsPath>(pattern: str, path: P) -> bool {
+    match Pattern::new(pattern) {
+        Ok(compiled) => compiled.matches(path.as_path()),
+        Err(_) => false,
+    }
+}
+
+/// The paths that exist and match `pattern`, sorted. Relative patterns are taken from the
+/// current directory, and give relative paths.
+///
+/// ```
+/// for path in glob::glob("src/**/*.ebe")? { ... }
+/// ```
+pub fn glob(pattern: str) -> Result<Vec<PathBuf>, Error> {
+    let compiled = Pattern::new(pattern)?;
+    let native = native_pattern(pattern);
+    let pattern = native.as_str();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for alternative in &expand_braces(pattern)? {
+        let (base, depth) = literal_base(alternative.as_str());
+        if !has_wildcards(alternative.as_str()) {
+            let plain = unescape(alternative.as_str());
+            if fs::try_exists(plain.as_str())? || fs::symlink_metadata(plain.as_str()).is_ok() {
+                found.push(PathBuf::from_string(plain));
+            }
+            continue;
+        }
+        let root = if base.is_empty() { String::from(".") } else { base.clone() };
+        if !fs::is_dir(root.as_str()) {
+            continue;
+        }
+        let shows_hidden = alternative.contains("/.") || alternative.starts_with(".");
+        let mut walk = fs::walk(root.as_str()).min_depth(1).sorted();
+        if depth > 0 {
+            walk = walk.max_depth(depth);
+        }
+        if !shows_hidden {
+            walk = walk.skip_hidden();
+        }
+        for entry in walk {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // a directory that cannot be read has no matches to give
+                Err(_) => continue,
+            };
+            let path = if base.is_empty() {
+                match entry.path().strip_prefix(".") {
+                    Some(rest) => rest.to_path_buf(),
+                    None => entry.path().to_path_buf(),
+                }
+            } else {
+                entry.path().to_path_buf()
+            };
+            if compiled.matches(path.as_path()) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for path in &found {
+        let last = unique.len();
+        if last == 0 || unique[last - 1] != *path {
+            unique.push(path.clone());
+        }
+    }
+    Ok(unique)
+}
+
+fn has_wildcards(text: str) -> bool {
+    for c in text.chars() {
+        if c == '*' || c == '?' || c == '[' || c == '{' {
+            return true;
+        }
+    }
+    false
+}
+
+fn unescape(text: str) -> String {
+    let mut out = String::new();
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+        }
+        out.push_char(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The parts of `pattern` before its first wildcard, as a directory to start walking in,
+/// and how many parts deep the rest goes (0 for any depth, when there is a `**`).
+fn literal_base(pattern: str) -> (String, usize) {
+    let parts = pattern.split("/").collect::<Vec<_>>();
+    let mut base = String::new();
+    let mut i = 0;
+    if pattern.starts_with("/") {
+        base.push_str("/");
+        i = 1;
+    }
+    while i < parts.len() && !has_wildcards(parts[i]) {
+        if !parts[i].is_empty() {
+            if !base.is_empty() && !base.ends_with("/") {
+                base.push_str("/");
+            }
+            base.push_str(unescape(parts[i]).as_str());
+        }
+        i += 1;
+    }
+    let mut depth = 0;
+    let mut any = false;
+    while i < parts.len() {
+        if parts[i] == "**" {
+            any = true;
+        }
+        if !parts[i].is_empty() {
+            depth += 1;
+        }
+        i += 1;
+    }
+    (base, if any { 0 } else { depth })
+}
+
+/// Every pattern `{a,b}` stands for: `x.{ebe,md}` is `x.ebe` and `x.md`.
+fn expand_braces(text: str) -> Result<Vec<String>, Error> {
+    let chars = text.chars().collect::<Vec<_>>();
+    // the first `{` that is not escaped, and its `}`
+    let mut open = chars.len();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '{' {
+            open = i;
+            break;
+        }
+        i += 1;
+    }
+    if open == chars.len() {
+        return Ok(single(String::from(text)));
+    }
+    let mut depth = 0;
+    let mut close = chars.len();
+    let mut commas: Vec<usize> = Vec::new();
+    let mut j = open;
+    while j < chars.len() {
+        let c = chars[j];
+        if c == '\\' {
+            j += 2;
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                close = j;
+                break;
+            }
+        } else if c == ',' && depth == 1 {
+            commas.push(j);
+        }
+        j += 1;
+    }
+    if close == chars.len() {
+        return Err(Error::new(ErrorKind::InvalidInput, format("{}: a `{{` that is not closed", text).as_str()));
+    }
+    let prefix = collect(chars.as_slice(), 0, open);
+    let suffix = collect(chars.as_slice(), close + 1, chars.len());
+    let mut bounds: Vec<usize> = Vec::new();
+    bounds.push(open);
+    for comma in &commas {
+        bounds.push(*comma);
+    }
+    bounds.push(close);
+    let mut out: Vec<String> = Vec::new();
+    let mut k = 0;
+    while k + 1 < bounds.len() {
+        let middle = collect(chars.as_slice(), bounds[k] + 1, bounds[k + 1]);
+        let whole = format("{}{}{}", prefix, middle, suffix);
+        for expanded in &expand_braces(whole.as_str())? {
+            out.push(expanded.clone());
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+fn single(text: String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    out.push(text);
+    out
+}
+
+fn collect(chars: [char], from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut i = from;
+    while i < to {
+        out.push_char(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether a path starts at a root: `/x`, and on Windows also `C:\x` and `\x`, which a
+/// pattern written with `/` stands for.
+fn rooted(path: Path) -> bool {
+    match path.components().next() {
+        Some(Component::RootDir) => true,
+        Some(Component::Prefix(_)) => true,
+        _ => false,
+    }
+}
+
+/// A pattern as this system writes paths: on Windows `\` separates parts, as `/` does, and
+/// is no escape there (`[*]` is a literal `*`), so that a pattern can start with a path of
+/// the system's own.
+#[cfg(family = "unix")]
+fn native_pattern(text: str) -> String {
+    String::from(text)
+}
+
+#[cfg(os = "windows")]
+fn native_pattern(text: str) -> String {
+    text.replace("\\", "/")
+}
+
+fn compile(text: str) -> Result<Choice, Error> {
+    let mut text = text;
+    let mut absolute = text.starts_with("/");
+    // a drive or a share starts a pattern at a root, as it starts a path at one
+    if let Some(Component::Prefix(prefix)) = Path::new(text).components().next() {
+        text = text.slice(prefix.len(), text.len());
+        absolute = true;
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    for piece in text.split("/") {
+        if piece.is_empty() || piece == "." {
+            continue;
+        }
+        if piece == "**" {
+            parts.push(Part::AnyParts);
+            continue;
+        }
+        let tokens = tokens_of(piece, text)?;
+        parts.push(Part::Tokens(tokens, piece.starts_with(".")));
+    }
+    Ok(Choice { absolute, parts })
+}
+
+fn tokens_of(piece: str, whole: str) -> Result<Vec<Token>, Error> {
+    let chars = piece.chars().collect::<Vec<_>>();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            tokens.push(Token::Literal(chars[i + 1]));
+            i += 2;
+            continue;
+        }
+        if c == '*' {
+            tokens.push(Token::Star);
+        } else if c == '?' {
+            tokens.push(Token::One);
+        } else if c == '[' {
+            let mut j = i + 1;
+            let mut negated = false;
+            if j < chars.len() && (chars[j] == '!' || chars[j] == '^') {
+                negated = true;
+                j += 1;
+            }
+            let mut ranges: Vec<(char, char)> = Vec::new();
+            let mut first = true;
+            while j < chars.len() && (chars[j] != ']' || first) {
+                let low = chars[j];
+                if j + 2 < chars.len() && chars[j + 1] == '-' && chars[j + 2] != ']' {
+                    ranges.push((low, chars[j + 2]));
+                    j += 3;
+                } else {
+                    ranges.push((low, low));
+                    j += 1;
+                }
+                first = false;
+            }
+            if j >= chars.len() {
+                return Err(Error::new(ErrorKind::InvalidInput, format("{}: a `[` that is not closed", whole).as_str()));
+            }
+            tokens.push(Token::Class(negated, ranges));
+            i = j;
+        } else {
+            tokens.push(Token::Literal(c));
+        }
+        i += 1;
+    }
+    Ok(tokens)
+}
+
+/// Whether the pattern parts from `p` match the path's names from `n`.
+fn match_parts(parts: [Part], p: usize, names: [str], n: usize) -> bool {
+    if p == parts.len() {
+        return n == names.len();
+    }
+    match &parts[p] {
+        Part::AnyParts => {
+            // zero or more names, none of them hidden
+            let mut skip = n;
+            loop {
+                if match_parts(parts, p + 1, names, skip) {
+                    return true;
+                }
+                if skip >= names.len() || names[skip].starts_with(".") {
+                    return false;
+                }
+                skip += 1;
+            }
+        }
+        Part::Tokens(tokens, dotted) => {
+            if n >= names.len() {
+                return false;
+            }
+            let name = names[n];
+            if name.starts_with(".") && !*dotted {
+                return false;
+            }
+            match_tokens(tokens.as_slice(), 0, name.chars().collect::<Vec<_>>().as_slice(), 0) && match_parts(parts, p + 1, names, n + 1)
+        }
+    }
+}
+
+fn match_tokens(tokens: [Token], t: usize, chars: [char], c: usize) -> bool {
+    if t == tokens.len() {
+        return c == chars.len();
+    }
+    match &tokens[t] {
+        Token::Star => {
+            let mut at = c;
+            loop {
+                if match_tokens(tokens, t + 1, chars, at) {
+                    return true;
+                }
+                if at >= chars.len() {
+                    return false;
+                }
+                at += 1;
+            }
+        }
+        Token::One => c < chars.len() && match_tokens(tokens, t + 1, chars, c + 1),
+        Token::Literal(want) => c < chars.len() && chars[c] == *want && match_tokens(tokens, t + 1, chars, c + 1),
+        Token::Class(negated, ranges) => {
+            if c >= chars.len() {
+                return false;
+            }
+            let mut inside = false;
+            for (low, high) in ranges {
+                if chars[c] >= low && chars[c] <= high {
+                    inside = true;
+                }
+            }
+            inside != *negated && match_tokens(tokens, t + 1, chars, c + 1)
+        }
+    }
+}

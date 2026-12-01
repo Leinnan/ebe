@@ -1,0 +1,512 @@
+//! Terminals: whether a stream is one, how big it is, colours and styles, the cursor and
+//! the screen, how wide text is when it is shown, raw mode and keys, questions, and
+//! pseudo-terminals.
+//!
+//! Text still goes out through `print` or [core::io::stdout]; this package says what to
+//! write. [is_terminal] and [size] tell a program what it writes to, [width], [wrap] and
+//! [display_width] lay text out in columns, [Style] and [Color] colour it (shown only when
+//! [colors_enabled] says so, which honours `NO_COLOR`, `CLICOLOR_FORCE` and `TERM=dumb`),
+//! and constants such as [CLEAR_SCREEN] and functions such as [move_to] are the escape
+//! sequences that move the cursor and clear the screen.
+//!
+//! For full-screen and interactive programs, [RawMode] hands over keys as they are pressed
+//! and [Keys] reads them as [Key]s; [prompt], [confirm] and [read_password] ask the person
+//! at the terminal. [Pty] makes a pseudo-terminal to run another program on.
+//!
+//! On Windows the console is put in its virtual terminal mode, in which it reads and
+//! writes the same escape sequences as a Unix terminal, so the same code works on both.
+//! Pseudo-terminals are not supported on Windows yet.
+
+use core::env;
+use core::io::AsFd;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn isatty(fd: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+#[cfg(os = "macos")]
+const TIOCGWINSZ: u64 = 1074295912;
+#[cfg(os = "linux")]
+const TIOCGWINSZ: u64 = 21523;
+
+#[cfg(os = "macos")]
+const TIOCSWINSZ: u64 = 2148037735;
+#[cfg(os = "linux")]
+const TIOCSWINSZ: u64 = 21524;
+
+/// Whether `stream` is a terminal, as opposed to a file or a pipe.
+pub fn is_terminal<S: AsFd>(stream: &S) -> bool {
+    unchecked { isatty(stream.fd()) == 1 }
+}
+
+/// Whether standard input is a terminal, rather than a file or a pipe.
+pub fn stdin_is_terminal() -> bool {
+    unchecked { isatty(0) == 1 }
+}
+
+/// Whether standard output is a terminal, rather than a file or a pipe.
+pub fn stdout_is_terminal() -> bool {
+    unchecked { isatty(1) == 1 }
+}
+
+/// Whether standard error is a terminal, rather than a file or a pipe.
+pub fn stderr_is_terminal() -> bool {
+    unchecked { isatty(2) == 1 }
+}
+
+/// How many columns and rows a terminal shows.
+#[copy]
+pub struct Size {
+    /// The width, in columns of characters.
+    pub cols: u16,
+    /// The height, in rows of characters.
+    pub rows: u16,
+}
+
+/// The size of the terminal the program writes to: that of standard output, error or
+/// input, whichever is a terminal. `None` when none is.
+pub fn size() -> Option<Size> {
+    let mut fd = 1;
+    while fd >= 0 {
+        if let Some(found) = size_of_fd(fd) {
+            return Some(found);
+        }
+        fd = if fd == 1 { 2 } else if fd == 2 { 0 } else { -1 };
+    }
+    None
+}
+
+/// The size of the terminal behind the descriptor `fd`.
+#[cfg(family = "unix")]
+pub fn size_of_fd(fd: i32) -> Option<Size> {
+    // C's `struct winsize`: rows, columns, and two sizes in pixels
+    let mut window: [u16; 4] = [0; 4];
+    if unchecked { ioctl(fd, TIOCGWINSZ, window.as_mut_slice().ptr()) } != 0 {
+        return None;
+    }
+    if window[1] == 0 {
+        return None;
+    }
+    Some(Size { cols: window[1], rows: window[0] })
+}
+
+/// The number of columns to lay text out in: the terminal's, or 80 when output is not a
+/// terminal or `COLUMNS` says otherwise.
+pub fn width() -> usize {
+    if let Some(columns) = env::var("COLUMNS") {
+        if let Ok(n) = columns.as_str().parse_uint() {
+            if n > 0 {
+                return n as usize;
+            }
+        }
+    }
+    match size() {
+        Some(found) => found.cols as usize,
+        None => 80,
+    }
+}
+
+// Colours and styles.
+
+/// Where text with a `Style` goes, which decides whether it gets colours.
+#[copy]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Whether text written to `stream` should have colours: not when `NO_COLOR` is set, nor
+/// for `TERM=dumb`; always when `CLICOLOR_FORCE` is set to something other than `0`;
+/// otherwise when the stream is a terminal.
+#[cfg(family = "unix")]
+pub fn colors_enabled(stream: Stream) -> bool {
+    if let Some(value) = env::var("NO_COLOR") {
+        if !value.is_empty() {
+            return false;
+        }
+    }
+    if let Some(value) = env::var("CLICOLOR_FORCE") {
+        if !value.is_empty() && value.as_str() != "0" {
+            return true;
+        }
+    }
+    if let Some(term) = env::var("TERM") {
+        if term.as_str() == "dumb" {
+            return false;
+        }
+    }
+    match stream {
+        Stream::Stdout => stdout_is_terminal(),
+        Stream::Stderr => stderr_is_terminal(),
+    }
+}
+
+/// A colour of text or of its background. The first sixteen are the terminal's own,
+/// which the user's theme decides; `Ansi256` picks from the 256-colour table and `Rgb` is
+/// exact, where the terminal can show it.
+#[copy]
+pub enum Color {
+    /// The terminal's black: SGR 30, or 40 for the background.
+    Black,
+    /// The terminal's red: SGR 31, or 41 for the background.
+    Red,
+    /// The terminal's green: SGR 32, or 42 for the background.
+    Green,
+    /// The terminal's yellow: SGR 33, or 43 for the background.
+    Yellow,
+    /// The terminal's blue: SGR 34, or 44 for the background.
+    Blue,
+    /// The terminal's magenta: SGR 35, or 45 for the background.
+    Magenta,
+    /// The terminal's cyan: SGR 36, or 46 for the background.
+    Cyan,
+    /// The terminal's white: SGR 37, or 47 for the background.
+    White,
+    /// The terminal's bright black (grey): SGR 90, or 100 for the background.
+    BrightBlack,
+    /// The terminal's bright red: SGR 91, or 101 for the background.
+    BrightRed,
+    /// The terminal's bright green: SGR 92, or 102 for the background.
+    BrightGreen,
+    /// The terminal's bright yellow: SGR 93, or 103 for the background.
+    BrightYellow,
+    /// The terminal's bright blue: SGR 94, or 104 for the background.
+    BrightBlue,
+    /// The terminal's bright magenta: SGR 95, or 105 for the background.
+    BrightMagenta,
+    /// The terminal's bright cyan: SGR 96, or 106 for the background.
+    BrightCyan,
+    /// The terminal's bright white: SGR 97, or 107 for the background.
+    BrightWhite,
+    /// Entry `n` of the 256-colour table: 0 to 15 are the colours above, 16 to 231 a
+    /// 6×6×6 cube and 232 to 255 greys (SGR `38;5;n`).
+    Ansi256(u8),
+    /// An exact colour from its red, green and blue, 0 to 255 each (SGR `38;2;r;g;b`), on
+    /// terminals with true colour.
+    Rgb(u8, u8, u8),
+}
+
+impl Color {
+    /// `text` in this colour, for standard output: `Color::Red.paint("error")`.
+    pub fn paint(self, text: str) -> Painted {
+        Style::new().fg(self).paint(text)
+    }
+
+    /// The parameters of the escape sequence for this colour, as text (`base` is 30 for
+    /// text, 40 for the background).
+    fn code(&self, base: u32, out: &mut String) {
+        let basic = match self {
+            Color::Black => 0,
+            Color::Red => 1,
+            Color::Green => 2,
+            Color::Yellow => 3,
+            Color::Blue => 4,
+            Color::Magenta => 5,
+            Color::Cyan => 6,
+            Color::White => 7,
+            Color::BrightBlack => 60,
+            Color::BrightRed => 61,
+            Color::BrightGreen => 62,
+            Color::BrightYellow => 63,
+            Color::BrightBlue => 64,
+            Color::BrightMagenta => 65,
+            Color::BrightCyan => 66,
+            Color::BrightWhite => 67,
+            Color::Ansi256(n) => {
+                out.push_str(format("{};5;{}", base + 8, n).as_str());
+                return;
+            }
+            Color::Rgb(r, g, b) => {
+                out.push_str(format("{};2;{};{};{}", base + 8, r, g, b).as_str());
+                return;
+            }
+        };
+        out.push_str(format("{}", base + basic).as_str());
+    }
+}
+
+/// How text looks: colours, and bold, dim, italic, underlined or reversed, built a step at
+/// a time:
+///
+/// ```
+/// let warning = Style::new().bold().fg(Color::Yellow);
+/// println("{} disk almost full", warning.paint("warning:"));
+/// ```
+///
+/// `paint` gives text with the style for standard output, which shows it only when
+/// `colors_enabled(Stream::Stdout)`; `paint_for(Stream::Stderr, ..)` decides for standard
+/// error.
+#[copy]
+pub struct Style {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    reverse: bool,
+}
+
+impl Style {
+    /// A plain style: no colours, nothing set.
+    pub fn new() -> Style {
+        Style { fg: None, bg: None, bold: false, dim: false, italic: false, underline: false, reverse: false }
+    }
+
+    /// The style with text in `color`.
+    pub fn fg(self, color: Color) -> Style {
+        let mut me = self;
+        me.fg = Some(color);
+        me
+    }
+
+    /// The style with a background of `color`.
+    pub fn bg(self, color: Color) -> Style {
+        let mut me = self;
+        me.bg = Some(color);
+        me
+    }
+
+    /// The style in bold (SGR 1).
+    pub fn bold(self) -> Style {
+        let mut me = self;
+        me.bold = true;
+        me
+    }
+
+    /// The style dimmed, fainter than normal text (SGR 2).
+    pub fn dim(self) -> Style {
+        let mut me = self;
+        me.dim = true;
+        me
+    }
+
+    /// The style in italics (SGR 3), where the terminal has them.
+    pub fn italic(self) -> Style {
+        let mut me = self;
+        me.italic = true;
+        me
+    }
+
+    /// The style underlined (SGR 4).
+    pub fn underline(self) -> Style {
+        let mut me = self;
+        me.underline = true;
+        me
+    }
+
+    /// Swap the text and background colours.
+    pub fn reverse(self) -> Style {
+        let mut me = self;
+        me.reverse = true;
+        me
+    }
+
+    /// `text` with this style, for standard output.
+    pub fn paint(&self, text: str) -> Painted {
+        self.paint_for(Stream::Stdout, text)
+    }
+
+    /// `text` with this style, for `stream`.
+    pub fn paint_for(&self, stream: Stream, text: str) -> Painted {
+        Painted { text: String::from(text), style: *self, enabled: colors_enabled(stream) }
+    }
+
+    /// The escape sequence that starts the style; empty for a plain style.
+    pub fn prefix(&self) -> String {
+        let mut codes = String::new();
+        if self.bold {
+            push_code(&mut codes, "1");
+        }
+        if self.dim {
+            push_code(&mut codes, "2");
+        }
+        if self.italic {
+            push_code(&mut codes, "3");
+        }
+        if self.underline {
+            push_code(&mut codes, "4");
+        }
+        if self.reverse {
+            push_code(&mut codes, "7");
+        }
+        if let Some(color) = self.fg {
+            let mut code = String::new();
+            color.code(30, &mut code);
+            push_code(&mut codes, code.as_str());
+        }
+        if let Some(color) = self.bg {
+            let mut code = String::new();
+            color.code(40, &mut code);
+            push_code(&mut codes, code.as_str());
+        }
+        if codes.is_empty() {
+            return codes;
+        }
+        format("\x1b[{}m", codes)
+    }
+}
+
+fn push_code(codes: &mut String, code: str) {
+    if !codes.is_empty() {
+        codes.push_str(";");
+    }
+    codes.push_str(code);
+}
+
+/// Text with a `Style`, as `Style::paint` gives it. `{}` prints it with the escape
+/// sequences of the style when colours are enabled, and plainly otherwise.
+pub struct Painted {
+    text: String,
+    style: Style,
+    enabled: bool,
+}
+
+impl Painted {
+    /// The text without the style.
+    pub fn text(&self) -> str {
+        self.text.as_str()
+    }
+}
+
+impl Fmt for Painted {
+    fn fmt(&self, out: &mut String) {
+        let prefix = if self.enabled { self.style.prefix() } else { String::new() };
+        out.push_str(prefix.as_str());
+        out.push_str(self.text.as_str());
+        if !prefix.is_empty() {
+            out.push_str(RESET);
+        }
+    }
+}
+
+// Escape sequences for the cursor and the screen, to `print`.
+
+/// Back to plain text after a style.
+pub const RESET: str = "\x1b[0m";
+/// Clear the whole screen. The cursor stays where it is: follow it with `move_to(0, 0)`
+/// to start at the top.
+pub const CLEAR_SCREEN: str = "\x1b[2J";
+/// Clear the line the cursor is on.
+pub const CLEAR_LINE: str = "\x1b[2K";
+/// Clear from the cursor to the end of the screen.
+pub const CLEAR_BELOW: str = "\x1b[J";
+/// Stop showing the cursor, until `SHOW_CURSOR`.
+pub const HIDE_CURSOR: str = "\x1b[?25l";
+/// Show the cursor again after `HIDE_CURSOR`.
+pub const SHOW_CURSOR: str = "\x1b[?25h";
+/// Switch to a screen of its own, as full-screen programs do, leaving what was on the
+/// terminal to come back to with `LEAVE_ALT_SCREEN`.
+pub const ENTER_ALT_SCREEN: str = "\x1b[?1049h";
+/// Go back from the screen of `ENTER_ALT_SCREEN` to what was on the terminal before.
+pub const LEAVE_ALT_SCREEN: str = "\x1b[?1049l";
+
+/// The escape sequence that moves the cursor to `row` and `col`, counted from 0 at the top
+/// left.
+pub fn move_to(row: u16, col: u16) -> String {
+    format("\x1b[{};{}H", row as u32 + 1, col as u32 + 1)
+}
+
+/// The escape sequence that moves the cursor up `rows` rows.
+pub fn move_up(rows: u16) -> String {
+    format("\x1b[{}A", rows)
+}
+
+/// The escape sequence that moves the cursor to the start of the line.
+pub const LINE_START: str = "\r";
+
+// How wide text is.
+
+/// How many columns `text` takes on a terminal: most characters take one, the wide ones of
+/// East Asian scripts and emoji take two, and combining marks and control characters none.
+/// Escape sequences are not looked for.
+pub fn display_width(text: str) -> usize {
+    let mut width = 0;
+    for c in text.chars() {
+        width += char_width(c);
+    }
+    width
+}
+
+/// How many columns the character `c` takes: 0, 1 or 2.
+pub fn char_width(c: char) -> usize {
+    let code = c as u32;
+    if code < 32 || (code >= 127 && code < 160) {
+        return 0;
+    }
+    if (code >= 768 && code <= 879) || (code >= 6832 && code <= 6911) || (code >= 7616 && code <= 7679) || (code >= 8203 && code <= 8207) || (code >= 8400 && code <= 8447) || (code >= 65024 && code <= 65039) || (code >= 65056 && code <= 65071) {
+        return 0;
+    }
+    if (code >= 4352 && code <= 4447)
+        || (code >= 11904 && code <= 42191 && code != 12351)
+        || (code >= 44032 && code <= 55203)
+        || (code >= 63744 && code <= 64255)
+        || (code >= 65040 && code <= 65049)
+        || (code >= 65072 && code <= 65135)
+        || (code >= 65280 && code <= 65376)
+        || (code >= 65504 && code <= 65510)
+        || (code >= 127744 && code <= 128591)
+        || (code >= 128640 && code <= 128767)
+        || (code >= 129280 && code <= 129791)
+        || (code >= 131072 && code <= 262141)
+    {
+        return 2;
+    }
+    1
+}
+
+/// `text` broken into lines of at most `width` columns, between words where it can be and
+/// inside a word that is longer than a line. A newline in `text` always starts a new line.
+pub fn wrap(text: str, width: usize) -> Vec<String> {
+    let room = if width == 0 { 1 } else { width };
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split("\n") {
+        let mut line = String::new();
+        let mut used = 0;
+        for word in paragraph.split_whitespace() {
+            let word_width = display_width(word);
+            if used > 0 && used + 1 + word_width > room {
+                lines.push(line);
+                line = String::new();
+                used = 0;
+            }
+            if used > 0 {
+                line.push_str(" ");
+                used += 1;
+            }
+            if word_width <= room - used {
+                line.push_str(word);
+                used += word_width;
+                continue;
+            }
+            // longer than a line: break it where the line is full
+            for c in word.chars() {
+                let w = char_width(c);
+                if used + w > room && used > 0 {
+                    lines.push(line);
+                    line = String::new();
+                    used = 0;
+                }
+                line.push_char(c);
+                used += w;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// `text` followed by spaces up to `width` columns.
+pub fn pad(text: str, width: usize) -> String {
+    let mut out = String::from(text);
+    let mut used = display_width(text);
+    while used < width {
+        out.push_str(" ");
+        used += 1;
+    }
+    out
+}

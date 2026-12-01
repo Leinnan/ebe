@@ -1,0 +1,244 @@
+//! Post-processing: the 3D scene is drawn into a texture, at the window's size or a fraction
+//! of it for big pixels, and that texture is drawn over the window through a shader that
+//! grades its colours (lifts the shadows towards one colour and warms the highlights towards
+//! another), darkens the edges, and on demand drains the colour, splits the channels apart,
+//! adds grain or flashes a colour. The UI is drawn after it, at the window's own resolution.
+
+use raylib;
+use raylib::{Color, RenderTexture, Rectangle, Shader, Vector2, Vector3, Vector4};
+
+/// The scene's texture, the shader drawn over the window and its settings, each of which is
+/// off at first. Draw the scene between [PostFx::begin] and [PostFx::end], then put it on the
+/// window with [PostFx::draw].
+#[reflect]
+pub struct PostFx {
+    /// Window pixels per pixel of the scene: 1 full resolution, 2 or 3 chunky.
+    pub scale: i32,
+    /// What black is lifted towards, and what bright parts are tinted with.
+    pub shadow_tint: Color,
+    /// What bright parts are tinted with.
+    pub highlight_tint: Color,
+    /// How strongly the grade applies, 0 to 1.
+    pub grade: f32,
+    /// How dark the corners get, 0 to 1.
+    pub vignette: f32,
+    /// How much of the colour is drained, 0 to 1.
+    pub desaturate: f32,
+    /// How far the red and blue channels part at the edges, in scene pixels.
+    pub aberration: f32,
+    /// How strong the noise is, 0 to about 0.1.
+    pub grain: f32,
+    /// A colour laid over the scene, and how much of it.
+    pub flash: Color,
+    /// How much of `flash` is laid over the scene, 0 to 1.
+    pub flash_amount: f32,
+    /// How much darker the whole scene is, 0 to 1, as behind a menu.
+    pub darken: f32,
+    target: Option<RenderTexture>,
+    width: i32,
+    height: i32,
+    shader: Shader,
+    time: f32,
+    locs: PostLocs,
+}
+
+#[copy]
+#[reflect]
+struct PostLocs {
+    resolution: i32,
+    time: i32,
+    shadow_tint: i32,
+    highlight_tint: i32,
+    grade: i32,
+    vignette: i32,
+    desaturate: i32,
+    aberration: i32,
+    grain: i32,
+    flash: i32,
+    darken: i32,
+}
+
+impl PostFx {
+    /// Compile the shader, with every effect off and the scene at full resolution. Call after
+    /// `init_window`.
+    pub fn new() -> Result<PostFx, String> {
+        let vs = glsl(POST_VS);
+        let fs = glsl(POST_FS);
+        let shader = raylib::load_shader_from_memory(Some(vs.as_str()), Some(fs.as_str()))?;
+        let loc = |name: str| -> i32 { raylib::shader_location(shader, name) };
+        let locs = PostLocs {
+            resolution: loc("resolution"),
+            time: loc("time"),
+            shadow_tint: loc("shadowTint"),
+            highlight_tint: loc("highlightTint"),
+            grade: loc("grade"),
+            vignette: loc("vignette"),
+            desaturate: loc("desaturate"),
+            aberration: loc("aberration"),
+            grain: loc("grain"),
+            flash: loc("flash"),
+            darken: loc("darken"),
+        };
+        Ok(PostFx {
+                scale: 1,
+                shadow_tint: Color::rgb(0, 0, 0),
+                highlight_tint: Color::rgb(255, 255, 255),
+                grade: 0.0,
+                vignette: 0.0,
+                desaturate: 0.0,
+                aberration: 0.0,
+                grain: 0.0,
+                flash: Color::white(),
+                flash_amount: 0.0,
+                darken: 0.0,
+                target: None,
+                width: 0,
+                height: 0,
+                shader,
+                time: 0.0,
+                locs,
+            })
+    }
+
+    /// Free the shader and the scene's texture. Call before `close_window`.
+    pub fn unload(self) {
+        if let Some(t) = self.target {
+            raylib::unload_render_texture(t);
+        }
+        raylib::unload_shader(self.shader);
+    }
+
+    /// The size of the scene's texture, in its pixels.
+    pub fn size(&self) -> Vector2 {
+        Vector2::new(self.width as f32, self.height as f32)
+    }
+
+    fn fit(&mut self) {
+        let scale = self.scale.clamp(1, 4);
+        let w = (raylib::screen_width() / scale).max(1);
+        let h = (raylib::screen_height() / scale).max(1);
+        if self.target.is_some() && w == self.width && h == self.height {
+            return;
+        }
+        if let Some(t) = self.target {
+            raylib::unload_render_texture(t);
+        }
+        let target = raylib::load_render_texture(w, h);
+        raylib::set_texture_filter(target.texture, raylib::TEXTURE_FILTER_POINT);
+        raylib::set_texture_wrap(target.texture, raylib::TEXTURE_WRAP_CLAMP);
+        self.target = Some(target);
+        self.width = w;
+        self.height = h;
+    }
+
+    /// Start drawing the scene into the texture, cleared to `clear`. Shadow maps and other
+    /// drawing into textures of their own come before this.
+    pub fn begin(&mut self, clear: Color) {
+        self.fit();
+        let Some(target) = self.target else { return };
+        raylib::begin_texture_mode(target);
+        raylib::clear_background(clear);
+    }
+
+    /// Stop drawing into the scene's texture, after [PostFx::begin].
+    pub fn end(&self) {
+        raylib::end_texture_mode();
+    }
+
+    /// Draw the scene over the window through the shader; `dt` moves the grain on.
+    pub fn draw(&mut self, dt: f32) {
+        let Some(target) = self.target else { return };
+        self.time += dt;
+        let s = self.shader;
+        raylib::begin_shader_mode(s);
+        raylib::set_shader_value_vec2(s, self.locs.resolution, Vector2::new(self.width as f32, self.height as f32));
+        raylib::set_shader_value_f32(s, self.locs.time, self.time);
+        raylib::set_shader_value_vec3(s, self.locs.shadow_tint, rgb(self.shadow_tint));
+        raylib::set_shader_value_vec3(s, self.locs.highlight_tint, rgb(self.highlight_tint));
+        raylib::set_shader_value_f32(s, self.locs.grade, self.grade);
+        raylib::set_shader_value_f32(s, self.locs.vignette, self.vignette);
+        raylib::set_shader_value_f32(s, self.locs.desaturate, self.desaturate.clamp(0.0, 1.0));
+        raylib::set_shader_value_f32(s, self.locs.aberration, self.aberration);
+        raylib::set_shader_value_f32(s, self.locs.grain, self.grain);
+        let f = rgb(self.flash);
+        raylib::set_shader_value_vec4(s, self.locs.flash, Vector4::new(f.x, f.y, f.z, self.flash_amount.clamp(0.0, 1.0)));
+        raylib::set_shader_value_f32(s, self.locs.darken, self.darken.clamp(0.0, 1.0));
+        // a render texture is upside down
+        let source = Rectangle::new(0.0, 0.0, self.width as f32, -(self.height as f32));
+        let dest = Rectangle::new(0.0, 0.0, raylib::screen_width() as f32, raylib::screen_height() as f32);
+        raylib::draw_texture_pro(target.texture, source, dest, Vector2::zero(), 0.0, Color::white());
+        raylib::end_shader_mode();
+    }
+}
+
+fn rgb(c: Color) -> Vector3 {
+    Vector3::new(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0)
+}
+
+const POST_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec4 vertexColor;
+uniform mat4 mvp;
+out vec2 fragTexCoord;
+out vec4 fragColor;
+void main() {
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+const POST_FS: str = "
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec2 resolution;
+uniform float time;
+uniform vec3 shadowTint;
+uniform vec3 highlightTint;
+uniform float grade;
+uniform float vignette;
+uniform float desaturate;
+uniform float aberration;
+uniform float grain;
+uniform vec4 flash;
+uniform float darken;
+out vec4 finalColor;
+
+float hash(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+void main() {
+    vec2 uv = fragTexCoord;
+    vec2 fromCenter = uv - vec2(0.5);
+    vec3 c;
+    if (aberration > 0.0) {
+        vec2 off = fromCenter * 2.0 * aberration / resolution;
+        c.r = texture(texture0, uv + off).r;
+        c.g = texture(texture0, uv).g;
+        c.b = texture(texture0, uv - off).b;
+    } else {
+        c = texture(texture0, uv).rgb;
+    }
+    float l = dot(c, vec3(0.299, 0.587, 0.114));
+    // lift the blacks towards the shadow tint, warm the highlights
+    vec3 lifted = shadowTint + c * (vec3(1.0) - shadowTint);
+    c = mix(c, lifted, grade);
+    c *= mix(vec3(1.0), highlightTint, grade * smoothstep(0.3, 0.9, l));
+    l = dot(c, vec3(0.299, 0.587, 0.114));
+    c = mix(c, vec3(l), desaturate);
+    float d = length(fromCenter * vec2(resolution.x / resolution.y, 1.0));
+    c *= 1.0 - vignette * smoothstep(0.35, 1.0, d);
+    c *= 1.0 - darken;
+    c = mix(c, flash.rgb, flash.a);
+    if (grain > 0.0) {
+        float n = hash(floor(uv * resolution) + fract(time) * 97.0);
+        c += (n - 0.5) * grain;
+    }
+    finalColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+";

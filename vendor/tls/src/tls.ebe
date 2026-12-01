@@ -1,0 +1,512 @@
+//! Encrypted connections (TLS) over OpenSSL 3, for clients and for servers.
+//!
+//!     let tls = tls::Connector::new()?;
+//!     let mut stream = tls.connect("example.com", 443)?;
+//!
+//! A [Connector] opens connections and checks that the server's certificate is valid for the
+//! host and signed by an authority the system trusts ([Connector::trusting] and
+//! [Connector::add_root_pem] trust others). An [Acceptor] encrypts the connections a server
+//! accepts, with a certificate chain and a private key from PEM files. Either gives a
+//! [TlsStream], which reads and writes with the traits of `core::io` over another stream, a
+//! `TcpStream` most often. Neither side accepts a version older than TLS 1.2.
+//!
+//! [https] gives `core::http` and `core::http::ws` the `https:` and `wss:` URLs:
+//!
+//!     let client = http::Client::new().connector(tls::https()?);
+//!
+//! OpenSSL comes from the system and is found with pkg-config, so its development files have
+//! to be installed: `brew install openssl@3` on macOS, `libssl-dev` on Debian and Ubuntu,
+//! `openssl-devel` on Fedora, OpenSSL from vcpkg on Windows.
+
+use core::http;
+use core::io;
+use core::io::{AsFd, ErrorKind, Read, Write};
+use core::net::{IpAddr, TcpStream};
+use core::os;
+use core::time::Duration;
+use core::url::Url;
+
+extern "C" {
+    fn TLS_client_method() -> *u8;
+    fn TLS_server_method() -> *u8;
+    fn SSL_CTX_new(method: *u8) -> *u8;
+    fn SSL_CTX_free(ctx: *u8);
+    fn SSL_CTX_set_verify(ctx: *u8, mode: i32, callback: *u8);
+    fn SSL_CTX_load_verify_locations(ctx: *u8, file: *u8, dir: *u8) -> i32;
+    fn SSL_CTX_use_certificate_chain_file(ctx: *u8, file: *u8) -> i32;
+    fn SSL_CTX_use_PrivateKey_file(ctx: *u8, file: *u8, kind: i32) -> i32;
+    fn SSL_CTX_check_private_key(ctx: *u8) -> i32;
+    fn SSL_new(ctx: *u8) -> *u8;
+    fn SSL_free(ssl: *u8);
+    fn SSL_set_connect_state(ssl: *u8);
+    fn SSL_set_accept_state(ssl: *u8);
+    fn SSL_do_handshake(ssl: *u8) -> i32;
+    fn SSL_read(ssl: *u8, buffer: *u8, count: i32) -> i32;
+    fn SSL_write(ssl: *u8, bytes: *u8, count: i32) -> i32;
+    fn SSL_get_error(ssl: *u8, result: i32) -> i32;
+    fn SSL_shutdown(ssl: *u8) -> i32;
+    fn ebe_tls_set_min_version(ctx: *u8) -> i32;
+    fn ebe_tls_use_system_roots(ctx: *u8) -> i32;
+    fn ebe_tls_expect_host(ssl: *u8, host: *u8, is_ip: i32) -> i32;
+    fn ebe_tls_use_memory(ssl: *u8) -> i32;
+    fn ebe_tls_feed(ssl: *u8, bytes: *u8, count: i32) -> i32;
+    fn ebe_tls_input_ended(ssl: *u8);
+    fn ebe_tls_drain(ssl: *u8, buffer: *u8, room: i32) -> i32;
+    fn ebe_tls_last_error(buffer: *u8, room: usize);
+    fn ebe_tls_clear_errors();
+    fn ebe_tls_verify_error(ssl: *u8) -> *u8;
+    fn ebe_tls_version(ssl: *u8) -> *u8;
+    fn ebe_tls_offer_http1(ssl: *u8) -> i32;
+}
+
+const SSL_VERIFY_PEER: i32 = 1;
+const SSL_FILETYPE_PEM: i32 = 1;
+const SSL_ERROR_WANT_READ: i32 = 2;
+const SSL_ERROR_WANT_WRITE: i32 = 3;
+const SSL_ERROR_SYSCALL: i32 = 5;
+const SSL_ERROR_ZERO_RETURN: i32 = 6;
+/// How much is read from the connection at a time: one TLS record at most.
+const CHUNK: usize = 16384;
+
+/// What OpenSSL last said went wrong, as an `io::Error` about `doing`.
+fn openssl_error(doing: str) -> io::Error {
+    let mut text: [u8; 256] = [0; 256];
+    unchecked {
+        ebe_tls_last_error(text.as_mut_slice().ptr(), 256);
+    }
+    let said = String::from_utf8_lossy(unchecked { os::c_bytes(text.as_slice().ptr()) });
+    if said.is_empty() {
+        return io::Error::new(ErrorKind::Other, doing);
+    }
+    io::Error::new(ErrorKind::InvalidData, format("{}: {}", doing, said).as_str())
+}
+
+fn path_of(path: str) -> Result<String, io::Error> {
+    match os::cstring(path) {
+        Some(name) => Ok(name),
+        None => Err(io::Error::new(ErrorKind::InvalidInput, path)),
+    }
+}
+
+/// Opens encrypted connections and checks that the server's certificate is valid for the
+/// host and signed by an authority it trusts: those the system trusts, at first.
+pub struct Connector {
+    ctx: *u8,
+}
+
+impl Connector {
+    /// A connector that trusts the certificate authorities of the system.
+    pub fn new() -> Result<Connector, io::Error> {
+        let connector = Connector::empty()?;
+        if unchecked { ebe_tls_use_system_roots(connector.ctx) } != 1 {
+            return Err(openssl_error("loading the certificates the system trusts"));
+        }
+        Ok(connector)
+    }
+
+    /// A connector that trusts only the authorities in the PEM file at `path`: for a
+    /// private network, or for tests.
+    pub fn trusting(path: str) -> Result<Connector, io::Error> {
+        let mut connector = Connector::empty()?;
+        connector.add_root_pem(path)?;
+        Ok(connector)
+    }
+
+    fn empty() -> Result<Connector, io::Error> {
+        let ctx = unchecked { SSL_CTX_new(TLS_client_method()) };
+        if ctx.is_null() {
+            return Err(openssl_error("setting up TLS"));
+        }
+        unchecked {
+            ebe_tls_set_min_version(ctx);
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null());
+        }
+        Ok(Connector { ctx })
+    }
+
+    /// Also trust the authorities in the PEM file at `path`.
+    pub fn add_root_pem(&mut self, path: str) -> Result<(), io::Error> {
+        let name = path_of(path)?;
+        if unchecked { SSL_CTX_load_verify_locations(self.ctx, name.as_str().ptr(), null()) } != 1 {
+            return Err(openssl_error(format("loading certificates from {}", path).as_str()));
+        }
+        Ok(())
+    }
+
+    /// Connect to a port of a host over TCP, and encrypt the connection.
+    pub fn connect(&self, host: str, port: u16) -> Result<TlsStream<TcpStream>, io::Error> {
+        let stream = TcpStream::connect(host, port)?;
+        self.wrap(stream, host)
+    }
+
+    /// Encrypt a connection that is open already: the handshake happens here. `host` is
+    /// what the certificate must be for.
+    pub fn wrap<S: Read + Write>(&self, stream: S, host: str) -> Result<TlsStream<S>, io::Error> {
+        self.wrap_with(stream, host, false)
+    }
+
+    fn wrap_with<S: Read + Write>(&self, stream: S, host: str, http1: bool) -> Result<TlsStream<S>, io::Error> {
+        let bare = if host.starts_with("[") && host.ends_with("]") { host.slice(1, host.len() - 1) } else { host };
+        let name = path_of(bare)?;
+        let mut tls = TlsStream::start(stream, self.ctx)?;
+        let is_ip = if IpAddr::parse(bare).is_some() { 1 } else { 0 };
+        unchecked {
+            if ebe_tls_expect_host(tls.ssl, name.as_str().ptr(), is_ip) != 1 {
+                return Err(openssl_error(format("checking for {}", bare).as_str()));
+            }
+            if http1 {
+                ebe_tls_offer_http1(tls.ssl);
+            }
+            SSL_set_connect_state(tls.ssl);
+        }
+        tls.peer = String::from(bare);
+        tls.handshake()?;
+        Ok(tls)
+    }
+}
+
+impl Drop for Connector {
+    fn drop(&mut self) {
+        unchecked {
+            SSL_CTX_free(self.ctx);
+        }
+    }
+}
+
+// OpenSSL lets threads share a context.
+
+unchecked impl Send for Connector {}
+
+unchecked impl Sync for Connector {}
+
+/// Encrypts the connections a server accepts, with its certificate and private key.
+pub struct Acceptor {
+    ctx: *u8,
+}
+
+impl Acceptor {
+    /// An acceptor with the certificate chain (the server's certificate first, then those
+    /// that signed it) and the private key in two PEM files.
+    pub fn from_pem(certificates: str, private_key: str) -> Result<Acceptor, io::Error> {
+        let ctx = unchecked { SSL_CTX_new(TLS_server_method()) };
+        if ctx.is_null() {
+            return Err(openssl_error("setting up TLS"));
+        }
+        let acceptor = Acceptor { ctx };
+        unchecked {
+            ebe_tls_set_min_version(ctx);
+        }
+        let chain = path_of(certificates)?;
+        if unchecked { SSL_CTX_use_certificate_chain_file(ctx, chain.as_str().ptr()) } != 1 {
+            return Err(openssl_error(format("loading certificates from {}", certificates).as_str()));
+        }
+        let key = path_of(private_key)?;
+        if unchecked { SSL_CTX_use_PrivateKey_file(ctx, key.as_str().ptr(), SSL_FILETYPE_PEM) } != 1 {
+            return Err(openssl_error(format("loading a private key from {}", private_key).as_str()));
+        }
+        if unchecked { SSL_CTX_check_private_key(ctx) } != 1 {
+            return Err(openssl_error("the private key does not belong to the certificate"));
+        }
+        Ok(acceptor)
+    }
+
+    /// Encrypt a connection a client opened: the handshake happens here.
+    pub fn accept<S: Read + Write>(&self, stream: S) -> Result<TlsStream<S>, io::Error> {
+        let mut tls = TlsStream::start(stream, self.ctx)?;
+        unchecked {
+            SSL_set_accept_state(tls.ssl);
+        }
+        tls.handshake()?;
+        Ok(tls)
+    }
+}
+
+impl Drop for Acceptor {
+    fn drop(&mut self) {
+        unchecked {
+            SSL_CTX_free(self.ctx);
+        }
+    }
+}
+
+unchecked impl Send for Acceptor {}
+
+unchecked impl Sync for Acceptor {}
+
+/// An encrypted connection over another one, `S`: a `TcpStream`, most often. It reads and
+/// writes with the traits of `core::io`, waiting or not as `S` does.
+pub struct TlsStream<S> {
+    inner: S,
+    ssl: *u8,
+    /// Encrypted bytes OpenSSL wrote that the connection has not taken yet.
+    outgoing: Vec<u8>,
+    /// The host the certificate was checked for, for error messages.
+    peer: String,
+}
+
+impl<S> TlsStream<S> {
+    fn start(stream: S, ctx: *u8) -> Result<TlsStream<S>, io::Error> {
+        let ssl = unchecked { SSL_new(ctx) };
+        if ssl.is_null() {
+            return Err(openssl_error("setting up a TLS connection"));
+        }
+        let tls = TlsStream { inner: stream, ssl, outgoing: Vec::new(), peer: String::new() };
+        if unchecked { ebe_tls_use_memory(ssl) } != 1 {
+            return Err(openssl_error("setting up a TLS connection"));
+        }
+        unchecked {
+            ebe_tls_clear_errors();
+        }
+        Ok(tls)
+    }
+
+    /// The connection the encrypted one runs over.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// The connection the encrypted one runs over, to change its settings. Reading from it or
+    /// writing to it directly breaks the encrypted connection.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// The protocol the two sides settled on: `TLSv1.3`.
+    pub fn version(&self) -> String {
+        String::from_utf8_lossy(unchecked { os::c_bytes(ebe_tls_version(self.ssl)) })
+    }
+
+    fn failure(&self, doing: str) -> io::Error {
+        let why = String::from_utf8_lossy(unchecked { os::c_bytes(ebe_tls_verify_error(self.ssl)) });
+        if !why.is_empty() {
+            unchecked {
+                ebe_tls_clear_errors();
+            }
+            return io::Error::new(ErrorKind::InvalidData, format("{}: the certificate is not trusted: {}", self.peer, why).as_str());
+        }
+        let about = if self.peer.is_empty() { String::from(doing) } else { format("{}: {}", self.peer, doing) };
+        openssl_error(about.as_str())
+    }
+}
+
+impl<S: Read + Write> TlsStream<S> {
+    /// Send what OpenSSL wrote. What the connection cannot take now is kept for later.
+    fn flush_out(&mut self) -> Result<(), io::Error> {
+        let mut chunk: [u8; 16384] = [0; 16384];
+        loop {
+            let count = unchecked { ebe_tls_drain(self.ssl, chunk.as_mut_slice().ptr(), CHUNK as i32) };
+            if count <= 0 {
+                break;
+            }
+            self.outgoing.extend_from_slice(chunk.as_slice()[0..count as usize]);
+        }
+        let mut sent = 0;
+        while sent < self.outgoing.len() {
+            match self.inner.write(self.outgoing.as_slice()[sent..self.outgoing.len()]) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, self.peer.as_str())),
+                Ok(n) => {
+                    sent += n;
+                }
+                Err(e) => {
+                    self.keep_unsent(sent);
+                    return Err(e);
+                }
+            }
+        }
+        self.outgoing.clear();
+        Ok(())
+    }
+
+    fn keep_unsent(&mut self, sent: usize) {
+        let mut rest: Vec<u8> = Vec::new();
+        rest.extend_from_slice(self.outgoing.as_slice()[sent..self.outgoing.len()]);
+        self.outgoing = rest;
+    }
+
+    /// Read encrypted bytes from the connection for OpenSSL. `false` when the connection
+    /// has ended.
+    fn fill_in(&mut self) -> Result<bool, io::Error> {
+        let mut chunk: [u8; 16384] = [0; 16384];
+        let count = self.inner.read(chunk.as_mut_slice())?;
+        if count == 0 {
+            unchecked {
+                ebe_tls_input_ended(self.ssl);
+            }
+            return Ok(false);
+        }
+        unchecked {
+            ebe_tls_feed(self.ssl, chunk.as_slice().ptr(), count as i32);
+        }
+        Ok(true)
+    }
+
+    fn handshake(&mut self) -> Result<(), io::Error> {
+        loop {
+            let result = unchecked { SSL_do_handshake(self.ssl) };
+            self.flush_out()?;
+            if result == 1 {
+                return Ok(());
+            }
+            let error = unchecked { SSL_get_error(self.ssl, result) };
+            if error == SSL_ERROR_WANT_READ {
+                if !self.fill_in()? {
+                    return Err(self.failure("the connection closed during the handshake"));
+                }
+            } else if error != SSL_ERROR_WANT_WRITE {
+                return Err(self.failure("the handshake failed"));
+            }
+        }
+    }
+
+    /// Say that nothing more will be sent (TLS's close_notify); the connection itself stays
+    /// open until it is dropped.
+    pub fn shutdown(&mut self) -> Result<(), io::Error> {
+        unchecked {
+            SSL_shutdown(self.ssl);
+        }
+        self.flush_out()
+    }
+}
+
+impl<S: Read + Write> Read for TlsStream<S> {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        if buffer.len() == 0 {
+            return Ok(0);
+        }
+        let room = if buffer.len() > 1073741824 { 1073741824 } else { buffer.len() as i32 };
+        loop {
+            let result = unchecked { SSL_read(self.ssl, buffer.ptr(), room) };
+            if result > 0 {
+                // a read can make OpenSSL answer something, a key update for one
+                self.flush_out()?;
+                return Ok(result as usize);
+            }
+            let error = unchecked { SSL_get_error(self.ssl, result) };
+            if error == SSL_ERROR_ZERO_RETURN {
+                return Ok(0);
+            }
+            if error == SSL_ERROR_WANT_READ {
+                self.flush_out()?;
+                if !self.fill_in()? {
+                    // the connection ended without close_notify: the end, as far as can be told
+                    return Ok(0);
+                }
+            } else if error == SSL_ERROR_WANT_WRITE {
+                self.flush_out()?;
+            } else if error == SSL_ERROR_SYSCALL {
+                return Ok(0);
+            } else {
+                return Err(self.failure("reading"));
+            }
+        }
+    }
+}
+
+impl<S: Read + Write> Write for TlsStream<S> {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, io::Error> {
+        if bytes.len() == 0 {
+            return Ok(0);
+        }
+        // what an earlier write could not send goes first
+        if !self.outgoing.is_empty() {
+            self.flush_out()?;
+        }
+        let count = if bytes.len() > 1073741824 { 1073741824 } else { bytes.len() as i32 };
+        loop {
+            let result = unchecked { SSL_write(self.ssl, bytes.ptr(), count) };
+            if result > 0 {
+                // taken: what the connection cannot take now waits in `outgoing`
+                match self.flush_out() {
+                    Ok(_) => {}
+                    Err(e) => {
+                        if e.kind != ErrorKind::WouldBlock {
+                            return Err(e);
+                        }
+                    }
+                }
+                return Ok(result as usize);
+            }
+            let error = unchecked { SSL_get_error(self.ssl, result) };
+            if error == SSL_ERROR_WANT_READ {
+                if !self.fill_in()? {
+                    return Err(io::Error::new(ErrorKind::BrokenPipe, self.peer.as_str()));
+                }
+            } else if error == SSL_ERROR_WANT_WRITE {
+                self.flush_out()?;
+            } else {
+                return Err(self.failure("writing"));
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), io::Error> {
+        self.flush_out()?;
+        self.inner.flush()
+    }
+}
+
+impl<S: AsFd> AsFd for TlsStream<S> {
+    fn fd(&self) -> i32 {
+        self.inner.fd()
+    }
+}
+
+impl<S> Drop for TlsStream<S> {
+    fn drop(&mut self) {
+        unchecked {
+            SSL_free(self.ssl);
+        }
+    }
+}
+
+// The connection belongs to one owner at a time, which may be any thread.
+
+unchecked impl<S: Send> Send for TlsStream<S> {}
+
+impl http::Stream for TlsStream<TcpStream> {
+    fn set_io_timeout(&self, limit: Option<Duration>) -> Result<(), io::Error> {
+        self.inner.set_timeout(limit)
+    }
+}
+
+/// Opens the connections of `core::http` and `core::http::ws`: encrypted for `https:` and
+/// `wss:`, plain for `http:` and `ws:`.
+pub struct HttpsConnector {
+    tls: Connector,
+}
+
+/// A connector for `http::Client` and `ws::connect_with` that trusts the certificate
+/// authorities of the system.
+///
+/// ```
+/// let client = http::Client::new().connector(tls::https()?);
+/// let page = client.get("https://example.com/")?;
+/// ```
+pub fn https() -> Result<HttpsConnector, io::Error> {
+    Ok(HttpsConnector { tls: Connector::new()? })
+}
+
+impl HttpsConnector {
+    /// A connector that encrypts with `tls`: one that trusts other authorities, for one.
+    pub fn with(tls: Connector) -> HttpsConnector {
+        HttpsConnector { tls }
+    }
+}
+
+impl http::Connector for HttpsConnector {
+    fn connect(&self, url: &Url, limit: Option<Duration>) -> Result<Box<dyn http::Stream>, io::Error> {
+        let scheme = url.scheme();
+        let tcp = http::connect_tcp(url, limit)?;
+        if scheme == "http" || scheme == "ws" {
+            let plain: Box<dyn http::Stream> = Box::new(tcp);
+            return Ok(plain);
+        }
+        if scheme != "https" && scheme != "wss" {
+            return Err(io::Error::new(ErrorKind::Unsupported, format("{} URLs", scheme).as_str()));
+        }
+        // the handshake has the time to connect too
+        tcp.set_timeout(limit)?;
+        let stream: Box<dyn http::Stream> = Box::new(self.tls.wrap_with(tcp, url.host(), true)?);
+        Ok(stream)
+    }
+}

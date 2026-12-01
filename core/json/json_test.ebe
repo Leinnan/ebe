@@ -1,0 +1,486 @@
+// Tests of the JSON reader and writer.
+
+use core::reflect;
+use core::sync::Mutex;
+
+#[reflect]
+struct Inner {
+    a: u8,
+    b: i64,
+}
+
+#[reflect]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Pair(i32, String),
+    Rect {
+        w: f32,
+        #[json(rename = "height")]
+        h: f32,
+    },
+    #[json(rename = "dot")]
+    Point,
+}
+
+#[reflect]
+struct Scene {
+    flag: bool,
+    small: i8,
+    wide: u64,
+    ratio: f32,
+    letter: char,
+    #[json(rename = "title")]
+    name: String,
+    unit: (),
+    inner: Inner,
+    pair: (i32, String),
+    maybe: Option<i16>,
+    nothing: Option<String>,
+    shapes: Vec<Shape>,
+    grid: [u16; 3],
+    ages: Map<String, u8>,
+    by_number: Map<i32, bool>,
+    nested: Vec<Vec<Option<Inner>>>,
+}
+
+fn scene() -> Scene {
+    let mut ages: Map<String, u8> = Map::new();
+    ages.insert(String::from("bob"), 41);
+    ages.insert(String::from("ada"), 36);
+    let mut by_number: Map<i32, bool> = Map::new();
+    by_number.insert(-7, true);
+    by_number.insert(12, false);
+    let mut shapes: Vec<Shape> = Vec::new();
+    shapes.push(Shape::Empty);
+    shapes.push(Shape::Circle(1.5));
+    shapes.push(Shape::Pair(-1, String::from("one")));
+    shapes.push(Shape::Rect { w: 2.0, h: 3.25 });
+    shapes.push(Shape::Point);
+    let mut row: Vec<Option<Inner>> = Vec::new();
+    row.push(Some(Inner { a: 1, b: 2 }));
+    row.push(None);
+    let mut nested: Vec<Vec<Option<Inner>>> = Vec::new();
+    nested.push(row);
+    nested.push(Vec::new());
+    Scene {
+        flag: true,
+        small: -128,
+        wide: 18446744073709551615,
+        ratio: 0.5,
+        letter: 'x',
+        name: String::from("a \"quoted\"\tname\n"),
+        unit: (),
+        inner: Inner { a: 255, b: -5000000000 },
+        pair: (7, String::from("seven")),
+        maybe: Some(-3),
+        nothing: None,
+        shapes,
+        grid: [1, 2, 3],
+        ages,
+        by_number,
+        nested,
+    }
+}
+
+/// What `scene()` is as JSON.
+fn scene_json() -> String {
+    let mut s = String::new();
+    s.push_str("{\"flag\":true,\"small\":-128,\"wide\":18446744073709551615,\"ratio\":0.5,\"letter\":\"x\",");
+    s.push_str("\"title\":\"a \\\"quoted\\\"\\tname\\n\",\"unit\":null,\"inner\":{\"a\":255,\"b\":-5000000000},");
+    s.push_str("\"pair\":[7,\"seven\"],\"maybe\":-3,\"nothing\":null,");
+    s.push_str("\"shapes\":[\"Empty\",{\"Circle\":1.5},{\"Pair\":[-1,\"one\"]},{\"Rect\":{\"w\":2.0,\"height\":3.25}},\"dot\"],");
+    s.push_str("\"grid\":[1,2,3],\"ages\":{\"ada\":36,\"bob\":41},\"by_number\":{\"-7\":true,\"12\":false},");
+    s.push_str("\"nested\":[[{\"a\":1,\"b\":2},null],[]]}");
+    s
+}
+
+#[test]
+fn a_value_goes_to_text_and_comes_back() {
+    let original = scene();
+    let text = to_string(&original).unwrap();
+    assert_eq(text, scene_json().as_str());
+    let back = from_str::<Scene>(text.as_str()).unwrap();
+    assert(back == original);
+    assert(to_string(&back).unwrap() == text);
+}
+
+#[test]
+fn values_that_are_not_inside_anything() {
+    assert_eq(to_string(&42).unwrap(), "42");
+    assert_eq(to_string(&"text").unwrap(), "\"text\"");
+    assert_eq(to_string(&Some((1, false))).unwrap(), "[1,false]");
+    let numbers = [3, 1, 2];
+    assert_eq(to_string(&numbers).unwrap(), "[3,1,2]");
+    assert_eq(to_string(&numbers.as_slice()).unwrap(), "[3,1,2]");
+    let original = scene();
+    let link = &original.inner;
+    assert_eq(to_string(&link).unwrap(), "{\"a\":255,\"b\":-5000000000}");
+    assert_eq(from_str::<Vec<i32>>(" [ 1 ,2,\n\t3 ] ").unwrap().as_slice(), [1, 2, 3].as_slice());
+    assert_eq(format("{}", from_str::<(bool, Option<String>)>("[true, null]").unwrap()), "(true, None)");
+    assert_eq(format("{}", from_str::<Result<i32, String>>("{\"Err\": \"no\"}").unwrap()), "Err(no)");
+}
+
+#[reflect]
+struct Config {
+    name: String,
+    port: u16,
+    tags: Vec<String>,
+    limit: Option<f64>,
+    mode: Shape,
+}
+
+#[test]
+fn reading_is_lenient_about_layout_and_strict_about_meaning() {
+    // members in any order, unknown ones skipped, a missing `Option` is `None`
+    let text = "
+        {
+            \"extra\": {\"deep\": [1, {\"x\": null}, \"]}\"], \"n\": -1.5e3},
+            \"tags\": [\"a\", \"b\"],
+            \"mode\": {\"Rect\": {\"height\": 2, \"w\": 1, \"depth\": 3}},
+            \"port\": 8080,
+            \"name\": \"srv\"
+        }";
+    assert_eq(
+        format("{}", from_str::<Config>(text).unwrap()),
+        "Config { name: srv, port: 8080, tags: [a, b], limit: None, mode: Rect { w: 1.0, h: 2.0 } }",
+    );
+
+    // a member given twice: the last one counts
+    assert_eq(format("{}", from_str::<Inner>("{\"a\": 1, \"b\": 2, \"a\": 3}").unwrap()), "Inner { a: 3, b: 2 }");
+}
+
+#[test]
+fn escapes_and_text_that_is_not_ascii() {
+    let text = from_str::<String>("\"tab\\there \\\"q\\\" \\\\ \\/ \\u0041\\u00e9\\u20ac\\ud83d\\ude00 zażółć\"").unwrap();
+    assert_eq(text, "tab\there \"q\" \\ / Aé€😀 zażółć");
+    assert_eq(to_string(&text).unwrap(), "\"tab\\there \\\"q\\\" \\\\ / Aé€😀 zażółć\"");
+    assert_eq(to_string(&"\x01\x1f").unwrap(), "\"\\u0001\\u001f\"");
+    assert_eq(from_str::<char>("\"\\u00e9\"").unwrap(), 'é');
+}
+
+#[test]
+fn numbers_are_read_and_written_exactly() {
+    let mut read = String::new();
+    for text in ["0", "-0", "1.5", "1e3", "-2.5E-3", "12345678901234567890", "0.1", "1E+2"].as_slice() {
+        format_into(&mut read, "{} ", from_str::<f64>(text).unwrap());
+    }
+    assert_eq(read, "0.0 -0.0 1.5 1000.0 -0.0025 1.2345678901234567e19 0.1 100.0 ");
+
+    let third = 1.0 / 3.0;
+    let sum = 0.1 + 0.2;
+    let values = [
+        0.0, 1.0, -1.5, 0.1, 100.0, 123456.789, 1.0e300, -2.5e-7, 1.0e15, 0.000012, 3.0e-5, 1.7976931348623157e308, 5.0e-324,
+        2.2250738585072014e-308, third, sum, 9007199254740993.0, 0.00001, 999999999999999.9, 1.0e21, 123.0e-20,
+    ];
+    let mut written = String::new();
+    for value in values.as_slice() {
+        let text = to_string(&value).unwrap();
+        // a `!` marks a value that does not read back as itself
+        format_into(&mut written, "{}{} ", text, if from_str::<f64>(text.as_str()).unwrap() == value { "" } else { "!" });
+    }
+    let mut expected = String::from("0.0 1.0 -1.5 0.1 100.0 123456.789 1.0e300 -2.5e-7 1.0e15 0.000012 0.00003 ");
+    expected.push_str("1.7976931348623157e308 5.0e-324 2.2250738585072014e-308 0.3333333333333333 ");
+    expected.push_str("0.30000000000000004 9.007199254740992e15 0.00001 999999999999999.9 1.0e21 1.23e-18 ");
+    assert_eq(written, expected.as_str());
+    assert_eq(to_string(&(0.5 as f32)).unwrap(), "0.5");
+    assert_eq(from_str::<i64>("-9223372036854775808").unwrap(), i64::MIN);
+    assert_eq(from_str::<u8>("255").unwrap(), 255);
+}
+
+#[reflect]
+struct Borrowing {
+    text: str,
+}
+
+#[reflect]
+struct Pointing {
+    raw: *Inner,
+}
+
+#[reflect]
+struct Deep {
+    next: Vec<Deep>,
+}
+
+/// `ok`, or the message of the error.
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+#[test]
+fn text_that_is_not_json_is_an_error() {
+    assert_eq(outcome(from_str::<Inner>("")), "expected `{`");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1, \"b\": 2")), "expected `,` or `}` at byte 15");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1 \"b\": 2}")), "expected `,` or `}` at byte 8");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1, \"b\": 2,}")), "expected a string at byte 16");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1, \"b\": 2} x")), "unexpected text after the value at byte 17");
+    assert_eq(outcome(from_str::<Inner>("{a: 1, \"b\": 2}")), "expected a string at byte 1");
+    assert_eq(outcome(from_str::<Vec<i32>>("[1, 2")), "expected `,` or `]` at byte 5");
+    assert_eq(outcome(from_str::<Vec<i32>>("[1,, 2]")), "expected a number at byte 3");
+    assert_eq(outcome(from_str::<String>("\"open")), "the string has no closing `\"` at byte 5");
+    assert_eq(outcome(from_str::<String>("\"bad \\q\"")), "unknown escape in a string at byte 6");
+    assert_eq(outcome(from_str::<String>("\"line\nbreak\"")), "a line break or control character inside a string at byte 5");
+    assert_eq(outcome(from_str::<String>("\"\\ud83d alone\"")), "half of a `\\u` pair without the other half at byte 7");
+    assert_eq(outcome(from_str::<String>("\"\\u12g4\"")), "expected four hexadecimal digits after `\\u` at byte 5");
+    assert_eq(outcome(from_str::<f64>("01")), "unexpected text after the value at byte 1");
+    assert_eq(outcome(from_str::<f64>("1.")), "expected a digit after the decimal point at byte 2");
+    assert_eq(outcome(from_str::<f64>("-")), "expected a number at byte 1");
+    assert_eq(outcome(from_str::<f64>("NaN")), "expected a number");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1, \"b\": 2, \"c\": tru}")), "expected a value at byte 22");
+}
+
+#[test]
+fn json_of_another_type_is_an_error() {
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1}")), "field `b` of `Inner` has no value");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 256, \"b\": 2}")), "the number does not fit in a `u8` at byte 6");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": -1, \"b\": 2}")), "`-1` is not a whole number that fits in a `u8` at byte 6");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1.5, \"b\": 2}")), "`1.5` is not a whole number that fits in a `u8` at byte 6");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": \"1\", \"b\": 2}")), "expected a number at byte 6");
+    assert_eq(outcome(from_str::<Inner>("[1, 2]")), "expected `{`");
+    assert_eq(outcome(from_str::<i64>("9223372036854775808")), "`9223372036854775808` is not a whole number that fits in a `i64`");
+    assert_eq(outcome(from_str::<bool>("1")), "expected `true` or `false`");
+    assert_eq(outcome(from_str::<char>("\"ab\"")), "expected a string of one character");
+    assert_eq(outcome(from_str::<()>("0")), "expected `null`");
+    assert_eq(outcome(from_str::<[u16; 3]>("[1, 2]")), "expected `,`: the array is too short at byte 5");
+    assert_eq(outcome(from_str::<[u16; 3]>("[1, 2, 3, 4]")), "expected `]`: the array is too long at byte 8");
+    assert_eq(outcome(from_str::<(i32, String)>("[1]")), "expected `,`: the array is too short at byte 2");
+    assert_eq(outcome(from_str::<Shape>("\"Square\"")), "`Shape` has no variant `Square`");
+    assert_eq(outcome(from_str::<Shape>("\"Circle\"")), "field `0` of `Shape` has no value");
+    assert_eq(outcome(from_str::<Shape>("{\"Circle\": 1, \"Empty\": null}")), "expected `}` at byte 12");
+    assert_eq(outcome(from_str::<Shape>("{\"Empty\": 1}")), "`Empty` has no fields: expected `null` at byte 10");
+    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1}}")), "field `h` of `Shape` has no value");
+    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1, \"h\": 2}}")), "field `h` of `Shape` has no value");
+    assert_eq(outcome(from_str::<Shape>("\"Point\"")), "`Shape` has no variant `Point`");
+    assert_eq(outcome(from_str::<Shape>("3")), "expected the name of a variant, or an object with one");
+    assert_eq(outcome(from_str::<Map<i32, bool>>("{\"x\": true}")), "the key `x` is not a `i32` at byte 1");
+    assert_eq(outcome(from_str::<Map<bool, i32>>("{\"true\": 1}")), "a `bool` cannot be read from the key of a JSON object at byte 1");
+    assert_eq(
+        outcome(from_str::<Borrowing>("{\"text\": \"lent\"}")),
+        "a `str` cannot be read from JSON: it borrows from, or points at, something else at byte 9",
+    );
+    assert_eq(
+        outcome(from_str::<&Inner>("{\"a\": 1, \"b\": 2}")),
+        "a `&Inner` cannot be read from JSON: it borrows from, or points at, something else",
+    );
+}
+
+#[test]
+fn text_nested_without_end_is_an_error() {
+    let mut deep = String::new();
+    let mut i = 0;
+    while i < 300 {
+        deep.push_str("{\"next\":[");
+        i += 1;
+    }
+    assert_eq(outcome(from_str::<Deep>(deep.as_str())), "the text is nested too deeply at byte 1152");
+    let mut ignored = String::from("{\"a\": 1, \"b\": 2, \"skip\": ");
+    let mut i = 0;
+    while i < 300 {
+        ignored.push_str("[");
+        i += 1;
+    }
+    assert_eq(outcome(from_str::<Inner>(ignored.as_str())), "the text is nested too deeply at byte 280");
+}
+
+#[test]
+fn values_json_has_no_way_to_write_are_an_error() {
+    assert_eq(outcome(to_string(&Pointing { raw: null() })), "a `*Inner` cannot be written as JSON");
+    assert_eq(outcome(to_string(&(0.0 / 0.0))), "JSON has no way to write the number NaN");
+    assert_eq(outcome(to_string(&f64::INFINITY)), "JSON has no way to write the number inf");
+    let mut odd: Map<bool, i32> = Map::new();
+    odd.insert(true, 1);
+    assert_eq(outcome(to_string(&odd)), "a `bool` cannot be the key of a JSON object");
+}
+
+// What happened in `a_failed_read_destroys_what_it_had_built`, in order.
+static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(event: String) {
+    EVENTS.lock().push(event);
+}
+
+fn events() -> Vec<String> {
+    (*EVENTS.lock()).clone()
+}
+
+#[reflect]
+struct Loud {
+    id: i32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        note(format("drop {}", self.id));
+    }
+}
+
+#[reflect]
+struct Crowd {
+    first: Loud,
+    rest: Vec<Loud>,
+    last: Option<Loud>,
+    pair: (Loud, Loud),
+}
+
+#[test]
+fn a_failed_read_destroys_what_it_had_built() {
+    // the text goes wrong after five values were built
+    let text = "{\"first\": {\"id\": 1}, \"rest\": [{\"id\": 2}, {\"id\": 3}], \"last\": {\"id\": 4}, \"pair\": [{\"id\": 5}, {\"id\": \"six\"}]}";
+    note(format("{}", from_str::<Crowd>(text).is_err()));
+    note(String::from("-- a member given twice"));
+    {
+        let twice = from_str::<Crowd>("{\"first\": {\"id\": 10}, \"first\": {\"id\": 11}, \"rest\": [], \"pair\": [{\"id\": 12}, {\"id\": 13}]}");
+        note(format("read {}", twice.is_ok()));
+    }
+    note(String::from("-- end"));
+
+    let lines = events();
+    let mut drops: Vec<String> = Vec::new();
+    for i in 0..lines.len() {
+        if lines[i].starts_with("drop ") {
+            drops.push(lines[i].clone());
+        }
+    }
+    drops.sort();
+    assert_eq(format("{}", drops), "[drop 1, drop 10, drop 11, drop 12, drop 13, drop 2, drop 3, drop 4, drop 5]");
+    // everything the failed read built is gone before the failure is reported
+    assert_eq(lines[5], "true", "{}", lines);
+    assert_eq(lines[6], "-- a member given twice");
+    // the replaced `first` goes at once, the rest when the value does
+    assert_eq(lines[7], "drop 10");
+    assert_eq(lines[8], "read true");
+    assert_eq(lines[lines.len() - 1], "-- end");
+}
+
+#[cfg(os = "macos")]
+const LC_NUMERIC: i32 = 4;
+
+#[cfg(os = "linux")]
+const LC_NUMERIC: i32 = 1;
+
+#[cfg(os = "windows")]
+const LC_NUMERIC: i32 = 4;
+
+extern "C" {
+    fn setlocale(category: i32, name: *u8) -> *u8;
+}
+
+#[test]
+fn floats_use_the_c_locale_and_must_fit_the_target_type() {
+    unchecked {
+        setlocale(LC_NUMERIC, c"fr_FR.UTF-8");
+    }
+    assert(from_str::<f64>("1e309").is_err());
+    assert(from_str::<f64>("-1e309").is_err());
+    assert(from_str::<f32>("3.5e38").is_err());
+    assert(from_str::<f32>("3.4028235e38").unwrap() == f32::MAX);
+    assert(from_str::<u64>("18446744073709551615").unwrap() == u64::MAX);
+    assert(from_str::<u64>("18446744073709551616").is_err());
+    assert_eq(to_string(&from_str::<f64>("1.25").unwrap()).unwrap(), "1.25");
+    assert_eq(to_string(&from_str::<f64>("-0.0").unwrap()).unwrap(), "-0.0");
+    assert_eq(to_string(&from_str::<f32>("-0").unwrap()).unwrap(), "-0.0");
+}
+
+#[test]
+fn writes_restore_the_output_on_error_or_when_nesting_is_too_deep() {
+    let text = "hé😀\n\r\t\"\\\0";
+    let encoded = to_string(&String::from(text)).unwrap();
+    assert(from_str::<String>(encoded.as_str()).unwrap().as_str() == text);
+
+    let mut out = String::from("pré😀:");
+    let pair = (String::from(text), f64::INFINITY);
+    assert(write(reflect::of(&pair), &mut out).is_err());
+    assert(out.as_str() == "pré😀:");
+    let mut tree = Deep { next: Vec::new() };
+    for _i in 0..130 {
+        let mut next: Vec<Deep> = Vec::new();
+        next.push(tree);
+        tree = Deep { next: next };
+    }
+    assert(write(reflect::of(&tree), &mut out).is_err());
+    assert(out.as_str() == "pré😀:");
+    write(reflect::of(&true), &mut out).unwrap();
+    assert_eq(out, "pré😀:true");
+}
+
+#[test]
+fn many_floats_round_trip_quickly() {
+    let mut values: Vec<f64> = Vec::new();
+    let mut state: u64 = 0x243F6A8885A308D3;
+    let mut i: usize = 0;
+    while i < 1000 {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let sign = (state & 1) << 63;
+        let exp = ((state >> 1) % 2047) << 52;
+        let mant = (state >> 12) & 0xFFFFFFFFFFFFF;
+        let bits = sign | exp | mant;
+        let v = unchecked { (&bits as *u64 as *f64).read() };
+        values.push(v);
+        i += 1;
+    }
+    let encoded = to_string(&values).unwrap();
+    let decoded = from_str::<Vec<f64>>(encoded.as_str()).unwrap();
+    assert_eq(decoded.len(), values.len());
+    let mut j: usize = 0;
+    while j < values.len() {
+        assert(decoded[j] == values[j]);
+        j += 1;
+    }
+}
+
+#[reflect]
+struct Settings {
+    width: i32,
+    title: String,
+    inner: Inner,
+    tags: Vec<String>,
+}
+
+fn settings() -> Settings {
+    let mut tags: Vec<String> = Vec::new();
+    tags.push(String::from("old"));
+    Settings { width: 800, title: String::from("Untitled"), inner: Inner { a: 1, b: 2 }, tags }
+}
+
+#[test]
+fn reading_into_a_value_changes_only_what_the_text_mentions() {
+    let mut value = settings();
+    let text = "{\"inner\": {\"b\": -9, \"gone\": 1}, \"tags\": [\"new\", \"two\"], \"extra\": [1, {}]}";
+    let skipped = read_into(text, reflect::of_mut(&mut value)).unwrap();
+    assert(skipped.is_empty());
+    assert_eq(value.width, 800);
+    assert_eq(value.title.as_str(), "Untitled");
+    assert_eq(value.inner.a, 1);
+    assert_eq(value.inner.b, -9);
+    assert_eq(value.tags.len(), 2);
+    assert_eq(value.tags[0].as_str(), "new");
+}
+
+#[test]
+fn reading_into_keeps_a_field_whose_text_does_not_fit() {
+    let mut value = settings();
+    let text = "{\"width\": \"wide\", \"inner\": {\"a\": 300, \"b\": 5}, \"title\": \"Kept\"}";
+    let skipped = read_into(text, reflect::of_mut(&mut value)).unwrap();
+    assert_eq(skipped.len(), 2);
+    assert(skipped[0].as_str().starts_with("width: "), "{}", skipped[0]);
+    assert(skipped[1].as_str().starts_with("inner.a: "), "{}", skipped[1]);
+    assert_eq(value.width, 800);
+    assert_eq(value.inner.a, 1);
+    assert_eq(value.inner.b, 5);
+    assert_eq(value.title.as_str(), "Kept");
+}
+
+#[test]
+fn reading_into_fails_on_text_that_is_not_json() {
+    let mut value = settings();
+    assert(read_into("{\"width\": 3", reflect::of_mut(&mut value)).is_err());
+    assert(read_into("{} x", reflect::of_mut(&mut value)).is_err());
+    let mut number = 5;
+    assert(read_into("\"five\"", reflect::of_mut(&mut number)).is_err());
+    read_into("7", reflect::of_mut(&mut number)).unwrap();
+    assert_eq(number, 7);
+}

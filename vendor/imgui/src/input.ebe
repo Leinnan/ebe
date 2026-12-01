@@ -1,0 +1,225 @@
+//! Fields to type into: text, numbers, and the buffer text fields edit.
+
+use core::{alloc, dealloc, grow};
+use imgui::sys;
+
+/// The text a text field edits: NUL-terminated memory that grows as the user types. Keep one
+/// per field, across frames.
+pub struct TextBuffer {
+    ptr: *u8,
+    /// Bytes of room, the NUL included.
+    cap: usize,
+}
+
+impl TextBuffer {
+    /// An empty buffer.
+    pub fn new() -> TextBuffer {
+        TextBuffer::from("")
+    }
+
+    /// A buffer that holds `text`.
+    pub fn from(text: str) -> TextBuffer {
+        let mut cap = text.len() + 1;
+        if cap < 32 {
+            cap = 32;
+        }
+        unchecked {
+            let ptr = alloc::<u8>(cap);
+            put(ptr, text);
+            TextBuffer { ptr: ptr, cap: cap }
+        }
+    }
+
+    /// A copy of the text.
+    pub fn to_string(&self) -> String {
+        String::from(self.as_str())
+    }
+
+    /// The length of the text, in bytes.
+    pub fn len(&self) -> usize {
+        unchecked { strlen(self.ptr) }
+    }
+
+    /// Whether the text is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Replace what the field holds. Not while the field is being edited: ImGui keeps its own
+    /// copy then, and puts it back.
+    pub fn set(&mut self, text: str) {
+        self.reserve(text.len() + 1);
+        unchecked {
+            put(self.ptr, text);
+        }
+    }
+
+    /// Empty the buffer; like `set`, not while the field is being edited.
+    pub fn clear(&mut self) {
+        unchecked {
+            self.ptr.write(0);
+        }
+    }
+
+    fn reserve(&mut self, size: usize) {
+        if size > self.cap {
+            unchecked {
+                self.ptr = grow(self.ptr, size);
+            }
+            self.cap = size;
+        }
+    }
+}
+
+/// What the field holds; a `TextBuffer` has the methods of `str` too.
+impl AsStr for TextBuffer {
+    fn as_str(&self) -> str {
+        // ImGui writes only whole UTF-8 characters
+        unchecked { str_from_raw(self.ptr, strlen(self.ptr)) }
+    }
+}
+
+impl Drop for TextBuffer {
+    fn drop(&mut self) {
+        unchecked {
+            dealloc(self.ptr);
+        }
+    }
+}
+
+/// ImGui asks for more room as the text grows past the buffer.
+fn resize_text_buffer(data: *sys::ImGuiInputTextCallbackData) -> i32 {
+    unchecked {
+        if (*data).EventFlag == INPUT_TEXT_FLAGS_CALLBACK_RESIZE {
+            let buffer = (*data).UserData as *TextBuffer;
+            let wanted = (*data).BufTextLen as usize + 1;
+            let mut cap = (*buffer).cap * 2;
+            if cap < wanted {
+                cap = wanted;
+            }
+            (*buffer).ptr = grow((*buffer).ptr, cap);
+            (*buffer).cap = cap;
+            (*data).Buf = (*buffer).ptr;
+            (*data).BufSize = cap as i32;
+        }
+    }
+    0
+}
+
+/// A one-line text field; true when the text changed.
+pub fn input_text(label: str, buffer: &mut TextBuffer) -> bool {
+    input_text_ex(label, buffer, 0)
+}
+
+/// `input_text` with `INPUT_TEXT_FLAGS_*`: with `INPUT_TEXT_FLAGS_ENTER_RETURNS_TRUE` it is
+/// true when Enter is pressed instead.
+pub fn input_text_ex(label: str, buffer: &mut TextBuffer, flags: i32) -> bool {
+    let raw = buffer as *TextBuffer;
+    unchecked {
+        sys::ImGui_InputTextEx(
+            cstr(label),
+            (*raw).ptr,
+            (*raw).cap,
+            flags | INPUT_TEXT_FLAGS_CALLBACK_RESIZE,
+            resize_text_buffer,
+            raw as *u8,
+        )
+    }
+}
+
+/// A text field that shows `hint`, greyed out, while it is empty.
+pub fn input_text_with_hint(label: str, hint: str, buffer: &mut TextBuffer, flags: i32) -> bool {
+    let raw = buffer as *TextBuffer;
+    let (label, hint) = cstr2(label, hint);
+    unchecked {
+        sys::ImGui_InputTextWithHintEx(
+            label,
+            hint,
+            (*raw).ptr,
+            (*raw).cap,
+            flags | INPUT_TEXT_FLAGS_CALLBACK_RESIZE,
+            resize_text_buffer,
+            raw as *u8,
+        )
+    }
+}
+
+/// A text field of many lines and of that size (0 on an axis: the default).
+pub fn input_text_multiline(label: str, buffer: &mut TextBuffer, size: Vec2, flags: i32) -> bool {
+    let raw = buffer as *TextBuffer;
+    unchecked {
+        sys::ImGui_InputTextMultilineEx(
+            cstr(label),
+            (*raw).ptr,
+            (*raw).cap,
+            v2(size),
+            flags | INPUT_TEXT_FLAGS_CALLBACK_RESIZE,
+            resize_text_buffer,
+            raw as *u8,
+        )
+    }
+}
+
+/// A number field, without - and + buttons: `input_f32_ex` adds them.
+pub fn input_f32(label: str, value: &mut f32) -> bool {
+    unchecked { sys::ImGui_InputFloat(cstr(label), value as *f32) }
+}
+
+/// `input_f32` with the buttons' steps (0: no buttons), a format such as "%.3f" and
+/// `INPUT_TEXT_FLAGS_*`.
+pub fn input_f32_ex(label: str, value: &mut f32, step: f32, step_fast: f32, format: str, flags: i32) -> bool {
+    let (label, format) = format_of(label, format);
+    unchecked { sys::ImGui_InputFloatEx(label, value as *f32, step, step_fast, format, flags) }
+}
+
+/// Two number fields side by side, without buttons.
+pub fn input_f32x2(label: str, value: &mut [f32; 2]) -> bool {
+    unchecked { sys::ImGui_InputFloat2(cstr(label), value as *[f32; 2] as *f32) }
+}
+
+/// Three number fields side by side, without buttons.
+pub fn input_f32x3(label: str, value: &mut [f32; 3]) -> bool {
+    unchecked { sys::ImGui_InputFloat3(cstr(label), value as *[f32; 3] as *f32) }
+}
+
+/// Four number fields side by side, without buttons.
+pub fn input_f32x4(label: str, value: &mut [f32; 4]) -> bool {
+    unchecked { sys::ImGui_InputFloat4(cstr(label), value as *[f32; 4] as *f32) }
+}
+
+/// A field for a whole number, with - and + buttons that step by 1, or by 100 with Ctrl held.
+pub fn input_i32(label: str, value: &mut i32) -> bool {
+    unchecked { sys::ImGui_InputInt(cstr(label), value as *i32) }
+}
+
+/// `input_i32` with the buttons' steps (0: no buttons) and `INPUT_TEXT_FLAGS_*`.
+pub fn input_i32_ex(label: str, value: &mut i32, step: i32, step_fast: i32, flags: i32) -> bool {
+    unchecked { sys::ImGui_InputIntEx(cstr(label), value as *i32, step, step_fast, flags) }
+}
+
+/// Two fields for whole numbers side by side, without buttons.
+pub fn input_i32x2(label: str, value: &mut [i32; 2]) -> bool {
+    unchecked { sys::ImGui_InputInt2(cstr(label), value as *[i32; 2] as *i32, 0) }
+}
+
+/// Three fields for whole numbers side by side, without buttons.
+pub fn input_i32x3(label: str, value: &mut [i32; 3]) -> bool {
+    unchecked { sys::ImGui_InputInt3(cstr(label), value as *[i32; 3] as *i32, 0) }
+}
+
+/// Four fields for whole numbers side by side, without buttons.
+pub fn input_i32x4(label: str, value: &mut [i32; 4]) -> bool {
+    unchecked { sys::ImGui_InputInt4(cstr(label), value as *[i32; 4] as *i32, 0) }
+}
+
+/// A field for an `f64`, shown with six decimals, without - and + buttons.
+pub fn input_f64(label: str, value: &mut f64) -> bool {
+    unchecked { sys::ImGui_InputDouble(cstr(label), value as *f64) }
+}
+
+/// `input_f64` with the buttons' steps (0: no buttons), a format such as "%.8f" and
+/// `INPUT_TEXT_FLAGS_*`.
+pub fn input_f64_ex(label: str, value: &mut f64, step: f64, step_fast: f64, format: str, flags: i32) -> bool {
+    let (label, format) = format_of(label, format);
+    unchecked { sys::ImGui_InputDoubleEx(label, value as *f64, step, step_fast, format, flags) }
+}

@@ -1,0 +1,100 @@
+//! What `[metadata]` in `ebe.toml` says about the program that is running: the name people
+//! see, the identifier the system knows it by, its version and its icon. Each program of a
+//! project is told what is said about it, for the system it was built for.
+//!
+//! ```
+//! use core::app;
+//!
+//! fn main() {
+//!     println("{} {}", app::name(), app::version());
+//! }
+//! ```
+
+use core::env;
+use core::fs;
+use core::io::Error;
+use core::path::PathBuf;
+
+/// The name people see: `name` in `[metadata]`, or the name of the program.
+pub fn name() -> str {
+    app_name()
+}
+
+/// The identifier the system knows the program by: `id` in `[metadata]`, or the name of
+/// the program. macOS calls it the bundle identifier, Linux names its desktop entry after
+/// it, and on Wayland it is the app id of the program's windows.
+pub fn id() -> str {
+    app_id()
+}
+
+/// `version` in `[metadata]`, or the version of the package.
+pub fn version() -> str {
+    app_version()
+}
+
+/// The icon `[metadata]` names, as a PNG of 256 by 256 pixels (or of the icon's own size, if
+/// that is smaller): what a window can show. `None` when there is no icon.
+pub fn icon_png() -> Option<[u8]> {
+    let png = app_icon_png();
+    if png.len() == 0 {
+        None
+    } else {
+        Some(png)
+    }
+}
+
+/// Where the files `resources` in `[metadata]` names are when the program runs: what
+/// `ebe bundle` copies beside the program.
+///
+/// - Inside a macOS application (`Name.app/Contents/MacOS/program`), its `Contents/Resources`.
+/// - Where `ebe build` or `ebe run` put the program (under `.ebe/` of a project, but not
+///   in `.ebe/bundle/`), the project's directory, so the same relative paths work before
+///   the program is bundled.
+/// - Installed from the tree `ebe bundle` makes on Linux (`bin/program`), `share/program`
+///   beside `bin`, when it is there.
+/// - Anywhere else, the directory of the executable, which is where they are on Windows.
+///
+/// ```no_run
+/// use core::app;
+///
+/// fn main() {
+///     let font = app::resource_dir().unwrap().join("assets/font.ttf");
+///     println("{}", font);
+/// }
+/// ```
+pub fn resource_dir() -> Result<PathBuf, Error> {
+    let exe = env::current_exe()?;
+    let dir = match exe.as_path().parent() {
+        Some(dir) => dir.to_path_buf(),
+        None => return Ok(exe),
+    };
+    if dir.as_path().ends_with("Contents/MacOS") {
+        if let Some(contents) = dir.as_path().parent() {
+            return Ok(contents.join("Resources"));
+        }
+    }
+    // under `.ebe/` of a project, but not in what `ebe bundle` made there
+    let mut up = dir.as_path();
+    let mut below: Option<str> = None;
+    loop {
+        if up.file_name() == Some(".ebe") && below != Some("bundle") {
+            if let Some(project) = up.parent() {
+                return Ok(project.to_path_buf());
+            }
+        }
+        below = up.file_name();
+        match up.parent() {
+            Some(parent) => up = parent,
+            None => break,
+        }
+    }
+    if dir.as_path().file_name() == Some("bin") {
+        if let (Some(prefix), Some(stem)) = (dir.as_path().parent(), exe.as_path().file_stem()) {
+            let share = prefix.join("share").join(stem);
+            if fs::is_dir(share.as_path()) {
+                return Ok(share);
+            }
+        }
+    }
+    Ok(dir)
+}

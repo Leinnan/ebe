@@ -1,0 +1,117 @@
+//! What every joint has. The kinds of joint, their definitions and their own methods are in
+//! `joint_defs.ebe` and `joint_methods.ebe`.
+
+use box3d::sys;
+
+/// What every joint definition has: the two bodies, where on each the joint is, and how
+/// strong the joint is.
+pub struct JointDef {
+    /// The first body.
+    pub body_a: Body,
+    /// The second body.
+    pub body_b: Body,
+    /// Where the joint is on the first body, and how it is turned there, in that body's frame.
+    pub local_frame_a: Transform,
+    /// Where the joint is on the second body, in that body's frame.
+    pub local_frame_b: Transform,
+    /// The force above which the joint reports a joint event; the largest number for never.
+    pub force_threshold: f32,
+    /// The torque above which the joint reports a joint event.
+    pub torque_threshold: f32,
+    /// The stiffness of the constraint, in cycles per second.
+    pub constraint_hertz: f32,
+    /// The damping of the constraint, non-dimensional.
+    pub constraint_damping_ratio: f32,
+    /// How large the joint is drawn by [World::draw].
+    pub draw_scale: f32,
+    /// Whether the two bodies still collide with each other.
+    pub collide_connected: bool,
+    /// A number of your own for the joint.
+    pub user_data: usize,
+    internal: i32,
+}
+
+impl JointDef {
+    fn from_c(c: sys::b3JointDef, body_a: Body, body_b: Body) -> JointDef {
+        JointDef {
+            body_a,
+            body_b,
+            local_frame_a: Transform::from_c(c.localFrameA),
+            local_frame_b: Transform::from_c(c.localFrameB),
+            force_threshold: c.forceThreshold,
+            torque_threshold: c.torqueThreshold,
+            constraint_hertz: c.constraintHertz,
+            constraint_damping_ratio: c.constraintDampingRatio,
+            draw_scale: c.drawScale,
+            collide_connected: c.collideConnected,
+            user_data: 0,
+            internal: c.internalValue,
+        }
+    }
+
+    fn to_c(&self) -> sys::b3JointDef {
+        sys::b3JointDef {
+            userData: self.user_data as *u8,
+            bodyIdA: self.body_a.id,
+            bodyIdB: self.body_b.id,
+            localFrameA: self.local_frame_a.to_c(),
+            localFrameB: self.local_frame_b.to_c(),
+            forceThreshold: self.force_threshold,
+            torqueThreshold: self.torque_threshold,
+            constraintHertz: self.constraint_hertz,
+            constraintDampingRatio: self.constraint_damping_ratio,
+            drawScale: self.draw_scale,
+            collideConnected: self.collide_connected,
+            internalValue: self.internal,
+        }
+    }
+
+    /// Put the joint at `anchor`, a point in the world, on both bodies (where they are now),
+    /// with its axes those of the world turned by `rotation`.
+    pub fn set_world_frame(&mut self, anchor: Vec3, rotation: Quat) {
+        let frame = Transform::new(anchor, rotation);
+        self.local_frame_a = self.body_a.transform().inv_mul(frame);
+        self.local_frame_b = self.body_b.transform().inv_mul(frame);
+    }
+}
+
+impl Joint {
+    /// Destroy the joint; with `wake_attached`, the bodies it joined are woken.
+    pub fn destroy(self, wake_attached: bool) {
+        unchecked {
+            sys::b3DestroyJoint(self.id, wake_attached);
+        }
+    }
+
+    /// What kind of joint it is: [REVOLUTE_JOINT], [DISTANCE_JOINT], ...
+    pub fn joint_type(self) -> i32 {
+        unchecked { sys::b3Joint_GetType(self.id) }
+    }
+
+    /// The first body.
+    pub fn body_a(self) -> Body {
+        Body { id: unchecked { sys::b3Joint_GetBodyA(self.id) } }
+    }
+
+    /// The second body.
+    pub fn body_b(self) -> Body {
+        Body { id: unchecked { sys::b3Joint_GetBodyB(self.id) } }
+    }
+
+    /// The world the joint is in.
+    pub fn world(self) -> World {
+        World { id: unchecked { sys::b3Joint_GetWorld(self.id) } }
+    }
+
+    /// The joint's number of your own.
+    pub fn user_data(self) -> usize {
+        unchecked { sys::b3Joint_GetUserData(self.id) as usize }
+    }
+
+    /// Set the joint's number of your own.
+    pub fn set_user_data(self, value: usize) {
+        unchecked {
+            sys::b3Joint_SetUserData(self.id, value as *u8);
+        }
+    }
+}

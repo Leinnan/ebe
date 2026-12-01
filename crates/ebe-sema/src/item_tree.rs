@@ -1,0 +1,1132 @@
+//! Per-file summary of declarations, detached from the syntax tree.
+//!
+//! The item tree holds everything other files can observe about a file (names, signatures,
+//! field lists) in unresolved form. Function bodies are not part of it.
+
+use ebe_syntax::ast::{self, AstNode};
+use ebe_syntax::{SyntaxNode, TextRange};
+use serde::{Deserialize, Serialize};
+
+use crate::consteval::{self, ConstExpr};
+use crate::ty::{ClosureKind, Diagnostic, Lit, Span};
+
+pub fn span(range: TextRange) -> Span {
+    (range.start().into(), range.end().into())
+}
+
+fn node_span(node: &SyntaxNode) -> Span {
+    span(node.text_range())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TypeRef {
+    Path { segments: Vec<String>, args: Vec<TypeRef>, span: Span },
+    Ref(Box<TypeRef>, bool),
+    Ptr(Box<TypeRef>),
+    /// The length is a constant expression; `None` when it is not one.
+    Array(Box<TypeRef>, Option<ConstExpr>, Span),
+    /// `[mut T]`
+    SliceMut(Box<TypeRef>),
+    Slice(Box<TypeRef>),
+    FnPtr(Vec<TypeRef>, Box<TypeRef>),
+    /// `(A, B)`
+    Tuple(Vec<TypeRef>, Span),
+    /// `|A, B| -> R`, `send |A| -> R`, `sync |A| -> R`
+    Closure(ClosureKind, Vec<TypeRef>, Box<TypeRef>),
+    /// `dyn Shape`
+    Dyn(Box<TraitBoundRef>),
+    Unit,
+    Never,
+    /// `_`: worked out from how the value is used, where a body allows it.
+    Infer(Span),
+    Error,
+}
+
+/// A trait as a bound names it: `Shape`, `Add<f64>`, `Iterator<Item = i32>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraitBoundRef {
+    pub path: Vec<String>,
+    pub args: Vec<TypeRef>,
+    /// `Item = i32`: what the trait's associated types have to be.
+    pub assoc: Vec<(String, TypeRef)>,
+    /// Written with a question mark: `?Sized`.
+    pub maybe: bool,
+    pub span: Span,
+}
+
+/// `T: A + B`, from a generic parameter list or a `where` clause.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WherePred {
+    pub subject: TypeRef,
+    pub bounds: Vec<TraitBoundRef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ItemTree {
+    pub defs: Vec<Def>,
+    pub impls: Vec<ImplBlock>,
+    pub uses: Vec<UseDecl>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Def {
+    pub name: String,
+    pub is_pub: bool,
+    pub kind: DefKind,
+    /// Own generic parameters (not including those of an enclosing impl).
+    pub generics: Vec<String>,
+    /// What the item asks of its own generic parameters.
+    pub bounds: Vec<WherePred>,
+    /// Index into `ItemTree::impls` for methods.
+    pub parent_impl: Option<u32>,
+    /// Index into `ItemTree::defs` of the trait that declares this method.
+    pub parent_trait: Option<u32>,
+    pub name_span: Span,
+    pub span: Span,
+    pub doc: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DefKind {
+    Fn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Const(ConstDecl),
+    Static(StaticDecl),
+    Trait(TraitDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraitDecl {
+    /// `trait Ord: Eq`
+    pub supertraits: Vec<TraitBoundRef>,
+    /// `type Item;`
+    pub assoc_types: Vec<(String, Span)>,
+    /// `type Target: ?Sized;`: the associated types that may be a `dyn` type.
+    pub assoc_unsized: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelfKind {
+    Value,
+    Ref,
+    RefMut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ParamDecl {
+    pub name: String,
+    pub ty: TypeRef,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FnDecl {
+    pub self_param: Option<SelfKind>,
+    pub params: Vec<ParamDecl>,
+    pub ret: TypeRef,
+    pub unchecked: bool,
+    pub has_body: bool,
+    /// `Some(abi)` for functions declared in an `extern` block.
+    pub extern_abi: Option<String>,
+    /// Library from `#[link(name = "...")]` on the extern block.
+    pub link_lib: Option<String>,
+    /// Symbol to link against when it differs from the function name: `#[link_name("sqrt")]`.
+    pub link_name: Option<String>,
+    /// Marked `#[test]`: run by `ebe test`.
+    pub test: Option<TestAttr>,
+    /// Marked `#[track_caller]`: panics inside, and `caller_location()`, report where the
+    /// function was called from.
+    pub track_caller: bool,
+    /// Ends in `...`: a C function that takes more arguments than it names.
+    pub variadic: bool,
+    /// `#[export]` or `#[export("name")]`: the function is the program's or the library's
+    /// under this name, as C names functions, for C and the systems loaders to find.
+    #[serde(default)]
+    pub export: Option<String>,
+}
+
+/// What `#[test]` says about a test: `#[test(ignore = "needs a display")]`,
+/// `#[test(panics = "out of bounds")]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TestAttr {
+    /// Run only when asked for, with the reason given (which may be empty).
+    pub ignore: Option<String>,
+    /// Passes only by panicking with a message that contains this text.
+    pub panics: Option<String>,
+}
+
+/// An attribute the compiler does not interpret: `#[name]`, `#[name("text")]` or
+/// `#[name(key = "text", flag, n = 3)]` on a field or variant of a `#[reflect]` type. It is
+/// kept as data for programs to read through reflection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MetaAttr {
+    pub name: String,
+    /// `(key, value)`: the key is empty for a bare literal, the value for a bare name.
+    pub args: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeRef,
+    pub is_pub: bool,
+    pub span: Span,
+    pub doc: Option<String>,
+    pub attrs: Vec<MetaAttr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub fields: Vec<FieldDecl>,
+    pub copy: bool,
+    /// Marked `#[reflect]`: programs can ask for a description of the type.
+    pub reflect: bool,
+    /// Attributes of the type's own that the compiler gives no meaning, kept as data for
+    /// reflection; only a `#[reflect]` type has any.
+    pub attrs: Vec<MetaAttr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VariantKind {
+    Unit,
+    Tuple,
+    Record,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VariantDecl {
+    pub name: String,
+    pub kind: VariantKind,
+    pub fields: Vec<FieldDecl>,
+    /// The number given with `Name = value`: `Some(None)` when it is not a constant
+    /// expression.
+    pub discriminant: Option<Option<ConstExpr>>,
+    pub span: Span,
+    pub doc: Option<String>,
+    pub attrs: Vec<MetaAttr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumDecl {
+    pub variants: Vec<VariantDecl>,
+    pub copy: bool,
+    pub reflect: bool,
+    pub attrs: Vec<MetaAttr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConstDecl {
+    pub ty: TypeRef,
+    /// The initialiser; `None` when it is not a constant expression.
+    pub value: Option<ConstExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ImplBlock {
+    pub generics: Vec<String>,
+    pub bounds: Vec<WherePred>,
+    /// The trait of `impl Trait for Type`.
+    pub trait_ref: Option<TraitBoundRef>,
+    pub target: TypeRef,
+    /// `type Item = i32;`
+    pub assoc_types: Vec<(String, TypeRef, Span)>,
+    /// `unchecked impl`: a promise about the type that the compiler takes on trust.
+    pub unchecked: bool,
+    /// `impl !Trait for Type`: the type does not implement the trait.
+    pub negative: bool,
+    /// From `impl` to the end of the type, for messages about the impl as a whole.
+    pub header_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UseDecl {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+impl UseDecl {
+    /// The name this import introduces into the file scope.
+    pub fn local_name(&self) -> &str {
+        self.alias.as_deref().or(self.path.last().map(String::as_str)).unwrap_or("")
+    }
+}
+
+// --- lowering from the AST ------------------------------------------------------------------
+
+pub fn lower_type(ty: Option<ast::Type>) -> TypeRef {
+    let Some(ty) = ty else { return TypeRef::Error };
+    match ty {
+        ast::Type::Path(p) => {
+            let Some(path) = p.path() else { return TypeRef::Error };
+            let mut segments = Vec::new();
+            let mut args = Vec::new();
+            for seg in path.segments() {
+                match seg.text() {
+                    Some(t) => segments.push(t),
+                    None => return TypeRef::Error,
+                }
+                if let Some(ga) = seg.generic_args() {
+                    args = ga.types().map(|t| lower_type(Some(t))).collect();
+                }
+            }
+            if segments.is_empty() {
+                return TypeRef::Error;
+            }
+            TypeRef::Path { segments, args, span: node_span(p.syntax()) }
+        }
+        ast::Type::Ref(r) => TypeRef::Ref(Box::new(lower_type(r.ty())), r.is_mut()),
+        ast::Type::Ptr(p) => TypeRef::Ptr(Box::new(lower_type(p.ty()))),
+        ast::Type::Array(a) => {
+            let len = consteval::lower(a.len());
+            TypeRef::Array(Box::new(lower_type(a.ty())), len, node_span(a.syntax()))
+        }
+        ast::Type::Slice(s) if s.is_mut() => TypeRef::SliceMut(Box::new(lower_type(s.ty()))),
+        ast::Type::Slice(s) => TypeRef::Slice(Box::new(lower_type(s.ty()))),
+        ast::Type::FnPtr(f) => {
+            let params = f.params().map(|t| lower_type(Some(t))).collect();
+            let ret = match f.ret() {
+                Some(t) => lower_type(Some(t)),
+                None => TypeRef::Unit,
+            };
+            TypeRef::FnPtr(params, Box::new(ret))
+        }
+        ast::Type::Tuple(t) => {
+            TypeRef::Tuple(t.types().map(|t| lower_type(Some(t))).collect(), node_span(t.syntax()))
+        }
+        ast::Type::Closure(c) => {
+            let params = c.params().map(|t| lower_type(Some(t))).collect();
+            let ret = match c.ret() {
+                Some(t) => lower_type(Some(t)),
+                None => TypeRef::Unit,
+            };
+            let kind = c.kind_word().and_then(|w| ClosureKind::from_word(&w)).unwrap_or(ClosureKind::Plain);
+            TypeRef::Closure(kind, params, Box::new(ret))
+        }
+        ast::Type::Dyn(d) => match d.bound().and_then(|b| lower_bound(&b)) {
+            Some(bound) => TypeRef::Dyn(Box::new(bound)),
+            None => TypeRef::Error,
+        },
+        ast::Type::Unit(_) => TypeRef::Unit,
+        ast::Type::Never(_) => TypeRef::Never,
+        ast::Type::Infer(t) => TypeRef::Infer(node_span(t.syntax())),
+    }
+}
+
+pub fn lower_bound(bound: &ast::TypeBound) -> Option<TraitBoundRef> {
+    lower_path_bound(&bound.path()?, bound.is_maybe(), node_span(bound.syntax()))
+}
+
+fn lower_path_bound(path: &ast::Path, maybe: bool, span: Span) -> Option<TraitBoundRef> {
+    let mut segments = Vec::new();
+    let mut args = Vec::new();
+    let mut assoc = Vec::new();
+    for seg in path.segments() {
+        segments.push(seg.text()?);
+        if let Some(ga) = seg.generic_args() {
+            args = ga.types().map(|t| lower_type(Some(t))).collect();
+            assoc = ga
+                .assoc_args()
+                .filter_map(|a| Some((a.name_ref()?.text(), lower_type(a.ty()))))
+                .collect();
+        }
+    }
+    Some(TraitBoundRef { path: segments, args, assoc, maybe, span })
+}
+
+/// The bounds of a generic parameter list and a `where` clause, as one list.
+fn bounds_of(params: Option<ast::GenericParams>, clause: Option<ast::WhereClause>) -> Vec<WherePred> {
+    let mut out = Vec::new();
+    for p in params.into_iter().flat_map(|g| g.params().collect::<Vec<_>>()) {
+        let Some(name) = p.name() else { continue };
+        let bounds: Vec<TraitBoundRef> = p.bounds().filter_map(|b| lower_bound(&b)).collect();
+        if bounds.is_empty() {
+            continue;
+        }
+        let span = node_span(name.syntax());
+        out.push(WherePred {
+            subject: TypeRef::Path { segments: vec![name.text()], args: Vec::new(), span },
+            bounds,
+            span: node_span(p.syntax()),
+        });
+    }
+    for pred in clause.into_iter().flat_map(|c| c.preds().collect::<Vec<_>>()) {
+        let bounds: Vec<TraitBoundRef> = pred.bounds().filter_map(|b| lower_bound(&b)).collect();
+        out.push(WherePred { subject: lower_type(pred.ty()), bounds, span: node_span(pred.syntax()) });
+    }
+    out
+}
+
+fn generics_of(params: Option<ast::GenericParams>) -> Vec<String> {
+    params
+        .into_iter()
+        .flat_map(|g| g.params().collect::<Vec<_>>())
+        .filter_map(|p| p.name().map(|n| n.text()))
+        .collect()
+}
+
+struct Ctx {
+    tree: ItemTree,
+}
+
+/// The operating system programs are built for: the one the compiler runs on, or Linux for
+/// the browser, whose C library (Emscripten's, from musl) is Linux's.
+pub fn target_os() -> &'static str {
+    if crate::target::current().is_wasm() {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+/// The family of the operating system programs are built for: `"unix"` for macOS and Linux,
+/// `"windows"` for Windows.
+pub fn target_family() -> &'static str {
+    match target_os() {
+        "macos" | "linux" => "unix",
+        "windows" => "windows",
+        _ => "unknown",
+    }
+}
+
+/// The processor architecture programs are built for; `"wasm32"` in the browser.
+pub fn target_arch() -> &'static str {
+    if crate::target::current().is_wasm() {
+        "wasm32"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+}
+
+/// What `#[cfg(..)]` can ask about, with the answers it can name.
+const CFG_KEYS: &[(&str, &[&str])] = &[
+    ("os", &["macos", "linux", "windows"]),
+    ("family", &["unix", "windows"]),
+    ("arch", &["aarch64", "x86_64", "wasm32"]),
+];
+
+/// Whether an item is part of the program: every `#[cfg(os = "..", family = "..", arch = "..")]`
+/// on it describes the target.
+pub fn cfg_enabled(node: &SyntaxNode) -> bool {
+    ast::attrs(node).filter(|a| a.name().as_deref() == Some("cfg")).all(|a| {
+        a.value_of("os").is_none_or(|os| os == target_os())
+            && a.value_of("family").is_none_or(|family| family == target_family())
+            && a.value_of("arch").is_none_or(|arch| arch == target_arch())
+    })
+}
+
+/// `static NAME: Type = value;`. The value is an expression like any other, checked with
+/// the bodies of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StaticDecl {
+    pub ty: TypeRef,
+    /// `#[thread_local]`: every thread has a value of its own.
+    pub thread_local: bool,
+    /// Where the type is written, for messages about it.
+    pub ty_span: Span,
+}
+
+/// Every attribute the compiler understands, with the items it belongs on.
+const ATTRIBUTES: &[(&str, &str)] = &[
+    ("cfg", "items"),
+    ("copy", "structs and enums"),
+    ("export", "functions outside `impl` blocks, traits and `extern` blocks"),
+    ("link", "`extern` blocks"),
+    ("link_name", "functions in `extern` blocks"),
+    ("reflect", "structs and enums"),
+    ("test", "functions outside `impl` and `extern` blocks"),
+    ("thread_local", "statics"),
+    ("track_caller", "functions outside traits and `extern` blocks, and methods of `impl Type` blocks"),
+];
+
+impl Ctx {
+    /// The attributes of a field or variant. The compiler gives them no meaning; inside a
+    /// `#[reflect]` type they become data a program can read.
+    fn meta_attrs(&mut self, node: &SyntaxNode, reflect: bool) -> Vec<MetaAttr> {
+        let mut out = Vec::new();
+        for attr in ast::attrs(node) {
+            let Some(name) = attr.name() else { continue };
+            let span = node_span(attr.syntax());
+            if let Some((_, place)) = ATTRIBUTES.iter().find(|(known, _)| *known == name) {
+                self.tree
+                    .diagnostics
+                    .push(Diagnostic::error(span, format!("`#[{name}]` is only allowed on {place}")));
+                continue;
+            }
+            if !reflect {
+                self.tree.diagnostics.push(Diagnostic::error(
+                    span,
+                    format!(
+                        "`#[{name}]` has no effect here: attributes on fields and variants are \
+                         read through reflection, so the type must be marked `#[reflect]`"
+                    ),
+                ));
+                continue;
+            }
+            match attr.args() {
+                Some(args) => out.push(MetaAttr {
+                    name,
+                    args: args.into_iter().map(|a| (a.key, a.value)).collect(),
+                }),
+                None => self.tree.diagnostics.push(Diagnostic::error(
+                    span,
+                    format!(
+                        "the arguments of `#[{name}(..)]` must be literals, names or \
+                         `name = literal` pairs, as in `#[{name}(\"text\", flag, limit = 3)]`"
+                    ),
+                )),
+            }
+        }
+        out
+    }
+
+    /// The attributes of a `#[reflect]` struct or enum that are not the compiler's own: data
+    /// for reflection, as those of its fields are.
+    fn type_meta_attrs(&mut self, node: &SyntaxNode) -> Vec<MetaAttr> {
+        let mut out = Vec::new();
+        for attr in ast::attrs(node) {
+            let Some(name) = attr.name() else { continue };
+            if name == "cfg" || ATTRIBUTES.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            match attr.args() {
+                Some(args) => out.push(MetaAttr {
+                    name,
+                    args: args.into_iter().map(|a| (a.key, a.value)).collect(),
+                }),
+                None => self.tree.diagnostics.push(Diagnostic::error(
+                    node_span(attr.syntax()),
+                    format!(
+                        "the arguments of `#[{name}(..)]` must be literals, names or \
+                         `name = literal` pairs, as in `#[{name}(\"text\", flag, limit = 3)]`"
+                    ),
+                )),
+            }
+        }
+        out
+    }
+
+    fn lower_fields(&mut self, list: impl Iterator<Item = ast::Field>, reflect: bool) -> Vec<FieldDecl> {
+        let mut out = Vec::new();
+        for f in list {
+            let attrs = self.meta_attrs(f.syntax(), reflect);
+            let Some(name) = f.name() else { continue };
+            out.push(FieldDecl {
+                name: name.text(),
+                ty: lower_type(f.ty()),
+                is_pub: ast::is_pub(f.syntax()),
+                span: node_span(name.syntax()),
+                doc: ast::doc_comment(f.syntax()),
+                attrs,
+            });
+        }
+        out
+    }
+
+    /// Report attributes that would otherwise be ignored: a misspelt `#[copy]` must not
+    /// silently leave a type non-copy.
+    fn check_attrs(&mut self, node: &SyntaxNode, allowed: &[&str]) {
+        self.check_attrs_keeping(node, allowed, false);
+    }
+
+    /// `check_attrs`, where `keep_unknown` lets names the compiler does not know through:
+    /// those of a `#[reflect]` type are data, which `type_meta_attrs` collects.
+    fn check_attrs_keeping(&mut self, node: &SyntaxNode, allowed: &[&str], keep_unknown: bool) {
+        for attr in ast::attrs(node) {
+            let Some(name) = attr.name() else { continue };
+            if name == "cfg" {
+                let values: Vec<Option<String>> =
+                    CFG_KEYS.iter().map(|(key, _)| attr.value_of(key)).collect();
+                let known = CFG_KEYS.iter().zip(&values).all(|((_, allowed), value)| {
+                    value.as_ref().is_none_or(|v| allowed.contains(&v.as_str()))
+                });
+                if !known || values.iter().all(Option::is_none) {
+                    self.tree.diagnostics.push(Diagnostic::error(
+                        node_span(attr.syntax()),
+                        "expected `#[cfg(os = \"macos\")]`, `#[cfg(os = \"linux\")]`, \
+                         `#[cfg(os = \"windows\")]` or `#[cfg(family = \"unix\")]`, optionally \
+                         with `arch = \"aarch64\"` or `arch = \"x86_64\"`",
+                    ));
+                }
+                continue;
+            }
+            let message = match ATTRIBUTES.iter().find(|(known, _)| *known == name) {
+                None if keep_unknown => continue,
+                None => format!("unknown attribute `{name}`"),
+                Some(_) if allowed.contains(&name.as_str()) => continue,
+                Some((_, place)) => format!("`#[{name}]` is only allowed on {place}"),
+            };
+            self.tree.diagnostics.push(Diagnostic::error(node_span(attr.syntax()), message));
+        }
+    }
+
+    /// `#[test]` and its arguments, reporting those it does not take.
+    fn test_attr(&mut self, node: &SyntaxNode) -> Option<TestAttr> {
+        let attr = ast::attrs(node).find(|a| a.name().as_deref() == Some("test"))?;
+        let span = node_span(attr.syntax());
+        let mut test = TestAttr::default();
+        let expected = "`#[test]` takes `ignore`, `ignore = \"reason\"` and `panics = \"text of the message\"`";
+        let Some(args) = attr.args() else {
+            self.tree.diagnostics.push(Diagnostic::error(span, expected));
+            return Some(test);
+        };
+        for arg in args {
+            match arg.key.as_str() {
+                "ignore" => test.ignore = Some(arg.value),
+                "panics" if !arg.value.is_empty() => test.panics = Some(arg.value),
+                "panics" => self.tree.diagnostics.push(Diagnostic::error(
+                    span,
+                    "`panics` needs text the panic message must contain, as in \
+                     `#[test(panics = \"out of bounds\")]`",
+                )),
+                _ => self.tree.diagnostics.push(Diagnostic::error(span, expected)),
+            }
+        }
+        Some(test)
+    }
+
+    fn push_fn(
+        &mut self,
+        f: &ast::Fn,
+        parent_impl: Option<u32>,
+        parent_trait: Option<u32>,
+        extern_abi: Option<String>,
+        link_lib: Option<String>,
+    ) {
+        let is_method = parent_impl.is_some() || parent_trait.is_some();
+        let inherent = parent_impl.is_some_and(|i| self.tree.impls[i as usize].trait_ref.is_none());
+        let allowed: &[&str] = match (&extern_abi, is_method) {
+            (Some(_), _) => &["link_name"],
+            (None, false) => &["export", "test", "track_caller"],
+            (None, true) if inherent => &["track_caller"],
+            (None, true) => &[],
+        };
+        self.check_attrs(f.syntax(), allowed);
+        if !cfg_enabled(f.syntax()) {
+            return;
+        }
+        let Some(name) = f.name() else { return };
+        let mut self_param = None;
+        let mut params = Vec::new();
+        let mut variadic = false;
+        if let Some(list) = f.param_list() {
+            if let Some(dots) = list.variadic() {
+                variadic = true;
+                let span = node_span(dots.syntax());
+                let last = list.syntax().children().filter(|c| c.kind() != ebe_syntax::SyntaxKind::ERROR).last();
+                if extern_abi.is_none() {
+                    self.tree.diagnostics.push(Diagnostic::error(
+                        span,
+                        "only a function of an `extern` block can take `...`",
+                    ));
+                } else if last.as_ref() != Some(dots.syntax()) {
+                    self.tree.diagnostics.push(Diagnostic::error(span, "`...` must come last"));
+                } else if list.params().next().is_none() {
+                    self.tree.diagnostics.push(Diagnostic::error(
+                        span,
+                        "a C function that takes `...` names at least one parameter before it",
+                    ));
+                }
+            }
+            if let Some(sp) = list.self_param() {
+                self_param = Some(match (sp.is_ref(), sp.is_mut()) {
+                    (true, true) => SelfKind::RefMut,
+                    (true, false) => SelfKind::Ref,
+                    (false, _) => SelfKind::Value,
+                });
+                if !is_method {
+                    self.tree.diagnostics.push(Diagnostic::error(
+                        node_span(sp.syntax()),
+                        "`self` parameter is only allowed in methods inside an `impl` block or a trait",
+                    ));
+                }
+            }
+            for p in list.params() {
+                let Some(pname) = p.name() else { continue };
+                params.push(ParamDecl {
+                    name: pname.text(),
+                    ty: lower_type(p.ty()),
+                    mutable: p.is_mut(),
+                    span: node_span(pname.syntax()),
+                });
+            }
+        }
+        let ret = match f.ret_type() {
+            Some(t) => lower_type(Some(t)),
+            None => TypeRef::Unit,
+        };
+        let test = if allowed.contains(&"test") { self.test_attr(f.syntax()) } else { None };
+        self.tree.defs.push(Def {
+            name: name.text(),
+            is_pub: ast::is_pub(f.syntax()),
+            kind: DefKind::Fn(FnDecl {
+                self_param,
+                params,
+                ret,
+                unchecked: f.is_unchecked(),
+                has_body: f.body().is_some(),
+                extern_abi,
+                link_lib,
+                link_name: ast::attrs(f.syntax())
+                    .find(|a| a.name().as_deref() == Some("link_name"))
+                    .and_then(|a| a.first_string()),
+                test,
+                track_caller: allowed.contains(&"track_caller") && ast::has_attr(f.syntax(), "track_caller"),
+                variadic,
+                export: if allowed.contains(&"export") {
+                    ast::attrs(f.syntax())
+                        .find(|a| a.name().as_deref() == Some("export"))
+                        .map(|a| a.first_string().unwrap_or_else(|| name.text()))
+                } else {
+                    None
+                },
+            }),
+            generics: generics_of(f.generic_params()),
+            bounds: bounds_of(f.generic_params(), f.where_clause()),
+            parent_impl,
+            parent_trait,
+            name_span: node_span(name.syntax()),
+            span: node_span(f.syntax()),
+            doc: ast::doc_comment(f.syntax()),
+        });
+    }
+}
+
+/// One entry per `Def` that has an AST worth revisiting during checking.
+pub enum DefAst {
+    Fn(ast::Fn),
+    Const(ast::Const),
+    Static(ast::Static),
+    Other,
+}
+
+/// Walks the file in exactly the order used by `lower`, pairing def indices with AST nodes.
+pub fn def_asts(file: &ast::SourceFile) -> Vec<DefAst> {
+    let mut out = Vec::new();
+    for item in file.items() {
+        if !cfg_enabled(item.syntax()) {
+            continue;
+        }
+        match item {
+            ast::Item::Fn(f) => {
+                if f.name().is_some() {
+                    out.push(DefAst::Fn(f));
+                }
+            }
+            ast::Item::Struct(s) => {
+                if s.name().is_some() {
+                    out.push(DefAst::Other);
+                }
+            }
+            ast::Item::Enum(e) => {
+                if e.name().is_some() {
+                    out.push(DefAst::Other);
+                }
+            }
+            ast::Item::Const(c) => {
+                if c.name().is_some() {
+                    out.push(DefAst::Const(c));
+                }
+            }
+            ast::Item::Static(s) => {
+                if s.name().is_some() {
+                    out.push(DefAst::Static(s));
+                }
+            }
+            ast::Item::Impl(i) => {
+                for f in i.fns() {
+                    if f.name().is_some() && cfg_enabled(f.syntax()) {
+                        out.push(DefAst::Fn(f));
+                    }
+                }
+            }
+            ast::Item::Trait(t) => {
+                if t.name().is_none() {
+                    continue;
+                }
+                out.push(DefAst::Other);
+                for f in t.fns() {
+                    if f.name().is_some() && cfg_enabled(f.syntax()) {
+                        out.push(DefAst::Fn(f));
+                    }
+                }
+            }
+            ast::Item::ExternBlock(b) => {
+                for f in b.fns() {
+                    if f.name().is_some() && cfg_enabled(f.syntax()) {
+                        out.push(DefAst::Fn(f));
+                    }
+                }
+            }
+            ast::Item::Use(_) => {}
+        }
+    }
+    out
+}
+
+pub fn lower(file: &ast::SourceFile) -> ItemTree {
+    let mut cx = Ctx {
+        tree: ItemTree { defs: Vec::new(), impls: Vec::new(), uses: Vec::new(), diagnostics: Vec::new() },
+    };
+    for item in file.items() {
+        if !cfg_enabled(item.syntax()) {
+            // still say so when the attribute itself is malformed
+            cx.check_attrs(item.syntax(), &["copy", "link", "link_name", "reflect", "test", "thread_local"]);
+            continue;
+        }
+        match item {
+            ast::Item::Fn(f) => cx.push_fn(&f, None, None, None, None),
+            ast::Item::Struct(s) => {
+                let reflect = ast::has_attr(s.syntax(), "reflect");
+                cx.check_attrs_keeping(s.syntax(), &["copy", "reflect"], reflect);
+                let Some(name) = s.name() else { continue };
+                let attrs = if reflect { cx.type_meta_attrs(s.syntax()) } else { Vec::new() };
+                let fields = cx.lower_fields(s.fields(), reflect);
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(s.syntax()),
+                    kind: DefKind::Struct(StructDecl {
+                        fields,
+                        copy: ast::has_attr(s.syntax(), "copy"),
+                        reflect,
+                        attrs,
+                    }),
+                    generics: generics_of(s.generic_params()),
+                    bounds: bounds_of(s.generic_params(), None),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(s.syntax()),
+                    doc: ast::doc_comment(s.syntax()),
+                });
+            }
+            ast::Item::Enum(e) => {
+                let reflect = ast::has_attr(e.syntax(), "reflect");
+                cx.check_attrs_keeping(e.syntax(), &["copy", "reflect"], reflect);
+                let Some(name) = e.name() else { continue };
+                let type_attrs = if reflect { cx.type_meta_attrs(e.syntax()) } else { Vec::new() };
+                let mut variants = Vec::new();
+                for v in e.variants() {
+                    let attrs = cx.meta_attrs(v.syntax(), reflect);
+                    let Some(vname) = v.name() else { continue };
+                    let (kind, fields) = if let Some(tuple) = v.tuple_fields() {
+                        let fields = tuple
+                            .types()
+                            .enumerate()
+                            .map(|(i, t)| FieldDecl {
+                                name: i.to_string(),
+                                span: node_span(t.syntax()),
+                                ty: lower_type(Some(t)),
+                                is_pub: true,
+                                doc: None,
+                                attrs: Vec::new(),
+                            })
+                            .collect();
+                        (VariantKind::Tuple, fields)
+                    } else if let Some(rec) = v.record_fields() {
+                        let mut fields = cx.lower_fields(rec.fields(), reflect);
+                        fields.iter_mut().for_each(|f| f.is_pub = true);
+                        (VariantKind::Record, fields)
+                    } else {
+                        (VariantKind::Unit, Vec::new())
+                    };
+                    variants.push(VariantDecl {
+                        name: vname.text(),
+                        kind,
+                        fields,
+                        discriminant: v.discriminant().map(|d| consteval::lower(Some(d))),
+                        span: node_span(vname.syntax()),
+                        doc: ast::doc_comment(v.syntax()),
+                        attrs,
+                    });
+                }
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(e.syntax()),
+                    kind: DefKind::Enum(EnumDecl {
+                        variants,
+                        copy: ast::has_attr(e.syntax(), "copy"),
+                        reflect,
+                        attrs: type_attrs,
+                    }),
+                    generics: generics_of(e.generic_params()),
+                    bounds: bounds_of(e.generic_params(), None),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(e.syntax()),
+                    doc: ast::doc_comment(e.syntax()),
+                });
+            }
+            ast::Item::Const(c) => {
+                cx.check_attrs(c.syntax(), &[]);
+                let Some(name) = c.name() else { continue };
+                let value = consteval::lower(c.value());
+                if value.is_none() {
+                    cx.tree.diagnostics.push(Diagnostic::error(
+                        node_span(name.syntax()),
+                        "a constant must be a constant expression: literals, other constants and \
+                         operators",
+                    ));
+                }
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(c.syntax()),
+                    kind: DefKind::Const(ConstDecl { ty: lower_type(c.ty()), value }),
+                    generics: Vec::new(),
+                    bounds: Vec::new(),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(c.syntax()),
+                    doc: ast::doc_comment(c.syntax()),
+                });
+            }
+            ast::Item::Static(s) => {
+                cx.check_attrs(s.syntax(), &["thread_local"]);
+                let Some(name) = s.name() else { continue };
+                if s.value().is_none() {
+                    cx.tree.diagnostics.push(Diagnostic::error(
+                        node_span(name.syntax()),
+                        format!("a static says what it starts as: `static {}: Type = value;`", name.text()),
+                    ));
+                }
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(s.syntax()),
+                    kind: DefKind::Static(StaticDecl {
+                        ty: lower_type(s.ty()),
+                        thread_local: ast::has_attr(s.syntax(), "thread_local"),
+                        ty_span: s.ty().map_or(node_span(name.syntax()), |t| node_span(t.syntax())),
+                    }),
+                    generics: Vec::new(),
+                    bounds: Vec::new(),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(s.syntax()),
+                    doc: ast::doc_comment(s.syntax()),
+                });
+            }
+            ast::Item::Impl(i) => {
+                cx.check_attrs(i.syntax(), &[]);
+                let idx = cx.tree.impls.len() as u32;
+                let whole = node_span(i.syntax());
+                let header_end = i.target().map_or(whole.0 + 4, |t| node_span(t.syntax()).1);
+                let trait_ref = i.trait_ref().map(|tr| {
+                    let span = node_span(tr.syntax());
+                    let bound = tr.path().and_then(|path| lower_path_bound(&path, false, span));
+                    // something other than a path before `for`: no trait is spelt that way
+                    bound.unwrap_or(TraitBoundRef {
+                        path: Vec::new(),
+                        args: Vec::new(),
+                        assoc: Vec::new(),
+                        maybe: false,
+                        span,
+                    })
+                });
+                let is_trait_impl = trait_ref.is_some();
+                let mut assoc_types = Vec::new();
+                for t in i.assoc_types() {
+                    let Some(name) = t.name() else { continue };
+                    if !is_trait_impl {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            node_span(t.syntax()),
+                            "an associated type belongs in the impl of a trait: `impl Trait for Type { .. }`",
+                        ));
+                    } else if t.ty().is_none() {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            node_span(t.syntax()),
+                            format!("an impl says what the type is: `type {} = ..;`", name.text()),
+                        ));
+                    }
+                    if let Some(bound) = t.bounds().next() {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            node_span(bound.syntax()),
+                            "an impl says what the type is; what may be said of it is the trait's to say",
+                        ));
+                    }
+                    assoc_types.push((name.text(), lower_type(t.ty()), node_span(name.syntax())));
+                }
+                if !is_trait_impl && (i.is_unchecked() || i.is_negative()) {
+                    cx.tree.diagnostics.push(Diagnostic::error(
+                        (whole.0, header_end),
+                        "`unchecked impl` and `impl !` are for the traits `Send` and `Sync`: \
+                         `unchecked impl Send for Type {}`",
+                    ));
+                }
+                cx.tree.impls.push(ImplBlock {
+                    generics: generics_of(i.generic_params()),
+                    bounds: bounds_of(i.generic_params(), i.where_clause()),
+                    trait_ref,
+                    target: lower_type(i.target()),
+                    assoc_types,
+                    unchecked: i.is_unchecked(),
+                    negative: i.is_negative(),
+                    header_span: (whole.0, header_end),
+                    span: whole,
+                });
+                for f in i.fns() {
+                    if is_trait_impl && ast::is_pub(f.syntax()) {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            f.name().map_or(node_span(f.syntax()), |n| node_span(n.syntax())),
+                            "a method of a trait is as visible as the trait; remove `pub`",
+                        ));
+                    }
+                    cx.push_fn(&f, Some(idx), None, None, None);
+                }
+            }
+            ast::Item::Trait(t) => {
+                cx.check_attrs(t.syntax(), &[]);
+                let Some(name) = t.name() else { continue };
+                let idx = cx.tree.defs.len() as u32;
+                let mut assoc_types = Vec::new();
+                let mut assoc_unsized = Vec::new();
+                for a in t.assoc_types() {
+                    let Some(aname) = a.name() else { continue };
+                    if a.ty().is_some() {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            node_span(a.syntax()),
+                            format!(
+                                "a trait only names its associated types: `type {};`; each impl \
+                                 says what the type is",
+                                aname.text()
+                            ),
+                        ));
+                    }
+                    for bound in a.bounds() {
+                        match lower_bound(&bound) {
+                            Some(b) if b.maybe && b.path == ["Sized"] => assoc_unsized.push(aname.text()),
+                            _ => cx.tree.diagnostics.push(Diagnostic::error(
+                                node_span(bound.syntax()),
+                                "the only thing a trait can say of an associated type is that it \
+                                 may be a `dyn` type: `?Sized`",
+                            )),
+                        }
+                    }
+                    assoc_types.push((aname.text(), node_span(aname.syntax())));
+                }
+                cx.tree.defs.push(Def {
+                    name: name.text(),
+                    is_pub: ast::is_pub(t.syntax()),
+                    kind: DefKind::Trait(TraitDecl {
+                        supertraits: t.supertraits().filter_map(|b| lower_bound(&b)).collect(),
+                        assoc_types,
+                        assoc_unsized,
+                    }),
+                    generics: generics_of(t.generic_params()),
+                    bounds: bounds_of(t.generic_params(), t.where_clause()),
+                    parent_impl: None,
+                    parent_trait: None,
+                    name_span: node_span(name.syntax()),
+                    span: node_span(t.syntax()),
+                    doc: ast::doc_comment(t.syntax()),
+                });
+                for f in t.fns() {
+                    if ast::is_pub(f.syntax()) {
+                        cx.tree.diagnostics.push(Diagnostic::error(
+                            f.name().map_or(node_span(f.syntax()), |n| node_span(n.syntax())),
+                            "a method of a trait is as visible as the trait; remove `pub`",
+                        ));
+                    }
+                    cx.push_fn(&f, None, Some(idx), None, None);
+                }
+            }
+            ast::Item::ExternBlock(b) => {
+                cx.check_attrs(b.syntax(), &["link"]);
+                let abi = b.abi().unwrap_or_else(|| "C".to_string());
+                if abi != "C" {
+                    cx.tree.diagnostics.push(Diagnostic::error(
+                        node_span(b.syntax()),
+                        format!("unsupported ABI \"{abi}\"; only \"C\" is supported"),
+                    ));
+                }
+                let link_lib = ast::attrs(b.syntax())
+                    .find(|a| a.name().as_deref() == Some("link"))
+                    .and_then(|a| a.value_of("name"));
+                for f in b.fns() {
+                    cx.push_fn(&f, None, None, Some(abi.clone()), link_lib.clone());
+                }
+            }
+            ast::Item::Use(u) => {
+                cx.check_attrs(u.syntax(), &[]);
+                if let Some(tree) = u.tree() {
+                    lower_use_tree(&tree, &[], &mut cx.tree.uses);
+                }
+            }
+        }
+    }
+    // An import is used when its name appears anywhere outside the `use` items.
+    let mentioned: std::collections::HashSet<String> = file
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == ebe_syntax::SyntaxKind::IDENT)
+        .filter(|t| !t.parent_ancestors().any(|n| n.kind() == ebe_syntax::SyntaxKind::USE))
+        .map(|t| t.text().to_string())
+        .collect();
+    for import in &cx.tree.uses {
+        let name = import.alias.as_ref().or(import.path.last());
+        if let Some(name) = name
+            && !mentioned.contains(name)
+        {
+            let data = crate::ty::DiagData { name: Some(name.clone()), span: Some(import.span), items: Vec::new() };
+            cx.tree.diagnostics.push(
+                Diagnostic::warning(import.span, format!("unused import `{name}`"))
+                    .with_code(crate::ty::Code::UnusedImport)
+                    .with_data(data),
+            );
+        }
+    }
+    cx.tree
+}
+
+fn lower_use_tree(tree: &ast::UseTree, prefix: &[String], out: &mut Vec<UseDecl>) {
+    let mut path = prefix.to_vec();
+    if let Some(p) = tree.path() {
+        for seg in p.segments() {
+            if let Some(t) = seg.text() {
+                path.push(t);
+            }
+        }
+    }
+    if let Some(list) = tree.list() {
+        for sub in list.trees() {
+            lower_use_tree(&sub, &path, out);
+        }
+    } else if !path.is_empty() {
+        out.push(UseDecl {
+            path,
+            alias: tree.alias().map(|n| n.text()),
+            span: node_span(tree.syntax()),
+        });
+    }
+}
+
+/// Convert a parsed literal into a value. Integer literals keep their magnitude.
+pub fn lit_value(kind: ast::LiteralKind) -> Lit {
+    match kind {
+        ast::LiteralKind::Int { value, .. } => Lit::Int(value as i128),
+        ast::LiteralKind::Float { value, .. } => Lit::Float(value.to_bits()),
+        ast::LiteralKind::String(s) => Lit::Str(s),
+        ast::LiteralKind::CString(s) => Lit::CStr(s),
+        ast::LiteralKind::Char(c) => Lit::Char(c),
+        ast::LiteralKind::Byte(b) => Lit::Int(b as i128),
+        ast::LiteralKind::Bool(b) => Lit::Bool(b),
+    }
+}

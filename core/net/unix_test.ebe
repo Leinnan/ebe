@@ -1,0 +1,51 @@
+// Tests of Unix sockets, which connect programs on this machine.
+
+use core::env;
+use core::fs;
+use core::io;
+use core::io::{BufRead, BufReader, Read, Write};
+use core::testing::Test;
+use core::thread;
+
+/// What connecting to a socket that is gone fails with.
+#[cfg(family = "unix")]
+fn gone_socket_error() -> str {
+    "not found"
+}
+
+// Windows refuses a connection to a socket that is gone rather than not finding it
+#[cfg(family = "windows")]
+fn gone_socket_error() -> str {
+    "connection refused"
+}
+
+#[test]
+fn unix_sockets_connect_programs_on_this_machine(t: &mut Test) {
+    // a socket's path has room for about a hundred bytes, which the scratch directory's can pass
+    env::set_current_dir(t.temp_dir()).unwrap();
+    let path = "s.sock";
+    let listener = UnixListener::bind(path).unwrap();
+    assert(UnixListener::bind(path).is_err());
+    let server = thread::spawn_with(listener, |listener| {
+            let connection = listener.accept().unwrap();
+            let mut connection = BufReader::new(connection);
+            let line = connection.read_line().unwrap().unwrap();
+            connection.write_str(format("hello {}\n", line).as_str()).unwrap();
+        });
+    let mut client = BufReader::new(UnixStream::connect(path).unwrap());
+    client.write_str("unix\n").unwrap();
+    assert_eq(client.read_line().unwrap(), Some(String::from("hello unix")));
+    server.join();
+    fs::remove_file(path).unwrap();
+    assert_eq(UnixStream::connect(path).err().unwrap().kind.describe(), gone_socket_error());
+    assert(UnixListener::bind("").is_err());
+}
+
+#[test]
+fn a_pair_of_unix_sockets_is_connected() -> Result<(), io::Error> {
+    let (mut left, mut right) = UnixStream::pair()?;
+    left.write_str("pair")?;
+    left.shutdown(Shutdown::Write)?;
+    assert_eq(right.read_to_string()?, "pair");
+    Ok(())
+}

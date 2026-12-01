@@ -1,0 +1,79 @@
+// Tests of atomic operations: the built-in functions, and `Atomic` made of them.
+
+#[test]
+fn builtins_on_every_width() {
+    unchecked {
+        let mut a: u8 = 250;
+        assert_eq(atomic_add(&mut a as *u8, 10), 250);
+        assert_eq(atomic_load(&a as *u8), 4);
+        let mut b: i16 = -5;
+        assert_eq(atomic_sub(&mut b as *i16, 10), -5);
+        assert_eq(b, -15);
+        let mut c: u32 = 0xF0F0;
+        assert_eq(atomic_and(&mut c as *u32, 0xFF00), 61680);
+        assert_eq(atomic_or(&mut c as *u32, 0x000F), 61440);
+        assert_eq(atomic_xor(&mut c as *u32, 0xFFFF), 61455);
+        assert_eq(c, 4080);
+        let mut d: i64 = 7;
+        atomic_store(&mut d as *i64, -9000000000);
+        assert_eq(atomic_swap(&mut d as *i64, 3), -9000000000);
+        assert_eq(atomic_cas(&mut d as *i64, 3, 4), 3);
+        assert_eq(atomic_cas(&mut d as *i64, 3, 5), 4);
+        assert_eq(d, 4);
+        let mut flag = false;
+        assert_eq(atomic_swap(&mut flag as *bool, true), false);
+        assert_eq(atomic_cas(&mut flag as *bool, true, false), true);
+        assert_eq(atomic_load(&flag as *bool), false);
+        let mut size: usize = 1;
+        assert_eq(atomic_add(&mut size as *usize, 0xFFFFFFFFFFFFFFFF), 1);
+        assert_eq(size, 0);
+    }
+}
+
+#[test]
+fn pointers() {
+    let first = 1;
+    let second = 2;
+    unchecked {
+        let mut slot: *i32 = null();
+        assert(atomic_load(&mut slot as **i32).is_null());
+        atomic_store(&mut slot as **i32, &first as *i32);
+        let before = atomic_swap(&mut slot as **i32, &second as *i32);
+        assert_eq((*before, *slot), (1, 2));
+        let seen = atomic_cas(&mut slot as **i32, &second as *i32, &first as *i32);
+        assert_eq((*seen, *slot), (2, 1));
+        // the pointer is not the one expected: nothing changes
+        let seen = atomic_cas(&mut slot as **i32, &second as *i32, null());
+        assert_eq(*seen, 1);
+        assert(!slot.is_null());
+    }
+}
+
+struct Counters {
+    hits: Atomic<u64>,
+    busy: Atomic<bool>,
+}
+
+fn bump(c: &Counters) -> u64 {
+    c.hits.fetch_add(1)
+}
+
+#[test]
+fn atomic_type() {
+    let c = Counters { hits: Atomic::new(40), busy: Atomic::new(false) };
+    bump(&c);
+    bump(&c);
+    assert_eq(c.hits.load(), 42);
+    assert_eq(c.busy.swap(true), false);
+    assert_eq(c.busy.load(), true);
+    assert_eq(c.hits.compare_exchange(42, 100), Ok(42));
+    assert_eq(c.hits.compare_exchange(42, 7), Err(100));
+    c.hits.store(0xFF);
+    assert_eq(c.hits.fetch_and(0x0F), 255);
+    assert_eq(c.hits.fetch_or(0x30), 15);
+    assert_eq(c.hits.fetch_xor(0x01), 63);
+    assert_eq(c.hits.fetch_sub(2), 62);
+    let small: Atomic<i8> = Atomic::new(127);
+    small.fetch_add(1);
+    assert_eq(small.into_inner(), -128);
+}

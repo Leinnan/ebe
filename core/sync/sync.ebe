@@ -1,0 +1,107 @@
+//! Sharing between threads: values that several threads read and change at once, and
+//! values handed from one thread to another.
+//!
+//! [Arc] gives a value several owners on any thread. What has to change while it is shared
+//! goes in a [Mutex] (one thread at a time), an [RwLock] (many readers or one writer) or,
+//! for a single number, `bool` or pointer, an [Atomic]. [Condvar] lets a thread sleep until
+//! another says something has changed, and [Once] runs something once whichever thread
+//! gets there first. [channel] and [bounded] make a [Sender] and [Receiver] pair that hand
+//! values from thread to thread without sharing them at all.
+//!
+//! Starting threads is [core::thread]; this package is what they share. The compiler keeps
+//! the two honest with the traits [core::Send] and [core::Sync]: only what is `Send` moves
+//! to another thread, and only what is `Sync` is reached from several through a `&`. The
+//! locks are those of the operating system (pthreads, or Windows' slim reader/writer
+//! locks). A [Mutex] is not re-entrant: a thread that locks it twice waits for itself.
+
+/// A number, a `bool` or a raw pointer that several threads may read and change at the
+/// same time. Every operation happens as one step: no thread ever sees it half done, and
+/// all threads agree on the order the operations happened in.
+///
+/// The operations take `&self`, so an `Atomic` can be changed through a shared reference:
+/// that is what it is for.
+///
+/// ```
+/// let hits: Atomic<u64> = Atomic::new(0);
+/// hits.fetch_add(1);
+/// println("{}", hits.load());
+/// ```
+pub struct Atomic<T> {
+    value: T,
+}
+
+impl<T> Atomic<T> {
+    /// An `Atomic` holding `value`. It is a `static`'s initializer as readily as a local's.
+    pub fn new(value: T) -> Atomic<T> {
+        Atomic { value }
+    }
+
+    /// The value as it is now.
+    pub fn load(&self) -> T {
+        unchecked { atomic_load(&self.value as *T) }
+    }
+
+    /// Replace the value with `value`, for every thread at once.
+    pub fn store(&self, value: T) {
+        unchecked {
+            atomic_store(&self.value as *T, value);
+        }
+    }
+
+    /// Store a value and get the one that was there.
+    pub fn swap(&self, value: T) -> T {
+        unchecked { atomic_swap(&self.value as *T, value) }
+    }
+
+    /// Store `new` if the value is `expected`. `Ok` with the value from before when it was
+    /// stored, `Err` with the value found instead when it was not.
+    pub fn compare_exchange(&self, expected: T, new: T) -> Result<T, T> {
+        unchecked {
+            let wanted = &expected as *T;
+            let before = atomic_cas(&self.value as *T, wanted.read(), new);
+            if before == wanted.read() {
+                Ok(before)
+            } else {
+                Err(before)
+            }
+        }
+    }
+
+    /// Add to an integer and get the value from before. Wraps on overflow.
+    pub fn fetch_add(&self, value: T) -> T {
+        unchecked { atomic_add(&self.value as *T, value) }
+    }
+
+    /// Subtract from an integer and get the value from before. Wraps on overflow.
+    pub fn fetch_sub(&self, value: T) -> T {
+        unchecked { atomic_sub(&self.value as *T, value) }
+    }
+
+    /// Bitwise and, giving the value from before.
+    pub fn fetch_and(&self, value: T) -> T {
+        unchecked { atomic_and(&self.value as *T, value) }
+    }
+
+    /// Bitwise or, giving the value from before.
+    pub fn fetch_or(&self, value: T) -> T {
+        unchecked { atomic_or(&self.value as *T, value) }
+    }
+
+    /// Bitwise exclusive or, giving the value from before.
+    pub fn fetch_xor(&self, value: T) -> T {
+        unchecked { atomic_xor(&self.value as *T, value) }
+    }
+
+    /// The value, once nothing else can reach it.
+    pub fn into_inner(self) -> T {
+        let Atomic { value } = self;
+        value
+    }
+}
+
+// Every operation on an `Atomic` is one step for all threads, also when the value is a raw
+// pointer: what the pointer is used for is up to whoever reads it.
+
+unchecked impl<T> Send for Atomic<T> {}
+
+unchecked impl<T> Sync for Atomic<T> {}

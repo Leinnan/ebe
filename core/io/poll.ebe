@@ -1,0 +1,538 @@
+//! Waiting on many descriptors at once with a [Poller]: kqueue on macOS, epoll on Linux,
+//! `WSAPoll` on Windows, where only sockets can be waited on. A poller cannot be made in
+//! the browser (`wasm32-emscripten`).
+
+use core::os;
+use core::os::Fd;
+use core::sync::{Arc, Atomic};
+use core::time::Duration;
+
+#[copy]
+struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+/// C's `struct kevent`.
+#[cfg(os = "macos")]
+#[copy]
+struct KEvent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: usize,
+}
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(kq: i32, changes: *KEvent, change_count: i32, events: *KEvent, event_count: i32, timeout: *Timespec) -> i32;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    fn write(fd: i32, bytes: *u8, count: usize) -> isize;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *u8) -> i32;
+    fn epoll_wait(epfd: i32, events: *u8, max: i32, timeout: i32) -> i32;
+    fn eventfd(initial: u32, flags: i32) -> i32;
+}
+
+#[cfg(os = "macos")]
+const EVFILT_READ: i16 = -1;
+#[cfg(os = "macos")]
+const EVFILT_WRITE: i16 = -2;
+#[cfg(os = "macos")]
+const EVFILT_USER: i16 = -10;
+#[cfg(os = "macos")]
+const EV_ADD: u16 = 1;
+#[cfg(os = "macos")]
+const EV_DELETE: u16 = 2;
+#[cfg(os = "macos")]
+const EV_CLEAR: u16 = 32;
+#[cfg(os = "macos")]
+const EV_EOF: u16 = 32768;
+#[cfg(os = "macos")]
+const EV_ERROR: u16 = 16384;
+#[cfg(os = "macos")]
+const NOTE_TRIGGER: u32 = 16777216;
+
+#[cfg(os = "linux")]
+const EPOLL_CLOEXEC: i32 = 524288;
+#[cfg(os = "linux")]
+const EPOLL_CTL_ADD: i32 = 1;
+#[cfg(os = "linux")]
+const EPOLL_CTL_DEL: i32 = 2;
+#[cfg(os = "linux")]
+const EPOLL_CTL_MOD: i32 = 3;
+#[cfg(os = "linux")]
+const EPOLLIN: u32 = 1;
+#[cfg(os = "linux")]
+const EPOLLOUT: u32 = 4;
+#[cfg(os = "linux")]
+const EPOLLERR: u32 = 8;
+#[cfg(os = "linux")]
+const EPOLLHUP: u32 = 16;
+#[cfg(os = "linux")]
+const EPOLLRDHUP: u32 = 8192;
+#[cfg(os = "linux")]
+const EFD_CLOEXEC: i32 = 524288;
+#[cfg(os = "linux")]
+const EFD_NONBLOCK: i32 = 2048;
+
+/// C's `struct epoll_event` takes 12 bytes on x86-64, where it is packed, and 16 on arm64.
+#[cfg(os = "linux", arch = "x86_64")]
+const EPOLL_EVENT_BYTES: usize = 12;
+#[cfg(os = "linux", arch = "x86_64")]
+const EPOLL_DATA_AT: usize = 4;
+#[cfg(os = "linux", arch = "aarch64")]
+const EPOLL_EVENT_BYTES: usize = 16;
+#[cfg(os = "linux", arch = "aarch64")]
+const EPOLL_DATA_AT: usize = 8;
+// Emscripten has no epoll: a `Poller` cannot be made in the browser, and these only keep
+// the code that would use one well-formed.
+#[cfg(os = "linux", arch = "wasm32")]
+const EPOLL_EVENT_BYTES: usize = 16;
+#[cfg(os = "linux", arch = "wasm32")]
+const EPOLL_DATA_AT: usize = 8;
+
+/// How many events one call of the system hands back at most.
+const BATCH: usize = 256;
+
+/// What a `Poller` is to watch a source for.
+#[copy]
+pub struct Interest {
+    /// Watch for something to read, or a connection to accept.
+    pub readable: bool,
+    /// Watch for room to write, or a connection being made that is made.
+    pub writable: bool,
+}
+
+impl Interest {
+    /// Something to read, or a connection to accept.
+    pub fn readable() -> Interest {
+        Interest { readable: true, writable: false }
+    }
+
+    /// Room to write, or a connection that was being made is made.
+    pub fn writable() -> Interest {
+        Interest { readable: false, writable: true }
+    }
+
+    /// Something to read or room to write, whichever comes.
+    pub fn both() -> Interest {
+        Interest { readable: true, writable: true }
+    }
+}
+
+/// A source that is ready: the key it was added with, and what it is ready for. A source
+/// that is readable and writable at once may come as two events.
+#[copy]
+pub struct Event {
+    /// The key the source was added with.
+    pub key: usize,
+    /// There is something to read, a connection to accept, or the end.
+    pub readable: bool,
+    /// There is room to write.
+    pub writable: bool,
+    /// The other side has closed: what is left can still be read, then reading gives zero.
+    pub hangup: bool,
+    /// The source has an error; a read or write says which.
+    pub error: bool,
+}
+
+#[cfg(family = "unix")]
+struct Shared {
+    fd: Fd,
+    /// One more than the key of the `Waker`, once one is made; zero before.
+    waker: Atomic<u64>,
+    /// Linux wakes the poller through a counter of its own: its descriptor, once made.
+    wake_fd: Atomic<i32>,
+}
+
+#[cfg(family = "unix")]
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let raw = self.wake_fd.load();
+        if raw >= 0 {
+            let _ = Fd::from_raw(raw);
+        }
+    }
+}
+
+/// Waits until one of many descriptors is ready: sockets, standard input, pipes. Each is
+/// added with a key, which the events it gives carry:
+///
+/// ```
+/// let poller = Poller::new()?;
+/// listener.set_nonblocking(true)?;
+/// poller.add(&listener, 0, Interest::readable())?;
+/// let mut events: Vec<Event> = Vec::new();
+/// loop {
+///     poller.wait(&mut events, None)?;
+///     for event in events.iter() {
+///         if event.key == 0 { accept_all(&listener); } else { serve(event.key); }
+///     }
+/// }
+/// ```
+///
+/// The poller tells whenever a source is ready, until it is not: what is not read stays
+/// readable. Sources should be set not to wait (`set_nonblocking(true)`), and read or
+/// written until `ErrorKind::WouldBlock`. A source that is dropped leaves the poller by
+/// itself; `delete` it before that when its descriptor may be reused.
+pub struct Poller {
+    shared: Arc<Shared>,
+}
+
+impl Poller {
+    /// A poller watching nothing yet.
+    pub fn new() -> Result<Poller, Error> {
+        Ok(Poller { shared: Arc::new(new_shared()?) })
+    }
+
+    /// Watch `source` for `interest`; its events carry `key`.
+    pub fn add<S: AsFd>(&self, source: &S, key: usize, interest: Interest) -> Result<(), Error> {
+        self.add_fd(source.fd(), key, interest)
+    }
+
+    /// Watch `source` for something else, or under another key.
+    pub fn modify<S: AsFd>(&self, source: &S, key: usize, interest: Interest) -> Result<(), Error> {
+        self.modify_fd(source.fd(), key, interest)
+    }
+
+    /// Stop watching `source`.
+    pub fn delete<S: AsFd>(&self, source: &S) -> Result<(), Error> {
+        self.delete_fd(source.fd())
+    }
+
+    /// `add`, for a descriptor by its number.
+    pub fn add_fd(&self, fd: i32, key: usize, interest: Interest) -> Result<(), Error> {
+        register(self.shared.as_ref(), fd, key, interest, false)
+    }
+
+    /// `modify`, for a descriptor by its number.
+    pub fn modify_fd(&self, fd: i32, key: usize, interest: Interest) -> Result<(), Error> {
+        register(self.shared.as_ref(), fd, key, interest, true)
+    }
+
+    /// `delete`, for a descriptor by its number.
+    pub fn delete_fd(&self, fd: i32) -> Result<(), Error> {
+        unregister(self.shared.as_ref(), fd)
+    }
+
+    /// Wait until a source is ready or `limit` runs out (`None`: no limit), and put what is
+    /// ready into `events`, which is emptied first. The result is how many there are; zero
+    /// when the time ran out.
+    pub fn wait(&self, events: &mut Vec<Event>, limit: Option<Duration>) -> Result<usize, Error> {
+        events.clear();
+        let waker = waker_key(self.shared.as_ref());
+        wait_queue(self.shared.as_ref(), events, limit, waker)?;
+        Ok(events.len())
+    }
+
+    /// A handle that other threads use to end a `wait` early: the wait gives an event with
+    /// `key`, readable. A poller has one waker at most.
+    pub fn waker(&self, key: usize) -> Result<Waker, Error> {
+        if self.shared.waker.compare_exchange(0, key as u64 + 1).is_err() {
+            return Err(Error::new(ErrorKind::AlreadyExists, "a waker of this poller"));
+        }
+        let shared = prepare_waker(&self.shared, key)?;
+        Ok(Waker { shared })
+    }
+}
+
+/// Ends a `Poller::wait` from another thread. It can be cloned, one for each thread.
+pub struct Waker {
+    shared: Arc<Shared>,
+}
+
+impl Waker {
+    /// Make the poller's `wait` return, now or at its next call, with the waker's event.
+    pub fn wake(&self) -> Result<(), Error> {
+        wake_queue(self.shared.as_ref())
+    }
+}
+
+impl Clone for Waker {
+    fn clone(&self) -> Waker {
+        Waker { shared: self.shared.clone() }
+    }
+}
+
+fn waker_key(shared: &Shared) -> Option<usize> {
+    let stored = shared.waker.load();
+    if stored == 0 { None } else { Some((stored - 1) as usize) }
+}
+
+#[cfg(family = "unix")]
+fn new_shared() -> Result<Shared, Error> {
+    let fd = make_queue()?;
+    Ok(Shared { fd, waker: Atomic::new(0), wake_fd: Atomic::new(-1) })
+}
+
+/// The time to wait as the system takes it: milliseconds, rounded up.
+fn millis_of(limit: Option<Duration>) -> i32 {
+    match limit {
+        None => -1,
+        Some(d) => {
+            let ms = (d.as_nanos() + 999999) / 1000000;
+            if ms > 2147483647 { 2147483647 } else { ms as i32 }
+        }
+    }
+}
+
+// macOS: kqueue.
+
+#[cfg(os = "macos")]
+fn make_queue() -> Result<Fd, Error> {
+    let raw = unchecked { kqueue() };
+    if raw < 0 {
+        return Err(Error::last("making a poller"));
+    }
+    let fd = Fd::from_raw(raw);
+    if let Err(code) = fd.set_cloexec(true) {
+        return Err(Error::from_code(code, "making a poller"));
+    }
+    Ok(fd)
+}
+
+#[cfg(os = "macos")]
+fn change(kq: i32, ident: usize, filter: i16, flags: u16, fflags: u32, key: usize) -> i32 {
+    let mut entry = KEvent { ident, filter, flags, fflags, data: 0, udata: key };
+    let status = unchecked { kevent(kq, &mut entry as *KEvent, 1, null(), 0, null()) };
+    if status < 0 { os::errno() } else { 0 }
+}
+
+#[cfg(os = "macos")]
+fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: bool) -> Result<(), Error> {
+    let kq = shared.fd.raw();
+    let ident = fd as usize;
+    if again {
+        // what is no longer wanted goes; it may not have been there
+        if !interest.readable {
+            change(kq, ident, EVFILT_READ, EV_DELETE, 0, 0);
+        }
+        if !interest.writable {
+            change(kq, ident, EVFILT_WRITE, EV_DELETE, 0, 0);
+        }
+    }
+    if interest.readable {
+        let code = change(kq, ident, EVFILT_READ, EV_ADD, 0, key);
+        if code != 0 {
+            return Err(Error::from_code(code, "watching a descriptor"));
+        }
+    }
+    if interest.writable {
+        let code = change(kq, ident, EVFILT_WRITE, EV_ADD, 0, key);
+        if code != 0 {
+            return Err(Error::from_code(code, "watching a descriptor"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(os = "macos")]
+fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
+    let kq = shared.fd.raw();
+    let read = change(kq, fd as usize, EVFILT_READ, EV_DELETE, 0, 0);
+    let write = change(kq, fd as usize, EVFILT_WRITE, EV_DELETE, 0, 0);
+    // a source watched for one of the two has only that to delete
+    if read != 0 && write != 0 {
+        return Err(Error::from_code(read, "no longer watching a descriptor"));
+    }
+    Ok(())
+}
+
+#[cfg(os = "macos")]
+fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>, _waker: Option<usize>) -> Result<(), Error> {
+    let mut found: [KEvent; 256] = [KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }; 256];
+    let mut time = Timespec { seconds: 0, nanos: 0 };
+    let timeout = match limit {
+        Some(d) => {
+            time.seconds = d.as_secs() as i64;
+            time.nanos = d.subsec_nanos() as i64;
+            &mut time as *Timespec
+        }
+        None => null(),
+    };
+    let mut count = 0;
+    loop {
+        let n = unchecked { kevent(shared.fd.raw(), null(), 0, found.as_mut_slice().ptr(), BATCH as i32, timeout) };
+        if n >= 0 {
+            count = n;
+            break;
+        }
+        if os::errno() != os::EINTR {
+            return Err(Error::last("waiting for events"));
+        }
+        // a signal: try again; with a limit, the time counts from the start again
+    }
+    let mut i = 0;
+    while i < count as usize {
+        let entry = found[i];
+        events.push(Event {
+                key: entry.udata,
+                readable: entry.filter == EVFILT_READ || entry.filter == EVFILT_USER,
+                writable: entry.filter == EVFILT_WRITE,
+                hangup: entry.flags & EV_EOF != 0,
+                error: entry.flags & EV_ERROR != 0,
+            });
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(os = "macos")]
+fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error> {
+    let code = change(shared.fd.raw(), 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, key);
+    if code != 0 {
+        return Err(Error::from_code(code, "making a waker"));
+    }
+    Ok(shared.clone())
+}
+
+#[cfg(os = "macos")]
+fn wake_queue(shared: &Shared) -> Result<(), Error> {
+    let key = waker_key(shared).unwrap_or(0);
+    let code = change(shared.fd.raw(), 0, EVFILT_USER, 0, NOTE_TRIGGER, key);
+    if code != 0 {
+        return Err(Error::from_code(code, "waking a poller"));
+    }
+    Ok(())
+}
+
+// Linux: epoll.
+
+#[cfg(os = "linux")]
+fn make_queue() -> Result<Fd, Error> {
+    let raw = unchecked { epoll_create1(EPOLL_CLOEXEC) };
+    if raw < 0 {
+        return Err(Error::last("making a poller"));
+    }
+    Ok(Fd::from_raw(raw))
+}
+
+/// An `epoll_event` in the bytes of the system's layout.
+#[cfg(os = "linux")]
+fn put_event(bytes: [mut u8], flags: u32, data: u64) {
+    let mut i = 0;
+    while i < 4 {
+        bytes[i] = (flags >>(8 * i)) as u8;
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 8 {
+        bytes[EPOLL_DATA_AT + j] = (data >>(8 * j)) as u8;
+        j += 1;
+    }
+}
+
+#[cfg(os = "linux")]
+fn read_event(bytes: [u8]) -> (u32, u64) {
+    let mut flags: u32 = 0;
+    let mut i = 0;
+    while i < 4 {
+        flags = flags | ((bytes[i] as u32) << (8 * i));
+        i += 1;
+    }
+    let mut data: u64 = 0;
+    let mut j = 0;
+    while j < 8 {
+        data = data | ((bytes[EPOLL_DATA_AT + j] as u64) << (8 * j));
+        j += 1;
+    }
+    (flags, data)
+}
+
+#[cfg(os = "linux")]
+fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: bool) -> Result<(), Error> {
+    let epfd = shared.fd.raw();
+    let mut flags = EPOLLRDHUP;
+    if interest.readable {
+        flags = flags | EPOLLIN;
+    }
+    if interest.writable {
+        flags = flags | EPOLLOUT;
+    }
+    let mut entry: [u8; 16] = [0; 16];
+    put_event(entry.as_mut_slice(), flags, key as u64);
+    let op = if again { EPOLL_CTL_MOD } else { EPOLL_CTL_ADD };
+    if unchecked { epoll_ctl(epfd, op, fd, entry.as_mut_slice().ptr()) } != 0 {
+        return Err(Error::last("watching a descriptor"));
+    }
+    Ok(())
+}
+
+#[cfg(os = "linux")]
+fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
+    let epfd = shared.fd.raw();
+    let mut entry: [u8; 16] = [0; 16];
+    if unchecked { epoll_ctl(epfd, EPOLL_CTL_DEL, fd, entry.as_mut_slice().ptr()) } != 0 {
+        return Err(Error::last("no longer watching a descriptor"));
+    }
+    Ok(())
+}
+
+#[cfg(os = "linux")]
+fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>, waker: Option<usize>) -> Result<(), Error> {
+    let mut found: [u8; 4096] = [0; 4096];
+    let room = 4096 / EPOLL_EVENT_BYTES;
+    let mut count = 0;
+    loop {
+        let n = unchecked { epoll_wait(shared.fd.raw(), found.as_mut_slice().ptr(), room as i32, millis_of(limit)) };
+        if n >= 0 {
+            count = n;
+            break;
+        }
+        if os::errno() != os::EINTR {
+            return Err(Error::last("waiting for events"));
+        }
+    }
+    let mut i = 0;
+    while i < count as usize {
+        let at = i * EPOLL_EVENT_BYTES;
+        let (flags, data) = read_event(found.as_slice()[at..at + EPOLL_EVENT_BYTES]);
+        let key = data as usize;
+        let wake_fd = shared.wake_fd.load();
+        if waker == Some(key) && wake_fd >= 0 {
+            // take the count back to zero, so that the next wait waits again
+            let mut counter: [u8; 8] = [0; 8];
+            unchecked {
+                read(wake_fd, counter.as_mut_slice().ptr(), 8);
+            }
+        }
+        events.push(Event {
+                key,
+                readable: flags & EPOLLIN != 0,
+                writable: flags & EPOLLOUT != 0,
+                hangup: flags & (EPOLLHUP | EPOLLRDHUP) != 0,
+                error: flags & EPOLLERR != 0,
+            });
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(os = "linux")]
+fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error> {
+    let raw = unchecked { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+    if raw < 0 {
+        return Err(Error::last("making a waker"));
+    }
+    shared.wake_fd.store(raw);
+    register(shared.as_ref(), raw, key, Interest::readable(), false)?;
+    Ok(shared.clone())
+}
+
+#[cfg(os = "linux")]
+fn wake_queue(shared: &Shared) -> Result<(), Error> {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+    let status = unchecked { write(shared.wake_fd.load(), one.as_slice().ptr(), 8) };
+    // a full counter wakes the poller as well
+    if status < 0 && os::errno() != os::EAGAIN {
+        return Err(Error::last("waking a poller"));
+    }
+    Ok(())
+}

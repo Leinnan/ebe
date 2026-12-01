@@ -1,0 +1,625 @@
+//! An immediate-mode UI on raylib: each frame the program draws its panels, text and buttons,
+//! and a button says whether it was clicked. Buttons remember, by their id, how far their
+//! hover and press animations have got.
+
+use core::Cell;
+use raylib;
+use raylib::{Color, Font, NPatchInfo, Rectangle, Texture, Vector2};
+
+/// How a panel or a button looks: a flat colour, or a nine-patch texture tinted with it.
+#[copy]
+pub struct Look {
+    /// The flat colour, or the tint of the texture.
+    pub color: Color,
+    /// The nine-patch texture; `None` for a flat colour.
+    pub texture: Option<Texture>,
+    /// How the texture is cut into nine parts, the corners keeping their size.
+    pub npatch: NPatchInfo,
+    /// A frame of this many pixels around a flat panel, in `border_color`.
+    pub border: f32,
+    /// The colour of the frame.
+    pub border_color: Color,
+}
+
+impl Look {
+    /// A flat colour without a frame.
+    pub fn flat(color: Color) -> Look {
+        Look { color, texture: None, npatch: NPatchInfo::nine(0, 0, 0), border: 0.0, border_color: color }
+    }
+
+    /// A nine-patch of the whole of `texture` with borders of `border` pixels, tinted.
+    pub fn sliced(texture: Texture, border: i32, tint: Color) -> Look {
+        Look {
+            color: tint,
+            texture: Some(texture),
+            npatch: NPatchInfo::nine(texture.width, texture.height, border),
+            border: 0.0,
+            border_color: tint,
+        }
+    }
+
+    /// The same look, with a frame `width` pixels thick in `color` (on a flat panel only).
+    pub fn with_border(self, width: f32, color: Color) -> Look {
+        Look { color: self.color, texture: self.texture, npatch: self.npatch, border: width, border_color: color }
+    }
+}
+
+/// What a button looks like.
+#[copy]
+pub struct ButtonStyle {
+    /// How the button looks as usual.
+    pub look: Look,
+    /// The colour of its label as usual.
+    pub text_color: Color,
+    /// The size of its label, in pixels.
+    pub text_size: f32,
+    /// The scale while the pointer is over it.
+    pub hover_scale: f32,
+    /// The scale while it is held down.
+    pub press_scale: f32,
+    /// Whether it grows in from small the first time it is shown.
+    pub appear: bool,
+    /// How it looks and the colour of its label while hovered or focused, when not as usual.
+    pub hover_look: Option<Look>,
+    /// The colour of its label while hovered or focused; `None` keeps `text_color`.
+    pub hover_text: Option<Color>,
+    /// A picture left of the label: a texture and the part of it.
+    pub icon: Option<(Texture, Rectangle)>,
+}
+
+impl ButtonStyle {
+    /// A button in `look` with a label of `text_size` pixels in `text_color`, which swells a
+    /// little under the pointer, shrinks a little while held and grows in when first shown.
+    pub fn new(look: Look, text_color: Color, text_size: f32) -> ButtonStyle {
+        ButtonStyle {
+            look,
+            text_color,
+            text_size,
+            hover_scale: 1.05,
+            press_scale: 0.95,
+            appear: true,
+            hover_look: None,
+            hover_text: None,
+            icon: None,
+        }
+    }
+
+    /// The look and the label's colour while hovered or focused.
+    pub fn with_hover(self, look: Look, text: Color) -> ButtonStyle {
+        let mut s = self;
+        s.hover_look = Some(look);
+        s.hover_text = Some(text);
+        s
+    }
+
+    /// A picture, the part `source` of `texture`, left of the label.
+    pub fn with_icon(self, texture: Texture, source: Rectangle) -> ButtonStyle {
+        let mut s = self;
+        s.icon = Some((texture, source));
+        s
+    }
+}
+
+/// A set of fonts of one typeface at several sizes, as `Ui::add_family` hands out. The
+/// fonts given to `Ui::new` and `add_font` are family 0.
+#[copy]
+#[reflect]
+pub struct Family {
+    /// Which family it is, in the order they were added.
+    pub index: usize,
+}
+
+impl Family {
+    /// The family at `index`; family 0 is the one of `Ui::new`.
+    pub fn new(index: usize) -> Family {
+        Family { index }
+    }
+}
+
+/// Which of a column of buttons the keyboard is on: Up and W, Down and S move it, Enter
+/// and Space choose. Keep one per menu, `update` it each frame before the buttons, and
+/// draw them with `Ui::menu_button`.
+#[copy]
+#[reflect]
+pub struct Focus {
+    /// The button the focus is on, from 0 at the top.
+    pub index: i32,
+    /// How many buttons the column has, as last given to `update`.
+    pub count: i32,
+    /// The index chosen with the keyboard this frame, or -1.
+    pub chosen: i32,
+    /// Seconds since the focus last moved, for a nudge of what it moved to.
+    pub moved: f32,
+}
+
+impl Focus {
+    /// The focus on the first button.
+    pub fn new() -> Focus {
+        Focus { index: 0, count: 0, chosen: -1, moved: 0.0 }
+    }
+
+    /// Read the keys for a column of `count` buttons.
+    pub fn update(&mut self, count: i32, dt: f32) {
+        self.count = count;
+        self.chosen = -1;
+        self.moved += dt;
+        if count <= 0 {
+            return;
+        }
+        let up = raylib::is_key_pressed(raylib::KEY_UP) || raylib::is_key_pressed(raylib::KEY_W);
+        let down = raylib::is_key_pressed(raylib::KEY_DOWN) || raylib::is_key_pressed(raylib::KEY_S);
+        if up {
+            self.set((self.index - 1).rem_euclid(count));
+        }
+        if down {
+            self.set((self.index + 1).rem_euclid(count));
+        }
+        self.index = self.index.clamp(0, count - 1);
+        if raylib::is_key_pressed(raylib::KEY_ENTER) || raylib::is_key_pressed(raylib::KEY_SPACE) || raylib::is_key_pressed(raylib::KEY_KP_ENTER) {
+            self.chosen = self.index;
+        }
+    }
+
+    /// Put the focus on `index`.
+    pub fn set(&mut self, index: i32) {
+        if index != self.index {
+            self.index = index;
+            self.moved = 0.0;
+        }
+    }
+
+    /// Whether the focus is on button `index`.
+    pub fn is(&self, index: i32) -> bool {
+        self.index == index
+    }
+}
+
+/// What a button was doing last frame, and its scale animation.
+struct ButtonState {
+    scale: Tween<f32>,
+    /// 0 idle, 1 hovered, 2 held.
+    mode: i32,
+    seen: bool,
+}
+
+/// An immediate-mode UI: its fonts, the pointer, and the animations of its buttons. Each
+/// frame, call [Ui::begin], draw panels, text and buttons between `begin_drawing` and
+/// `end_drawing`, then call [Ui::end].
+pub struct Ui {
+    /// The font text is drawn in; with more than one (see `add_font`), the one loaded at
+    /// the size nearest above what is asked, which keeps pixel fonts sharp.
+    pub font: Font,
+    /// The families of fonts, the first being `font` and those of `add_font`.
+    families: Vec<Vec<Font>>,
+    /// The family text is drawn in now (see `use_family`).
+    family: Cell<usize>,
+    /// What every colour the UI draws is multiplied by, for fading a whole screen in and
+    /// out; back to 1 at `begin`.
+    pub alpha: f32,
+    mouse_moved: bool,
+    /// Pixels between characters.
+    pub spacing: f32,
+    mouse: Vector2,
+    down: bool,
+    released: bool,
+    /// The button the mouse went down on.
+    active: u64,
+    over_ui: bool,
+    dt: f32,
+    time: f32,
+    buttons: Map<u64, ButtonState>,
+}
+
+impl Ui {
+    /// A UI that draws text in `font`, which becomes family 0.
+    pub fn new(font: Font) -> Ui {
+        let mut fonts = Vec::new();
+        fonts.push(font);
+        let mut families = Vec::new();
+        families.push(fonts);
+        Ui {
+            font,
+            families,
+            family: Cell::new(0),
+            alpha: 1.0,
+            mouse_moved: false,
+            spacing: 1.0,
+            mouse: Vector2::zero(),
+            down: false,
+            released: false,
+            active: 0,
+            over_ui: false,
+            dt: 0.0,
+            time: 0.0,
+            buttons: Map::new(),
+        }
+    }
+
+    /// Start a frame: read the mouse. Every button not drawn this frame forgets its state.
+    pub fn begin(&mut self, dt: f32) {
+        self.dt = dt;
+        self.time += dt;
+        let mouse = raylib::mouse_position();
+        self.mouse_moved = mouse.distance(self.mouse) > 0.5;
+        self.mouse = mouse;
+        self.alpha = 1.0;
+        self.family.set(0);
+        self.down = raylib::is_mouse_button_down(raylib::MOUSE_BUTTON_LEFT);
+        self.released = raylib::is_mouse_button_released(raylib::MOUSE_BUTTON_LEFT);
+        self.over_ui = false;
+        self.buttons.retain(|_id: &u64, state: &mut ButtonState| {
+                let keep = state.seen;
+                state.seen = false;
+                keep
+            });
+    }
+
+    /// Ignore the mouse for the rest of the frame, after [Ui::begin]: no button is hovered,
+    /// pressed or clicked. For when something drawn over the UI has the pointer, such as a
+    /// debug panel.
+    pub fn block_mouse(&mut self) {
+        self.mouse = Vector2::new(-1.0e6, -1.0e6);
+        self.mouse_moved = false;
+        self.down = false;
+        self.released = false;
+    }
+
+    /// Seconds of frames so far, for pulses and the like.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// End a frame.
+    pub fn end(&mut self) {
+        if !self.down {
+            self.active = 0;
+        }
+    }
+
+    /// Whether the pointer was over a button or a panel drawn with `block` this frame, so
+    /// the game should not take the click as its own.
+    pub fn wants_mouse(&self) -> bool {
+        self.over_ui
+    }
+
+    /// A panel that takes the mouse: clicks on it are the UI's.
+    pub fn block(&mut self, rect: Rectangle, look: Look) {
+        if rect.contains(self.mouse) {
+            self.over_ui = true;
+        }
+        self.panel(rect, look);
+    }
+
+    /// A panel over `rect` in `look`. Unlike `block`, it leaves clicks on it to the game.
+    pub fn panel(&self, rect: Rectangle, look: Look) {
+        draw_look(rect, self.faded_look(look));
+    }
+
+    /// A panel with a flat shadow under it, `offset` pixels down and to the right.
+    pub fn panel_shadowed(&self, rect: Rectangle, look: Look, offset: f32, shadow: Color) {
+        let s = Rectangle::new(rect.x + offset, rect.y + offset, rect.width, rect.height);
+        let shade = match look.texture {
+            Some(_) => Look { color: shadow, texture: look.texture, npatch: look.npatch, border: 0.0, border_color: shadow },
+            None => Look::flat(shadow),
+        };
+        draw_look(s, self.faded_look(shade));
+        draw_look(rect, self.faded_look(look));
+    }
+
+    /// The pointer's place on the screen.
+    pub fn mouse(&self) -> Vector2 {
+        self.mouse
+    }
+
+    /// Whether the pointer is over `rect`.
+    pub fn hovered(&self, rect: Rectangle) -> bool {
+        rect.contains(self.mouse)
+    }
+
+    /// `color` with the UI's `alpha` applied.
+    pub fn fade(&self, color: Color) -> Color {
+        if self.alpha >= 1.0 {
+            return color;
+        }
+        let mut c = color;
+        c.a = (c.a as f32 * self.alpha.clamp(0.0, 1.0)) as u8;
+        c
+    }
+
+    fn faded_look(&self, look: Look) -> Look {
+        let mut l = look;
+        l.color = self.fade(look.color);
+        l.border_color = self.fade(look.border_color);
+        l
+    }
+
+    /// Another size of the font: text is drawn with the font whose `base_size` is the least
+    /// at or above the size asked for, or the largest.
+    pub fn add_font(&mut self, font: Font) {
+        self.families[0].push(font);
+    }
+
+    /// Another typeface, in fonts of several sizes; text is drawn in it after `use_family`.
+    pub fn add_family(&mut self, fonts: Vec<Font>) -> Family {
+        self.families.push(fonts);
+        Family::new(self.families.len() - 1)
+    }
+
+    /// Draw text in `family` from now on (until `begin`, which goes back to family 0).
+    pub fn use_family(&self, family: Family) {
+        if family.index < self.families.len() {
+            self.family.set(family.index);
+        }
+    }
+
+    /// The family text is drawn in now.
+    pub fn family(&self) -> Family {
+        Family::new(self.family.get())
+    }
+
+    /// The font text of `size` pixels is drawn with.
+    pub fn font_for(&self, size: f32) -> Font {
+        // the smallest at or above the size, else the largest
+        let fonts = &self.families[self.family.get()];
+        let mut above: Option<Font> = None;
+        let mut largest = if fonts.len() > 0 { fonts[0] } else { self.font };
+        for f in fonts.iter() {
+            if f.base_size as f32 >= size - 0.5 {
+                let smaller = match above {
+                    Some(a) => f.base_size < a.base_size,
+                    None => true,
+                };
+                if smaller {
+                    above = Some(*f);
+                }
+            }
+            if f.base_size > largest.base_size {
+                largest = *f;
+            }
+        }
+        above.unwrap_or(largest)
+    }
+
+    /// The width and height of `text` drawn at `size` pixels.
+    pub fn measure(&self, text: str, size: f32) -> Vector2 {
+        raylib::measure_text_ex(self.font_for(size), text, size, self.spacing)
+    }
+
+    /// Text with its top-left corner at `position`.
+    pub fn text(&self, text: str, position: Vector2, size: f32, color: Color) {
+        raylib::draw_text_ex(self.font_for(size), text, position, size, self.spacing, self.fade(color));
+    }
+
+    /// Text with an outline in `outline` all around it, a pixel thick for every 16 of size,
+    /// which keeps it readable over anything.
+    pub fn text_outlined(&self, text: str, position: Vector2, size: f32, color: Color, outline: Color) {
+        let d = (size / 16.0).floor().max(1.0);
+        let offsets = [(-1.0f32, -1.0f32), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)];
+        for (x, y) in offsets {
+            self.text(text, Vector2::new(position.x + x * d, position.y + y * d), size, outline);
+        }
+        self.text(text, Vector2::new(position.x, position.y + d), size, outline);
+        self.text(text, position, size, color);
+    }
+
+    /// Outlined text centred in `rect`.
+    pub fn text_centered_outlined(&self, text: str, rect: Rectangle, size: f32, color: Color, outline: Color) {
+        let m = self.measure(text, size);
+        let at = Vector2::new((rect.x + (rect.width - m.x) * 0.5).round(), (rect.y + (rect.height - m.y) * 0.5).round());
+        self.text_outlined(text, at, size, color, outline);
+    }
+
+    /// Text that comes in a letter at a time, `stagger` seconds apart, each dropping into
+    /// place and settling, `elapsed` seconds after it started; with a drop shadow when
+    /// `shadow` is not transparent.
+    pub fn text_reveal(&self, text: str, position: Vector2, size: f32, color: Color, shadow: Color, elapsed: f32, stagger: f32) {
+        let mut prefix = String::new();
+        let mut i = 0;
+        for c in text.chars() {
+            let x = if prefix.is_empty() { 0.0 } else { self.measure(prefix.as_str(), size).x + self.spacing };
+            prefix.push_char(c);
+            let t = elapsed - i as f32 * stagger;
+            i += 1;
+            if t <= 0.0 {
+                continue;
+            }
+            let u = (t / 0.35).min(1.0);
+            let drop = (1.0 - Ease::BackOut.apply(u)) * size * 0.6;
+            let a = (t / 0.15).min(1.0);
+            let mut one = String::new();
+            one.push_char(c);
+            let at = Vector2::new((position.x + x).round(), (position.y - drop).round());
+            if shadow.a > 0 {
+                let d = (size / 12.0).round().max(1.0);
+                self.text(one.as_str(), Vector2::new(at.x + d, at.y + d), size, shadow.with_alpha(a * shadow.a as f32 / 255.0));
+            }
+            self.text(one.as_str(), at, size, color.with_alpha(a * color.a as f32 / 255.0));
+        }
+    }
+
+    /// The time `text_reveal` takes to show all of `text`.
+    pub fn reveal_time(text: str, stagger: f32) -> f32 {
+        text.chars().count() as f32 * stagger + 0.35
+    }
+
+    /// A part `source` of `texture` stretched over `rect`, tinted, as for an icon from an
+    /// atlas.
+    pub fn icon(&self, texture: Texture, source: Rectangle, rect: Rectangle, tint: Color) {
+        raylib::draw_texture_pro(texture, source, rect, Vector2::zero(), 0.0, self.fade(tint));
+    }
+
+    /// Text with a drop shadow in `shadow` under it, down and to the right by a pixel for
+    /// every 12 of size.
+    pub fn text_shadowed(&self, text: str, position: Vector2, size: f32, color: Color, shadow: Color) {
+        let d = (size / 12.0).round().max(1.0);
+        self.text(text, Vector2::new(position.x + d, position.y + d), size, shadow);
+        self.text(text, position, size, color);
+    }
+
+    /// Text centred in `rect`.
+    pub fn text_centered(&self, text: str, rect: Rectangle, size: f32, color: Color) {
+        let m = self.measure(text, size);
+        let at = Vector2::new((rect.x + (rect.width - m.x) * 0.5).round(), (rect.y + (rect.height - m.y) * 0.5).round());
+        self.text(text, at, size, color);
+    }
+
+    /// A texture stretched over `rect`, tinted.
+    pub fn image(&self, texture: Texture, rect: Rectangle, tint: Color) {
+        raylib::draw_texture_pro(texture, texture.rect(), rect, Vector2::zero(), 0.0, self.fade(tint));
+    }
+
+    /// A meter (see `Meter`) over `rect`.
+    pub fn meter(&self, rect: Rectangle, meter: &Meter, style: MeterStyle) {
+        draw_meter(rect, meter, style, self.time);
+    }
+
+    /// The edges of the screen shaded towards `color`, as for danger: `strength` from 0 (none)
+    /// to 1 (the colour at the very edge, fading in over a quarter of the screen).
+    pub fn vignette(&self, color: Color, strength: f32) {
+        if strength <= 0.0 {
+            return;
+        }
+        let w = raylib::screen_width();
+        let h = raylib::screen_height();
+        let band = ((w.min(h) as f32) * 0.25) as i32;
+        let edge = color.with_alpha(strength.clamp(0.0, 1.0));
+        let clear = color.with_alpha(0.0);
+        raylib::draw_rectangle_gradient_v(0, 0, w, band, edge, clear);
+        raylib::draw_rectangle_gradient_v(0, h - band, w, band, clear, edge);
+        raylib::draw_rectangle_gradient_h(0, 0, band, h, edge, clear);
+        raylib::draw_rectangle_gradient_h(w - band, 0, band, h, clear, edge);
+    }
+
+    /// A button with `label` on it, which is true in the frame it is clicked (the mouse let
+    /// go over it after going down on it). `id` tells buttons apart from frame to frame.
+    pub fn button(&mut self, id: str, rect: Rectangle, label: str, style: ButtonStyle) -> bool {
+        self.button_with(id, rect, label, style, false)
+    }
+
+    /// A button of a column the keyboard moves through with `focus`: the pointer moving over
+    /// it focuses it, and it is true when clicked or chosen with the keyboard.
+    pub fn menu_button(&mut self, id: str, rect: Rectangle, label: str, style: ButtonStyle, focus: &mut Focus, index: i32) -> bool {
+        if self.mouse_moved && rect.contains(self.mouse) {
+            focus.set(index);
+        }
+        let clicked = self.button_with(id, rect, label, style, focus.is(index));
+        clicked || focus.chosen == index
+    }
+
+    fn button_with(&mut self, id: str, rect: Rectangle, label: str, style: ButtonStyle, focused: bool) -> bool {
+        let key = hash_of(&id, 1469598103934665603) | 1;
+        let over = rect.contains(self.mouse);
+        if over {
+            self.over_ui = true;
+        }
+        if over && self.down && self.active == 0 {
+            self.active = key;
+        }
+        let held = self.active == key && self.down;
+        let clicked = self.active == key && self.released && over;
+        let lit = over || focused;
+        let mode = if held { 2 } else if lit { 1 } else { 0 };
+        let dt = self.dt;
+        let start = if style.appear { 0.1 } else { 1.0 };
+        let state = self.buttons.get_or_insert_with(key, || ButtonState {
+                scale: Tween::new(start, 1.0, 0.3, Ease::QuadInOut),
+                mode: 0,
+                seen: true,
+            });
+        state.seen = true;
+        if mode != state.mode {
+            state.mode = mode;
+            match mode {
+                2 => state.scale.retarget(style.press_scale, 0.2, Ease::QuadIn),
+                1 => state.scale.retarget(style.hover_scale, 0.2, Ease::QuadIn),
+                _ => state.scale.retarget(1.0, 0.2, Ease::QuadOut),
+            }
+        }
+        let scale = state.scale.update(dt);
+        let w = rect.width * scale;
+        let h = rect.height * scale;
+        let shown = Rectangle::new(rect.x + (rect.width - w) * 0.5, rect.y + (rect.height - h) * 0.5, w, h);
+        let look = if lit { style.hover_look.unwrap_or(style.look) } else { style.look };
+        let text_color = if lit { style.hover_text.unwrap_or(style.text_color) } else { style.text_color };
+        draw_look(shown, self.faded_look(look));
+        let size = style.text_size * scale;
+        match style.icon {
+            Some((texture, source)) => {
+                let m = self.measure(label, size);
+                let side = (size * 1.2).round();
+                let gap = (size * 0.4).round();
+                let total = side + gap + m.x;
+                let x = (shown.x + (shown.width - total) * 0.5).round();
+                let icon_rect = Rectangle::new(x, (shown.y + (shown.height - side) * 0.5).round(), side, side);
+                self.icon(texture, source, icon_rect, text_color);
+                let at = Vector2::new(x + side + gap, (shown.y + (shown.height - m.y) * 0.5).round());
+                self.text(label, at, size, text_color);
+            }
+            None => self.text_centered(label, shown, size, text_color),
+        }
+        clicked
+    }
+}
+
+fn draw_look(rect: Rectangle, look: Look) {
+    match look.texture {
+        Some(texture) => {
+            raylib::draw_texture_npatch(texture, look.npatch, rect, Vector2::zero(), 0.0, look.color);
+        }
+        None => {
+            raylib::draw_rectangle_rec(rect, look.color);
+            if look.border > 0.0 {
+                raylib::draw_rectangle_lines_ex(rect, look.border, look.border_color);
+            }
+        }
+    }
+}
+
+// layout
+
+/// The whole window.
+pub fn screen_rect() -> Rectangle {
+    Rectangle::new(0.0, 0.0, raylib::screen_width() as f32, raylib::screen_height() as f32)
+}
+
+/// A `width` by `height` rectangle centred in `outer`.
+pub fn centered(outer: Rectangle, width: f32, height: f32) -> Rectangle {
+    Rectangle::new(outer.x + (outer.width - width) * 0.5, outer.y + (outer.height - height) * 0.5, width, height)
+}
+
+/// Rectangles one under another, `gap` apart, `width` wide, starting at `x`, `y`.
+#[copy]
+pub struct Column {
+    /// The left edge of the rectangles.
+    pub x: f32,
+    /// The top of the next rectangle.
+    pub y: f32,
+    /// The width of the rectangles.
+    pub width: f32,
+    /// The space between one rectangle and the next.
+    pub gap: f32,
+}
+
+impl Column {
+    /// A column whose first rectangle has its top-left corner at `x`, `y`.
+    pub fn new(x: f32, y: f32, width: f32, gap: f32) -> Column {
+        Column { x, y, width, gap }
+    }
+
+    /// A column centred horizontally in `outer`, starting at its `y`.
+    pub fn centered_in(outer: Rectangle, y: f32, width: f32, gap: f32) -> Column {
+        Column { x: outer.x + (outer.width - width) * 0.5, y, width, gap }
+    }
+
+    /// The next rectangle, `height` tall.
+    pub fn next(&mut self, height: f32) -> Rectangle {
+        let r = Rectangle::new(self.x, self.y, self.width, height);
+        self.y += height + self.gap;
+        r
+    }
+
+    /// Leave `height` empty.
+    pub fn skip(&mut self, height: f32) {
+        self.y += height;
+    }
+}

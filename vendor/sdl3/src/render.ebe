@@ -1,0 +1,356 @@
+//! The 2D renderer and its textures: drawing with the GPU (Metal, Direct3D, OpenGL, Vulkan,
+//! WebGL) or, where there is none, in software.
+
+use sdl3::sys;
+
+/// What draws on a window or a surface. A handle: destroy it once with `destroy`, before
+/// its window.
+#[copy]
+pub struct Renderer {
+    raw: *sys::SDL_Renderer,
+}
+
+/// An image the renderer draws: pixels on the GPU, or a target to draw on. A handle:
+/// destroy it once with `destroy`, before its renderer.
+#[copy]
+pub struct Texture {
+    raw: *sys::SDL_Texture,
+}
+
+// The browser has no vsync to switch: the page draws once a frame, and `present` waits for it
+// (native/shim/web.c).
+
+#[cfg(arch = "wasm32")]
+extern "C" {
+    fn ebe_sdl3_wait_for_frame();
+}
+
+#[cfg(arch = "wasm32")]
+fn after_present() {
+    unchecked {
+        ebe_sdl3_wait_for_frame();
+    }
+}
+
+#[cfg(arch = "aarch64")]
+fn after_present() {}
+
+#[cfg(arch = "x86_64")]
+fn after_present() {}
+
+#[cfg(arch = "wasm32")]
+fn set_vsync_on(_raw: *sys::SDL_Renderer, _interval: i32) -> bool {
+    true
+}
+
+#[cfg(arch = "aarch64")]
+fn set_vsync_on(raw: *sys::SDL_Renderer, interval: i32) -> bool {
+    unchecked { sys::SDL_SetRenderVSync(raw, interval) }
+}
+
+#[cfg(arch = "x86_64")]
+fn set_vsync_on(raw: *sys::SDL_Renderer, interval: i32) -> bool {
+    unchecked { sys::SDL_SetRenderVSync(raw, interval) }
+}
+
+fn renderer_or_error(raw: *sys::SDL_Renderer) -> Result<Renderer, String> {
+    if unchecked { raw.is_null() } { Err(error()) } else { Ok(Renderer { raw: raw }) }
+}
+
+fn texture_or_error(raw: *sys::SDL_Texture) -> Result<Texture, String> {
+    if unchecked { raw.is_null() } { Err(error()) } else { Ok(Texture { raw: raw }) }
+}
+
+fn texture_ptr(texture: Option<Texture>) -> *sys::SDL_Texture {
+    match texture {
+        Some(t) => t.raw,
+        None => null::<sys::SDL_Texture>(),
+    }
+}
+
+impl Renderer {
+    /// A renderer for the window, with the best driver the system has.
+    pub fn new(window: Window) -> Result<Renderer, String> {
+        renderer_or_error(unchecked { sys::SDL_CreateRenderer(window.raw, null::<u8>()) })
+    }
+
+    /// A renderer with the driver of that name: `metal`, `direct3d11`, `opengl`, `vulkan`,
+    /// `software`, ...
+    pub fn with_driver(window: Window, driver: str) -> Result<Renderer, String> {
+        renderer_or_error(unchecked { sys::SDL_CreateRenderer(window.raw, cstr(driver)) })
+    }
+
+    /// A renderer that draws into a surface, in software, without a window.
+    pub fn software(surface: Surface) -> Result<Renderer, String> {
+        renderer_or_error(unchecked { sys::SDL_CreateSoftwareRenderer(surface.raw) })
+    }
+
+    /// A renderer SDL made elsewhere, such as through the C API.
+    pub fn from_raw(raw: *sys::SDL_Renderer) -> Renderer {
+        Renderer { raw: raw }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Renderer {
+        self.raw
+    }
+
+    /// The driver's name.
+    pub fn name(self) -> String {
+        from_c(unchecked { sys::SDL_GetRendererName(self.raw) })
+    }
+
+    /// Wait for the display's refresh in `present` (1), every second one (2), or not (0). In
+    /// the browser `present` always waits for the page's next frame.
+    pub fn set_vsync(self, interval: i32) -> bool {
+        set_vsync_on(self.raw, interval)
+    }
+
+    /// The size of what the renderer draws on, in pixels.
+    pub fn output_size(self) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        unchecked {
+            sys::SDL_GetRenderOutputSize(self.raw, &mut w as *i32, &mut h as *i32);
+        }
+        (w, h)
+    }
+
+    /// Draw on a canvas of `w` by `h` that is fitted to the window: `LOGICAL_PRESENTATION_LETTERBOX`
+    /// keeps its proportions, `LOGICAL_PRESENTATION_INTEGER_SCALE` its pixels square,
+    /// `LOGICAL_PRESENTATION_DISABLED` turns it off.
+    pub fn set_logical_presentation(self, w: i32, h: i32, mode: i32) -> bool {
+        unchecked { sys::SDL_SetRenderLogicalPresentation(self.raw, w, h, mode) }
+    }
+
+    /// Scale what is drawn from here on.
+    pub fn set_scale(self, x: f32, y: f32) -> bool {
+        unchecked { sys::SDL_SetRenderScale(self.raw, x, y) }
+    }
+
+    /// Draw in a part of the target only, with coordinates from its corner; all of it for `None`.
+    pub fn set_viewport(self, rect: Option<Rect>) -> bool {
+        unchecked { sys::SDL_SetRenderViewport(self.raw, ptr_or_null(&rect) as *sys::SDL_Rect) }
+    }
+
+    /// Leave what falls outside `rect` undrawn; nothing is clipped for `None`.
+    pub fn set_clip_rect(self, rect: Option<Rect>) -> bool {
+        unchecked { sys::SDL_SetRenderClipRect(self.raw, ptr_or_null(&rect) as *sys::SDL_Rect) }
+    }
+
+    /// The colour `clear`, points, lines and rectangles use.
+    pub fn set_draw_color(self, c: Color) -> bool {
+        unchecked { sys::SDL_SetRenderDrawColor(self.raw, c.r, c.g, c.b, c.a) }
+    }
+
+    /// The colour set with `set_draw_color`.
+    pub fn draw_color(self) -> Color {
+        let mut c = Color::rgba(0, 0, 0, 0);
+        unchecked {
+            sys::SDL_GetRenderDrawColor(self.raw, &mut c.r as *u8, &mut c.g as *u8, &mut c.b as *u8, &mut c.a as *u8);
+        }
+        c
+    }
+
+    /// How points, lines and rectangles mix with what is there: `BLENDMODE_BLEND` for
+    /// see-through colours, `BLENDMODE_NONE` (the default) to replace.
+    pub fn set_draw_blend_mode(self, mode: u32) -> bool {
+        unchecked { sys::SDL_SetRenderDrawBlendMode(self.raw, mode) }
+    }
+
+    /// Fill the target with the draw colour.
+    pub fn clear(self) -> bool {
+        unchecked { sys::SDL_RenderClear(self.raw) }
+    }
+
+    /// A point at `x`, `y` in the draw colour.
+    pub fn point(self, x: f32, y: f32) -> bool {
+        unchecked { sys::SDL_RenderPoint(self.raw, x, y) }
+    }
+
+    /// A point at each of `points`.
+    pub fn points(self, points: [FPoint]) -> bool {
+        unchecked { sys::SDL_RenderPoints(self.raw, points.ptr() as *sys::SDL_FPoint, points.len() as i32) }
+    }
+
+    /// A line from `x1`, `y1` to `x2`, `y2`.
+    pub fn line(self, x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+        unchecked { sys::SDL_RenderLine(self.raw, x1, y1, x2, y2) }
+    }
+
+    /// Lines from each point to the next.
+    pub fn lines(self, points: [FPoint]) -> bool {
+        unchecked { sys::SDL_RenderLines(self.raw, points.ptr() as *sys::SDL_FPoint, points.len() as i32) }
+    }
+
+    /// The outline of a rectangle.
+    pub fn rect(self, r: FRect) -> bool {
+        unchecked { sys::SDL_RenderRect(self.raw, &r as *FRect as *sys::SDL_FRect) }
+    }
+
+    /// The outlines of several rectangles.
+    pub fn rects(self, rects: [FRect]) -> bool {
+        unchecked { sys::SDL_RenderRects(self.raw, rects.ptr() as *sys::SDL_FRect, rects.len() as i32) }
+    }
+
+    /// A rectangle filled with the draw colour.
+    pub fn fill_rect(self, r: FRect) -> bool {
+        unchecked { sys::SDL_RenderFillRect(self.raw, &r as *FRect as *sys::SDL_FRect) }
+    }
+
+    /// Several rectangles filled with the draw colour.
+    pub fn fill_rects(self, rects: [FRect]) -> bool {
+        unchecked { sys::SDL_RenderFillRects(self.raw, rects.ptr() as *sys::SDL_FRect, rects.len() as i32) }
+    }
+
+    /// Draw `src` of the texture (all of it for `None`) into `dst` (the whole target for `None`).
+    pub fn texture(self, texture: Texture, src: Option<FRect>, dst: Option<FRect>) -> bool {
+        unchecked {
+            sys::SDL_RenderTexture(self.raw, texture.raw, ptr_or_null(&src) as *sys::SDL_FRect, ptr_or_null(&dst) as *sys::SDL_FRect)
+        }
+    }
+
+    /// Draw a texture turned by `angle` degrees clockwise around `center` (that of `dst` for
+    /// `None`) and mirrored by `flip`: `FLIP_NONE`, `FLIP_HORIZONTAL`, `FLIP_VERTICAL`.
+    pub fn texture_rotated(self, texture: Texture, src: Option<FRect>, dst: Option<FRect>, angle: f64, center: Option<FPoint>, flip: i32) -> bool {
+        unchecked {
+            sys::SDL_RenderTextureRotated(
+                self.raw,
+                texture.raw,
+                ptr_or_null(&src) as *sys::SDL_FRect,
+                ptr_or_null(&dst) as *sys::SDL_FRect,
+                angle,
+                ptr_or_null(&center) as *sys::SDL_FPoint,
+                flip,
+            )
+        }
+    }
+
+    /// Triangles, coloured by their corners and textured if there is a texture. With
+    /// indices, each three of them name the corners of a triangle; without, each three
+    /// vertices are one.
+    pub fn geometry(self, texture: Option<Texture>, vertices: [Vertex], indices: [i32]) -> bool {
+        unchecked {
+            sys::SDL_RenderGeometry(
+                self.raw,
+                texture_ptr(texture),
+                vertices.ptr() as *sys::SDL_Vertex,
+                vertices.len() as i32,
+                if indices.len() == 0 { null::<i32>() } else { indices.ptr() },
+                indices.len() as i32,
+            )
+        }
+    }
+
+    /// Text in SDL's built-in font, 8 by 8 pixels a character (`DEBUG_TEXT_FONT_CHARACTER_SIZE`),
+    /// in the draw colour, its top left corner at `x`, `y`.
+    pub fn debug_text(self, x: f32, y: f32, text: str) -> bool {
+        unchecked { sys::SDL_RenderDebugText(self.raw, x, y, cstr(text)) }
+    }
+
+    /// Draw on a texture made with `Texture::target`, or on the window again for `None`.
+    pub fn set_target(self, texture: Option<Texture>) -> bool {
+        unchecked { sys::SDL_SetRenderTarget(self.raw, texture_ptr(texture)) }
+    }
+
+    /// The pixels of the target (a part of it, or all of it for `None`), read back from the
+    /// GPU: slow, for screenshots and tests. Call before `present`.
+    pub fn read_pixels(self, rect: Option<Rect>) -> Result<Surface, String> {
+        let raw = unchecked { sys::SDL_RenderReadPixels(self.raw, ptr_or_null(&rect) as *sys::SDL_Rect) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(Surface { raw: raw }) }
+    }
+
+    /// Show what was drawn since the last `present`. In the browser this then waits for the
+    /// page's next frame, which gives the page its turn.
+    pub fn present(self) -> bool {
+        let shown = unchecked { sys::SDL_RenderPresent(self.raw) };
+        after_present();
+        shown
+    }
+
+    /// Destroy the renderer and the textures it still has.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroyRenderer(self.raw);
+        }
+    }
+}
+
+impl Texture {
+    /// A texture of `w` by `h` in a `PIXELFORMAT_..`, with an access of `TEXTUREACCESS_STATIC`
+    /// (changed rarely), `TEXTUREACCESS_STREAMING` (changed often) or `TEXTUREACCESS_TARGET`
+    /// (drawn on).
+    pub fn new(renderer: Renderer, format: i32, access: i32, w: i32, h: i32) -> Result<Texture, String> {
+        texture_or_error(unchecked { sys::SDL_CreateTexture(renderer.raw, format, access, w, h) })
+    }
+
+    /// A texture the renderer can draw on, with transparency.
+    pub fn target(renderer: Renderer, w: i32, h: i32) -> Result<Texture, String> {
+        let t = Texture::new(renderer, PIXELFORMAT_RGBA8888, TEXTUREACCESS_TARGET, w, h)?;
+        t.set_blend_mode(BLENDMODE_BLEND);
+        Ok(t)
+    }
+
+    /// A copy of a surface's pixels.
+    pub fn from_surface(renderer: Renderer, surface: Surface) -> Result<Texture, String> {
+        texture_or_error(unchecked { sys::SDL_CreateTextureFromSurface(renderer.raw, surface.raw) })
+    }
+
+    /// A texture SDL made elsewhere, such as through the C API.
+    pub fn from_raw(raw: *sys::SDL_Texture) -> Texture {
+        Texture { raw: raw }
+    }
+
+    /// The C pointer, for the functions of `sdl3::sys`.
+    pub fn raw(self) -> *sys::SDL_Texture {
+        self.raw
+    }
+
+    /// The width in pixels.
+    pub fn width(self) -> i32 {
+        unchecked { (*self.raw).w }
+    }
+
+    /// The height in pixels.
+    pub fn height(self) -> i32 {
+        unchecked { (*self.raw).h }
+    }
+
+    /// The size, as `FRect`s take it.
+    pub fn size(self) -> (f32, f32) {
+        unchecked { ((*self.raw).w as f32, (*self.raw).h as f32) }
+    }
+
+    /// Its `PIXELFORMAT_..`.
+    pub fn format(self) -> i32 {
+        unchecked { (*self.raw).format }
+    }
+
+    /// Replace pixels of a part (or all) of the texture with `pixels`, `pitch` bytes a row.
+    pub fn update(self, rect: Option<Rect>, pixels: [u8], pitch: i32) -> bool {
+        unchecked { sys::SDL_UpdateTexture(self.raw, ptr_or_null(&rect) as *sys::SDL_Rect, pixels.ptr(), pitch) }
+    }
+
+    /// `BLENDMODE_BLEND` (the default for textures with transparency), `BLENDMODE_ADD`,
+    /// `BLENDMODE_MOD`, `BLENDMODE_NONE`, ...
+    pub fn set_blend_mode(self, mode: u32) -> bool {
+        unchecked { sys::SDL_SetTextureBlendMode(self.raw, mode) }
+    }
+
+    /// `SCALEMODE_LINEAR` (smooth, the default) or `SCALEMODE_NEAREST` (square pixels, for pixel art).
+    pub fn set_scale_mode(self, mode: i32) -> bool {
+        unchecked { sys::SDL_SetTextureScaleMode(self.raw, mode) }
+    }
+
+    /// Multiply the texture's colours by `c` when drawn, its alpha by `c.a`.
+    pub fn set_color_mod(self, c: Color) -> bool {
+        unchecked { sys::SDL_SetTextureColorMod(self.raw, c.r, c.g, c.b) && sys::SDL_SetTextureAlphaMod(self.raw, c.a) }
+    }
+
+    /// Destroy the texture, before its renderer.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_DestroyTexture(self.raw);
+        }
+    }
+}

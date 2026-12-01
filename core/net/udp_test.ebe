@@ -1,0 +1,62 @@
+// Tests of UDP on this machine.
+
+use core::io;
+use core::thread;
+use core::time::Duration;
+
+#[test]
+fn messages_over_udp() -> Result<(), io::Error> {
+    let server = UdpSocket::bind("127.0.0.1", 0)?;
+    let address = server.local_addr()?;
+    let answering = thread::spawn_with(server, |server| {
+            let mut buffer: [u8; 64] = [0; 64];
+            let mut answered = 0;
+            while answered < 3 {
+                match server.recv_from(buffer.as_mut_slice()) {
+                    Ok(message) => {
+                        let text = String::from_utf8_lossy(buffer.as_slice()[0..message.len]);
+                        let reply = format("got {}", text);
+                        if server.send_to(reply.as_str().bytes(), message.from).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+                answered += 1;
+            }
+            answered
+        });
+    let client = UdpSocket::bind("127.0.0.1", 0)?;
+    client.set_read_timeout(Some(Duration::from_millis(5000)))?;
+    let mut buffer: [u8; 64] = [0; 64];
+    let words = ["one", "two"];
+    for word in &words {
+        client.send_to(word.bytes(), address)?;
+        let reply = client.recv_from(buffer.as_mut_slice())?;
+        assert_eq(String::from_utf8_lossy(buffer.as_slice()[0..reply.len]), format("got {}", word));
+        assert_eq(reply.from, address);
+    }
+    // a connected socket needs no address
+    client.connect(address)?;
+    client.send("three".bytes())?;
+    let count = client.recv(buffer.as_mut_slice())?;
+    assert_eq(String::from_utf8_lossy(buffer.as_slice()[0..count]), "got three");
+    assert_eq(client.peer_addr()?, address);
+    assert_eq(answering.join(), 3);
+    // a name stands for several addresses: the first this socket can reach is used
+    let other = UdpSocket::bind("127.0.0.1", 0)?;
+    assert(other.send_to_host("x".bytes(), "localhost", address.port()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_udp_receive_gives_up_in_time() -> Result<(), io::Error> {
+    let socket = UdpSocket::bind("127.0.0.1", 0)?;
+    socket.set_read_timeout(Some(Duration::from_millis(30)))?;
+    let mut buffer: [u8; 8] = [0; 8];
+    match socket.recv_from(buffer.as_mut_slice()) {
+        Err(e) => assert_eq(format("{}", e), "receiving a message: timed out"),
+        Ok(_) => panic("a message from nowhere"),
+    }
+    Ok(())
+}

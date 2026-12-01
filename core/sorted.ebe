@@ -1,0 +1,500 @@
+//! Maps and sets that keep their keys in order, in a sorted `Vec`: [SortedMap] and
+//! [SortedSet]. Lookups are binary searches and iteration goes from the least key up, with
+//! `range` for the keys between two bounds; inserting in the middle moves what comes after,
+//! so for large maps with no need of order a [Map] is faster.
+
+/// A map that keeps its keys in ascending order by `<`, in sorted vectors: finding a key is
+/// a binary search, and inserting or removing one moves the entries after it. Good for maps
+/// of up to some thousands of entries, for walking them in order, and for ranges of keys.
+pub struct SortedMap<K, V> {
+    keys: Vec<K>,
+    values: Vec<V>,
+}
+
+impl<K, V> SortedMap<K, V> {
+    /// An empty map. It allocates nothing until the first entry is inserted.
+    pub fn new() -> SortedMap<K, V> {
+        SortedMap { keys: Vec::new(), values: Vec::new() }
+    }
+
+    /// A map with room for `capacity` entries before it has to grow.
+    pub fn with_capacity(capacity: usize) -> SortedMap<K, V> {
+        SortedMap { keys: Vec::with_capacity(capacity), values: Vec::with_capacity(capacity) }
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether there are no entries.
+    pub fn is_empty(&self) -> bool {
+        self.keys.len() == 0
+    }
+
+    /// Where `key` is, or where it would go.
+    fn search(&self, key: &K) -> Result<usize, usize> {
+        self.keys.binary_search(key)
+    }
+
+    /// Insert `key` with `value`, giving back the value it had before.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self.search(&key) {
+            Ok(at) => Some(replace(self.values.get_mut(at).unwrap(), value)),
+            Err(at) => {
+                self.keys.insert(at, key);
+                self.values.insert(at, value);
+                None
+            }
+        }
+    }
+
+    /// The value for `key`, or `None` when the key is absent.
+    pub fn get(&self, key: &K) -> Option<&V> {
+        match self.search(key) {
+            Ok(at) => self.values.get(at),
+            Err(_) => None,
+        }
+    }
+
+    /// The value for `key`, to change in place, or `None` when the key is absent.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        match self.search(key) {
+            Ok(at) => self.values.get_mut(at),
+            Err(_) => None,
+        }
+    }
+
+    /// The value of `key`, put in first as what `make` gives when it is not there.
+    pub fn get_or_insert_with(&mut self, key: K, make: || -> V) -> &mut V {
+        let at = match self.search(&key) {
+            Ok(at) => at,
+            Err(at) => {
+                self.keys.insert(at, key);
+                self.values.insert(at, make());
+                at
+            }
+        };
+        self.values.get_mut(at).unwrap()
+    }
+
+    /// Whether the map has an entry for `key`.
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.search(key).is_ok()
+    }
+
+    /// Take `key` out, giving back its value.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        match self.search(key) {
+            Ok(at) => {
+                self.keys.remove(at);
+                Some(self.values.remove(at))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The entry with the least key.
+    pub fn first(&self) -> Option<(&K, &V)> {
+        Some((self.keys.first()?, self.values.first()?))
+    }
+
+    /// The entry with the greatest key.
+    pub fn last(&self) -> Option<(&K, &V)> {
+        Some((self.keys.last()?, self.values.last()?))
+    }
+
+    /// Take out the entry with the least key.
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        Some((self.keys.remove(0), self.values.remove(0)))
+    }
+
+    /// Take out the entry with the greatest key.
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        let key = self.keys.pop()?;
+        Some((key, self.values.pop()?))
+    }
+
+    /// Every key with its value, in order of the keys.
+    pub fn iter(&self) -> SortedIter<K, V> {
+        SortedIter { keys: self.keys.as_slice(), values: self.values.as_slice(), at: 0, end: self.keys.len() }
+    }
+
+    /// The entries whose keys are at least `start` and below `end`, in order.
+    pub fn range(&self, start: &K, end: &K) -> SortedIter<K, V> {
+        let from = place_of(self.keys.as_slice(), start);
+        let to = place_of(self.keys.as_slice(), end);
+        SortedIter { keys: self.keys.as_slice(), values: self.values.as_slice(), at: from, end: if to < from { from } else { to } }
+    }
+
+    /// The keys in order, by reference.
+    pub fn keys(&self) -> SliceIter<K> {
+        self.keys.iter()
+    }
+
+    /// The values in order of their keys, by reference.
+    pub fn values(&self) -> SliceIter<V> {
+        self.values.iter()
+    }
+
+    /// The values in order of their keys, by mutable reference.
+    pub fn values_mut(&mut self) -> SliceIterMut<V> {
+        self.values.iter_mut()
+    }
+
+    /// Remove every entry and keep the allocated storage.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+
+    /// Keep only the entries `keep` says yes to.
+    pub fn retain(&mut self, keep: |&K, &mut V| -> bool) {
+        let keys = replace(&mut self.keys, Vec::new());
+        let values = replace(&mut self.values, Vec::new());
+        let mut values = values.into_iter();
+        for key in keys.into_iter() {
+            let mut value = values.next().unwrap();
+            if keep(&key, &mut value) {
+                self.keys.push(key);
+                self.values.push(value);
+            }
+        }
+    }
+
+    /// Insert every key and value pair of `items`.
+    pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, mut items: I) {
+        while let Some((key, value)) = items.next() {
+            self.insert(key, value);
+        }
+    }
+
+    /// The map given up for its keys and values, in order of the keys.
+    pub fn into_iter(self) -> Zipped<VecIntoIter<K>, VecIntoIter<V>> {
+        let SortedMap { keys, values } = self;
+        keys.into_iter().zip(values.into_iter())
+    }
+
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut i = 0;
+        while i < self.keys.len() {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            debug_into(&self.keys[i], w);
+            w.push_str(": ");
+            debug_into(&self.values[i], w);
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<K, V> Fmt for SortedMap<K, V> {
+    fn fmt(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut i = 0;
+        while i < self.keys.len() {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            fmt_into(&self.keys[i], w);
+            w.push_str(": ");
+            fmt_into(&self.values[i], w);
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<K, V> Default for SortedMap<K, V> {
+    fn default() -> SortedMap<K, V> {
+        SortedMap::new()
+    }
+}
+
+impl<K, V> FromIterator<(K, V)> for SortedMap<K, V> {
+    /// A map of the key and value pairs of `items`; a later pair replaces an earlier one with
+    /// the same key.
+    fn from_iter<I: Iterator<Item = (K, V)>>(items: I) -> SortedMap<K, V> {
+        let mut map = SortedMap::new();
+        map.extend(items);
+        map
+    }
+}
+
+/// The entries of a `SortedMap` in order of their keys. `SortedMap::iter` and `range` make
+/// one.
+pub struct SortedIter<K, V> {
+    keys: [K],
+    values: [V],
+    at: usize,
+    end: usize,
+}
+
+impl<K, V> Iterator for SortedIter<K, V> {
+    type Item = (&K, &V);
+    fn next(&mut self) -> Option<(&K, &V)> {
+        if self.at >= self.end {
+            return None;
+        }
+        let i = self.at;
+        self.at += 1;
+        unchecked { Some((&*self.keys.ptr().add(i), &*self.values.ptr().add(i))) }
+    }
+}
+
+impl<K, V> SortedIter<K, V> {
+    /// The entries from the greatest key down.
+    pub fn rev(self) -> SortedRevIter<K, V> {
+        SortedRevIter { keys: self.keys, values: self.values, start: self.at, end: self.end }
+    }
+}
+
+/// The entries of a `SortedMap` from the greatest key down. `SortedIter::rev` makes one.
+pub struct SortedRevIter<K, V> {
+    keys: [K],
+    values: [V],
+    start: usize,
+    end: usize,
+}
+
+impl<K, V> Iterator for SortedRevIter<K, V> {
+    type Item = (&K, &V);
+    fn next(&mut self) -> Option<(&K, &V)> {
+        if self.end <= self.start {
+            return None;
+        }
+        self.end -= 1;
+        let i = self.end;
+        unchecked { Some((&*self.keys.ptr().add(i), &*self.values.ptr().add(i))) }
+    }
+}
+
+/// A set that keeps its values in ascending order by `<`, in a sorted `Vec`, as `SortedMap`
+/// keeps its keys.
+pub struct SortedSet<T> {
+    items: Vec<T>,
+}
+
+impl<T> SortedSet<T> {
+    /// An empty set. It allocates nothing until the first value is added.
+    pub fn new() -> SortedSet<T> {
+        SortedSet { items: Vec::new() }
+    }
+
+    /// A set with room for `capacity` values before it has to grow.
+    pub fn with_capacity(capacity: usize) -> SortedSet<T> {
+        SortedSet { items: Vec::with_capacity(capacity) }
+    }
+
+    /// The number of values.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether there are no values.
+    pub fn is_empty(&self) -> bool {
+        self.items.len() == 0
+    }
+
+    /// Put `value` in; `false` when it was there already.
+    pub fn insert(&mut self, value: T) -> bool {
+        match self.items.binary_search(&value) {
+            Ok(_) => false,
+            Err(at) => {
+                self.items.insert(at, value);
+                true
+            }
+        }
+    }
+
+    /// Take `value` out; `false` when it was not there.
+    pub fn remove(&mut self, value: &T) -> bool {
+        match self.items.binary_search(value) {
+            Ok(at) => {
+                self.items.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `value` is in the set, found by binary search.
+    pub fn contains(&self, value: &T) -> bool {
+        self.items.binary_search(value).is_ok()
+    }
+
+    /// The least value.
+    pub fn first(&self) -> Option<&T> {
+        self.items.first()
+    }
+
+    /// The greatest value.
+    pub fn last(&self) -> Option<&T> {
+        self.items.last()
+    }
+
+    /// Take out the least value.
+    pub fn pop_first(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            return None;
+        }
+        Some(self.items.remove(0))
+    }
+
+    /// Take out the greatest value.
+    pub fn pop_last(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+
+    /// The values in order, by reference.
+    pub fn iter(&self) -> SliceIter<T> {
+        self.items.iter()
+    }
+
+    /// The values that are at least `start` and below `end`, in order.
+    pub fn range(&self, start: &T, end: &T) -> SliceIter<T> {
+        let from = place_of(self.items.as_slice(), start);
+        let to = place_of(self.items.as_slice(), end);
+        self.items.as_slice()[from..if to < from { from } else { to }].iter()
+    }
+
+    /// The set given up for its values, in order.
+    pub fn into_vec(self) -> Vec<T> {
+        let SortedSet { items } = self;
+        items
+    }
+
+    /// Remove every value and keep the allocated storage.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Keep only the values `keep` says yes to.
+    pub fn retain(&mut self, keep: |&T| -> bool) {
+        self.items.retain(keep);
+    }
+
+    /// Put in every value of `items`.
+    pub fn extend<I: Iterator<Item = T>>(&mut self, mut items: I) {
+        while let Some(value) = items.next() {
+            self.insert(value);
+        }
+    }
+
+    /// The values in either set, as copies.
+    pub fn union(&self, other: &SortedSet<T>) -> SortedSet<T> {
+        self.merge(other, true, true, true)
+    }
+
+    /// The values in both sets, as copies.
+    pub fn intersection(&self, other: &SortedSet<T>) -> SortedSet<T> {
+        self.merge(other, false, true, false)
+    }
+
+    /// The values in this set and not in `other`, as copies.
+    pub fn difference(&self, other: &SortedSet<T>) -> SortedSet<T> {
+        self.merge(other, true, false, false)
+    }
+
+    /// Whether every value of this set is in `other`.
+    pub fn is_subset(&self, other: &SortedSet<T>) -> bool {
+        self.difference(other).is_empty()
+    }
+
+    /// Walk both sets in step, keeping the values only in this one, in both, and only in
+    /// `other`, as the three flags say.
+    fn merge(&self, other: &SortedSet<T>, only_here: bool, both: bool, only_there: bool) -> SortedSet<T> {
+        let a = self.items.as_slice();
+        let b = other.items.as_slice();
+        let mut out = Vec::new();
+        let mut i = 0;
+        let mut j = 0;
+        while i < a.len() || j < b.len() {
+            if j == b.len() || (i < a.len() && a[i] < b[j]) {
+                if only_here {
+                    out.push(a[i].clone());
+                }
+                i += 1;
+            } else if i == a.len() || b[j] < a[i] {
+                if only_there {
+                    out.push(b[j].clone());
+                }
+                j += 1;
+            } else {
+                if both {
+                    out.push(a[i].clone());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        SortedSet { items: out }
+    }
+
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut i = 0;
+        while i < self.items.len() {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            debug_into(&self.items[i], w);
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<T> Fmt for SortedSet<T> {
+    fn fmt(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut i = 0;
+        while i < self.items.len() {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            fmt_into(&self.items[i], w);
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<T> AsSlice for SortedSet<T> {
+    type Item = T;
+    /// The values in order, as a view: a `SortedSet` can be indexed and looped over, and has
+    /// the methods of `[T]` its own do not cover.
+    fn as_slice(&self) -> [T] {
+        self.items.as_slice()
+    }
+}
+
+impl<T> Default for SortedSet<T> {
+    fn default() -> SortedSet<T> {
+        SortedSet::new()
+    }
+}
+
+impl<T> FromIterator<T> for SortedSet<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> SortedSet<T> {
+        let mut set = SortedSet::new();
+        set.extend(items);
+        set
+    }
+}
+
+/// Where `value` is in the sorted view `items`, or where it would go.
+fn place_of<T>(items: [T], value: &T) -> usize {
+    match items.binary_search(value) {
+        Ok(at) => at,
+        Err(at) => at,
+    }
+}

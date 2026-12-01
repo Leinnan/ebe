@@ -1,0 +1,186 @@
+//! Environment reads used to validate cached semantic analysis and object code.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::scope::{HeadKey, ImplId};
+use crate::{DefId, Env, FileId};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum Read {
+    FilePackage(FileId),
+    Definitions(FileId),
+    Import(FileId, String),
+    Type(String, String),
+    Value(String, String),
+    PackageExists(String),
+    ScopeExists(String),
+    Scope(String),
+    Scopes,
+    Interface(String),
+    Adt(DefId),
+    Function(DefId),
+    Constant(DefId),
+    Static(DefId),
+    Method(DefId, String),
+    PrimitiveMethod(String, String),
+    Trait(DefId),
+    Impl(ImplId),
+    /// The impls of a trait for types with one head, as code of one owner sees them.
+    Impls(DefId, HeadKey, String),
+    /// The impls a file writes.
+    FileImpls(FileId),
+    /// The traits a file can call the methods of that declare a method of this name.
+    MethodTraits(FileId, String),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum Interface {
+    File(FileId),
+    Package(String),
+}
+
+impl Read {
+    /// These results are covered by an interface hash. Imports and declaration spans
+    /// carry file metadata, so they always need a separate check on a changed snapshot.
+    fn interface(&self) -> Option<Interface> {
+        match self {
+            Self::Type(pkg, _)
+            | Self::Value(pkg, _)
+            | Self::ScopeExists(pkg)
+            | Self::Interface(pkg) => Some(Interface::Package(pkg.clone())),
+            Self::Adt(id)
+            | Self::Function(id)
+            | Self::Constant(id)
+            | Self::Static(id)
+            | Self::Method(id, _)
+            | Self::Trait(id) => Some(Interface::File(id.file)),
+            Self::Impl(id) => Some(Interface::File(id.file)),
+            Self::FileImpls(file) => Some(Interface::File(*file)),
+            Self::PrimitiveMethod(..) => Some(Interface::Package(crate::scope::CORE.to_string())),
+            Self::FilePackage(_)
+            | Self::Definitions(_)
+            | Self::Import(..)
+            | Self::PackageExists(_)
+            | Self::Scope(_)
+            | Self::Scopes
+            | Self::Impls(..)
+            | Self::MethodTraits(..) => None,
+        }
+    }
+}
+
+thread_local! {
+    static READS: RefCell<Option<HashSet<Read>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn read(key: impl FnOnce() -> Read) {
+    READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads {
+            reads.insert(key());
+        }
+    });
+}
+
+/// A recorded set of queries and the digest of their results, including absent entries.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Dependencies {
+    groups: Vec<Group>,
+    digest: [u8; 32],
+    #[serde(skip)]
+    verified: AtomicU64,
+}
+
+/// Validate a group at once when its package's interface is unchanged. If the interface
+/// changed, compare the specific answers so an unrelated edit can still reuse the result.
+#[derive(Debug, Serialize, Deserialize)]
+struct Group {
+    interface: Option<(Interface, Option<[u8; 32]>)>,
+    reads: Vec<Read>,
+    digest: [u8; 32],
+}
+
+impl Group {
+    fn matches(&self, env: &Env) -> bool {
+        self.interface
+            .as_ref()
+            .is_some_and(|(key, expected)| env.interface(key) == *expected)
+            || Self::evaluate(&self.reads, env) == self.digest
+    }
+
+    fn evaluate(reads: &[Read], env: &Env) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        for read in reads {
+            env.hash_read(read, &mut hash);
+        }
+        *hash.finalize().as_bytes()
+    }
+}
+
+impl Dependencies {
+    /// Record on the calling worker. The guard also clears the recorder during unwinding.
+    pub fn record<T>(env: &Env, work: impl FnOnce() -> T) -> (T, Self) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                READS.take();
+            }
+        }
+
+        READS.with_borrow_mut(|reads| {
+            assert!(reads.is_none(), "nested environment recording");
+            *reads = Some(HashSet::new());
+        });
+        let reset = Reset;
+        let output = work();
+        let reads = READS.take().expect("active recorder");
+        drop(reset);
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for read in reads {
+            grouped.entry(read.interface()).or_default().push(read);
+        }
+        let mut hash = blake3::Hasher::new();
+        let groups = grouped
+            .into_iter()
+            .map(|(interface, mut reads)| {
+                reads.sort_unstable();
+                let digest = Group::evaluate(&reads, env);
+                hash.update(&digest);
+                let interface = interface.map(|key| {
+                    let value = env.interface(&key);
+                    (key, value)
+                });
+                Group {
+                    interface,
+                    reads,
+                    digest,
+                }
+            })
+            .collect();
+        let deps = Self {
+            groups,
+            digest: *hash.finalize().as_bytes(),
+            verified: AtomicU64::new(env.revision()),
+        };
+        (output, deps)
+    }
+
+    pub fn matches(&self, env: &Env) -> bool {
+        let revision = env.revision();
+        if self.verified.load(Ordering::Relaxed) == revision {
+            return true;
+        }
+        if !self.groups.iter().all(|group| group.matches(env)) {
+            return false;
+        }
+        self.verified.store(revision, Ordering::Relaxed);
+        true
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+}

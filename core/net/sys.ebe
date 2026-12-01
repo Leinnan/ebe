@@ -1,0 +1,577 @@
+//! What the sockets of the operating system are made of, below the types of this package,
+//! and [Shutdown], the direction a connection's `shutdown` closes.
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::os::Fd;
+use core::time::Duration;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn socketpair(family: i32, kind: i32, protocol: i32, ends: *i32) -> i32;
+    fn bind(fd: i32, address: *u8, length: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    fn connect(fd: i32, address: *u8, length: u32) -> i32;
+    fn send(fd: i32, bytes: *u8, count: usize, flags: i32) -> isize;
+    fn recv(fd: i32, buffer: *u8, count: usize, flags: i32) -> isize;
+    fn sendto(fd: i32, bytes: *u8, count: usize, flags: i32, address: *u8, length: u32) -> isize;
+    fn recvfrom(fd: i32, buffer: *u8, count: usize, flags: i32, address: *u8, length: *u32) -> isize;
+    fn shutdown(fd: i32, how: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, option: i32, value: *u8, length: u32) -> i32;
+    fn getsockopt(fd: i32, level: i32, option: i32, value: *u8, length: *u32) -> i32;
+    fn getsockname(fd: i32, address: *u8, length: *u32) -> i32;
+    fn getpeername(fd: i32, address: *u8, length: *u32) -> i32;
+}
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn poll(fds: *PollFd, count: u32, timeout: i32) -> i32;
+    fn accept(fd: i32, address: *u8, length: *u32) -> i32;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    fn poll(fds: *PollFd, count: u64, timeout: i32) -> i32;
+    fn accept4(fd: i32, address: *u8, length: *u32, flags: i32) -> i32;
+}
+
+/// Take a connection; Linux makes it not inherited at once, macOS in `prepare`.
+#[cfg(os = "macos")]
+unchecked fn accept_raw(fd: i32, address: *u8, length: *u32) -> i32 {
+    accept(fd, address, length)
+}
+
+#[cfg(os = "linux")]
+unchecked fn accept_raw(fd: i32, address: *u8, length: *u32) -> i32 {
+    accept4(fd, address, length, SOCK_CLOEXEC)
+}
+
+// What the two systems number differently.
+
+#[cfg(os = "macos")]
+const AF_INET6: i32 = 30;
+#[cfg(os = "linux")]
+const AF_INET6: i32 = 10;
+
+#[cfg(os = "macos")]
+const SOL_SOCKET: i32 = 65535;
+#[cfg(os = "linux")]
+const SOL_SOCKET: i32 = 1;
+
+#[cfg(os = "macos")]
+const SO_REUSEADDR: i32 = 4;
+#[cfg(os = "linux")]
+const SO_REUSEADDR: i32 = 2;
+
+#[cfg(os = "macos")]
+const SO_KEEPALIVE: i32 = 8;
+#[cfg(os = "linux")]
+const SO_KEEPALIVE: i32 = 9;
+
+#[cfg(os = "macos")]
+const SO_BROADCAST: i32 = 32;
+#[cfg(os = "linux")]
+const SO_BROADCAST: i32 = 6;
+
+#[cfg(os = "macos")]
+const SO_ERROR: i32 = 4103;
+#[cfg(os = "linux")]
+const SO_ERROR: i32 = 4;
+
+#[cfg(os = "macos")]
+const SO_RCVTIMEO: i32 = 4102;
+#[cfg(os = "linux")]
+const SO_RCVTIMEO: i32 = 20;
+
+#[cfg(os = "macos")]
+const SO_SNDTIMEO: i32 = 4101;
+#[cfg(os = "linux")]
+const SO_SNDTIMEO: i32 = 21;
+
+#[cfg(os = "macos")]
+const IP_TTL: i32 = 4;
+#[cfg(os = "linux")]
+const IP_TTL: i32 = 2;
+
+#[cfg(os = "macos")]
+const IPV6_UNICAST_HOPS: i32 = 4;
+#[cfg(os = "linux")]
+const IPV6_UNICAST_HOPS: i32 = 16;
+
+#[cfg(os = "macos")]
+const IPV6_V6ONLY: i32 = 27;
+#[cfg(os = "linux")]
+const IPV6_V6ONLY: i32 = 26;
+
+#[cfg(os = "macos")]
+const IP_ADD_MEMBERSHIP: i32 = 12;
+#[cfg(os = "linux")]
+const IP_ADD_MEMBERSHIP: i32 = 35;
+
+#[cfg(os = "macos")]
+const IP_DROP_MEMBERSHIP: i32 = 13;
+#[cfg(os = "linux")]
+const IP_DROP_MEMBERSHIP: i32 = 36;
+
+#[cfg(os = "macos")]
+const IP_MULTICAST_LOOP: i32 = 11;
+#[cfg(os = "linux")]
+const IP_MULTICAST_LOOP: i32 = 34;
+
+#[cfg(os = "macos")]
+const IP_MULTICAST_TTL: i32 = 10;
+#[cfg(os = "linux")]
+const IP_MULTICAST_TTL: i32 = 33;
+
+#[cfg(os = "macos")]
+const IPV6_JOIN_GROUP: i32 = 12;
+#[cfg(os = "linux")]
+const IPV6_JOIN_GROUP: i32 = 20;
+
+#[cfg(os = "macos")]
+const IPV6_LEAVE_GROUP: i32 = 13;
+#[cfg(os = "linux")]
+const IPV6_LEAVE_GROUP: i32 = 21;
+
+/// Sockets of ours are not inherited by programs this one starts: Linux says so when the
+/// socket is made.
+#[cfg(os = "macos")]
+const SOCK_CLOEXEC: i32 = 0;
+#[cfg(os = "linux")]
+const SOCK_CLOEXEC: i32 = 524288;
+
+/// A program that writes to a connection the other side has closed is ended by a signal
+/// unless it says otherwise: per socket on macOS, per write on Linux.
+#[cfg(os = "macos")]
+const SO_NOSIGPIPE: i32 = 4130;
+#[cfg(os = "macos")]
+const SEND_FLAGS: i32 = 0;
+#[cfg(os = "linux")]
+const SEND_FLAGS: i32 = 16384;
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const STREAM: i32 = 1;
+const DATAGRAM: i32 = 2;
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_IPV6: i32 = 41;
+const TCP_NODELAY: i32 = 1;
+const MSG_PEEK: i32 = 2;
+#[cfg(family = "unix")]
+const POLLIN: i16 = 1;
+#[cfg(family = "unix")]
+const POLLOUT: i16 = 4;
+const BACKLOG: i32 = 128;
+
+/// Whether a listener asks to get its port back when started again right away.
+#[cfg(family = "unix")]
+const REUSE_LISTENER_ADDRESS: bool = true;
+
+/// The error code `SO_ERROR` gives, as the rest of `core` numbers them.
+#[cfg(family = "unix")]
+fn pending_error(code: i32) -> i32 {
+    code
+}
+
+/// Own a descriptor the system made for a socket.
+#[cfg(family = "unix")]
+fn socket_fd(raw: i32) -> Fd {
+    Fd::from_raw(raw)
+}
+/// Room for an address of any family: C's `struct sockaddr_storage`.
+const ADDRESS_BYTES: usize = 128;
+
+/// C's `struct pollfd`.
+#[copy]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// C's `struct timeval`.
+#[copy]
+struct TimeVal {
+    seconds: i64,
+    micros: i64,
+}
+
+/// Which direction of a connection `shutdown` closes.
+pub enum Shutdown {
+    /// Nothing more will be read: what arrives is thrown away.
+    Read,
+    /// Nothing more will be written: the other side reads to the end, and can still answer.
+    Write,
+    /// Both directions.
+    Both,
+}
+
+/// An address of the system's own shape, as `bind`, `connect` and `accept` take and give it.
+struct RawAddress {
+    bytes: [u8; 128],
+    length: u32,
+}
+
+impl RawAddress {
+    fn empty() -> RawAddress {
+        RawAddress { bytes: [0; 128], length: ADDRESS_BYTES as u32 }
+    }
+
+    fn ptr(&mut self) -> *u8 {
+        self.bytes.as_mut_slice().ptr()
+    }
+
+    fn family(&self) -> i32 {
+        family_in(self.bytes.as_slice())
+    }
+}
+
+#[cfg(os = "macos")]
+fn family_in(bytes: [u8]) -> i32 {
+    bytes[1] as i32
+}
+
+#[cfg(os = "linux")]
+fn family_in(bytes: [u8]) -> i32 {
+    bytes[0] as i32 | ((bytes[1] as i32) << 8)
+}
+
+/// Put the length (on macOS) and the family at the start of an address.
+#[cfg(os = "macos")]
+fn put_family(bytes: [mut u8], length: u32, family: i32) {
+    bytes[0] = length as u8;
+    bytes[1] = family as u8;
+}
+
+#[cfg(os = "linux")]
+fn put_family(bytes: [mut u8], _length: u32, family: i32) {
+    bytes[0] = family as u8;
+    bytes[1] = (family >> 8) as u8;
+}
+
+/// A socket of this package: the descriptor, and the family of its addresses.
+struct Socket {
+    fd: Fd,
+    family: i32,
+}
+
+impl Socket {
+    fn new(family: i32, kind: i32) -> Result<Socket, Error> {
+        let raw = unchecked { socket(family, kind | SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(Error::last("making a socket"));
+        }
+        Ok(Socket::adopt(raw, family))
+    }
+
+    /// Own a descriptor the system made: `accept` and `socketpair` give them.
+    fn adopt(raw: i32, family: i32) -> Socket {
+        let socket = Socket { fd: socket_fd(raw), family };
+        socket.prepare();
+        socket
+    }
+
+    /// What a new socket of ours is set up with.
+    fn prepare(&self) {
+        prepare_on_macos(self);
+    }
+
+    fn raw(&self) -> i32 {
+        self.fd.raw()
+    }
+
+    /// The error of a read or write that failed with `code`. A socket that waits and has
+    /// a time limit says `EAGAIN` when the time runs out: that is `TimedOut`.
+    fn error(&self, code: i32, detail: str) -> Error {
+        if code == os::EAGAIN && !self.fd.is_nonblocking() {
+            return Error { kind: ErrorKind::TimedOut, code, detail: String::from(detail) };
+        }
+        Error::from_code(code, detail)
+    }
+
+    fn set_int(&self, level: i32, option: i32, value: i32) -> Result<(), Error> {
+        let mut number = value;
+        let status = unchecked { setsockopt(self.raw(), level, option, &mut number as *i32 as *u8, 4) };
+        if status != 0 {
+            return Err(Error::last("setting an option of a socket"));
+        }
+        Ok(())
+    }
+
+    fn get_int(&self, level: i32, option: i32) -> Result<i32, Error> {
+        let mut number: i32 = 0;
+        let mut length: u32 = 4;
+        let status = unchecked { getsockopt(self.raw(), level, option, &mut number as *i32 as *u8, &mut length as *u32) };
+        if status != 0 {
+            return Err(Error::last("reading an option of a socket"));
+        }
+        Ok(number)
+    }
+
+    fn set_flag(&self, level: i32, option: i32, on: bool) -> Result<(), Error> {
+        self.set_int(level, option, if on { 1 } else { 0 })
+    }
+
+    #[cfg(family = "unix")]
+    fn set_timeout(&self, option: i32, limit: Option<Duration>) -> Result<(), Error> {
+        let wait = match limit {
+            Some(d) => {
+                if d.is_zero() {
+                    return Err(Error::new(ErrorKind::InvalidInput, "a time limit of zero"));
+                }
+                d
+            }
+            None => Duration::zero(),
+        };
+        let mut time = TimeVal { seconds: wait.as_secs() as i64, micros: (wait.subsec_nanos() / 1000) as i64 };
+        // a limit below a microsecond would mean none at all
+        if time.seconds == 0 && time.micros == 0 && limit.is_some() {
+            time.micros = 1;
+        }
+        let status = unchecked {
+            setsockopt(self.raw(), SOL_SOCKET, option, &mut time as *TimeVal as *u8, 16)
+        };
+        if status != 0 {
+            return Err(Error::last("setting a time limit"));
+        }
+        Ok(())
+    }
+
+    fn set_timeouts(&self, read: bool, write: bool, limit: Option<Duration>) -> Result<(), Error> {
+        if read {
+            self.set_timeout(SO_RCVTIMEO, limit)?;
+        }
+        if write {
+            self.set_timeout(SO_SNDTIMEO, limit)?;
+        }
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        match self.fd.set_nonblocking(on) {
+            Ok(_) => Ok(()),
+            Err(code) => Err(Error::from_code(code, "")),
+        }
+    }
+
+    fn try_clone(&self) -> Result<Socket, Error> {
+        match self.fd.try_clone() {
+            Ok(fd) => Ok(Socket { fd, family: self.family }),
+            Err(code) => Err(Error::from_code(code, "copying a socket")),
+        }
+    }
+
+    fn bind(&self, address: &mut RawAddress) -> Result<(), Error> {
+        if unchecked { bind(self.raw(), address.ptr(), address.length) } != 0 {
+            return Err(Error::last(""));
+        }
+        Ok(())
+    }
+
+    fn listen(&self) -> Result<(), Error> {
+        if unchecked { listen(self.raw(), BACKLOG) } != 0 {
+            return Err(Error::last("listening"));
+        }
+        Ok(())
+    }
+
+    /// Wait for a connection: the new socket, and the address it comes from.
+    fn accept(&self) -> Result<(Socket, RawAddress), Error> {
+        loop {
+            let mut from = RawAddress::empty();
+            let raw = unchecked { accept_raw(self.raw(), from.ptr(), &mut from.length as *u32) };
+            if raw >= 0 {
+                return Ok((Socket::adopt(raw, self.family), from));
+            }
+            let code = os::errno();
+            // a connection that went away before it was taken is not the listener's failure
+            if code != os::EINTR && code != os::ECONNABORTED {
+                return Err(Error::from_code(code, "accepting a connection"));
+            }
+        }
+    }
+
+    /// Connect, and give up after `limit` when there is one.
+    fn connect(&self, address: &mut RawAddress, limit: Option<Duration>) -> Result<(), Error> {
+        let limit = match limit {
+            None => {
+                loop {
+                    if unchecked { connect(self.raw(), address.ptr(), address.length) } == 0 {
+                        return Ok(());
+                    }
+                    let code = os::errno();
+                    if code != os::EINTR {
+                        return Err(Error::from_code(code, ""));
+                    }
+                }
+            }
+            Some(limit) => limit,
+        };
+        // without waiting: start, and wait for the socket to be writable
+        let was_nonblocking = self.fd.is_nonblocking();
+        self.set_nonblocking(true)?;
+        let started = unchecked { connect(self.raw(), address.ptr(), address.length) } == 0;
+        let result = if started {
+            Ok(())
+        } else {
+            let code = os::errno();
+            if code != os::EINPROGRESS && code != os::EINTR {
+                Err(Error::from_code(code, ""))
+            } else {
+                self.finish_connecting(limit)
+            }
+        };
+        self.set_nonblocking(was_nonblocking)?;
+        result
+    }
+
+    fn finish_connecting(&self, limit: Duration) -> Result<(), Error> {
+        if !wait_for(self.raw(), POLLOUT, Some(limit))? {
+            return Err(Error::new(ErrorKind::TimedOut, ""));
+        }
+        let code = pending_error(self.get_int(SOL_SOCKET, SO_ERROR)?);
+        if code != 0 {
+            return Err(Error::from_code(code, ""));
+        }
+        Ok(())
+    }
+
+    fn take_error(&self) -> Option<Error> {
+        match self.get_int(SOL_SOCKET, SO_ERROR) {
+            Ok(0) => None,
+            Ok(code) => Some(Error::from_code(pending_error(code), "")),
+            Err(e) => Some(e),
+        }
+    }
+
+    fn send(&self, bytes: [u8]) -> Result<usize, i32> {
+        loop {
+            let count = unchecked { send(self.raw(), bytes.ptr(), bytes.len(), SEND_FLAGS) };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let code = os::errno();
+            if code != os::EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    fn recv(&self, buffer: [mut u8], flags: i32) -> Result<usize, i32> {
+        if buffer.len() == 0 {
+            return Ok(0);
+        }
+        loop {
+            let count = unchecked { recv(self.raw(), buffer.ptr(), buffer.len(), flags) };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let code = os::errno();
+            if code != os::EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    fn send_to(&self, bytes: [u8], address: &mut RawAddress) -> Result<usize, i32> {
+        loop {
+            let count = unchecked {
+                sendto(self.raw(), bytes.ptr(), bytes.len(), SEND_FLAGS, address.ptr(), address.length)
+            };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let code = os::errno();
+            if code != os::EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    fn recv_from(&self, buffer: [mut u8]) -> Result<(usize, RawAddress), i32> {
+        loop {
+            let mut from = RawAddress::empty();
+            let count = unchecked {
+                recvfrom(self.raw(), buffer.ptr(), buffer.len(), 0, from.ptr(), &mut from.length as *u32)
+            };
+            if count >= 0 {
+                return Ok((count as usize, from));
+            }
+            let code = os::errno();
+            if code != os::EINTR {
+                return Err(code);
+            }
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> Result<(), Error> {
+        let code = match how {
+            Shutdown::Read => 0,
+            Shutdown::Write => 1,
+            Shutdown::Both => 2,
+        };
+        if unchecked { shutdown(self.raw(), code) } != 0 {
+            return Err(Error::last("shutting down a connection"));
+        }
+        Ok(())
+    }
+
+    fn local(&self) -> Result<RawAddress, Error> {
+        let mut address = RawAddress::empty();
+        if unchecked { getsockname(self.raw(), address.ptr(), &mut address.length as *u32) } != 0 {
+            return Err(Error::last("finding the address of a socket"));
+        }
+        Ok(address)
+    }
+
+    fn peer(&self) -> Result<RawAddress, Error> {
+        let mut address = RawAddress::empty();
+        if unchecked { getpeername(self.raw(), address.ptr(), &mut address.length as *u32) } != 0 {
+            return Err(Error::last("finding the address of the other side"));
+        }
+        Ok(address)
+    }
+}
+
+#[cfg(os = "macos")]
+fn prepare_on_macos(socket: &Socket) {
+    let _ = socket.set_flag(SOL_SOCKET, SO_NOSIGPIPE, true);
+    let _ = socket.fd.set_cloexec(true);
+}
+
+#[cfg(os = "linux")]
+fn prepare_on_macos(_socket: &Socket) {}
+
+/// Wait until `fd` is ready for what `events` says, for `limit` at most. `false` when the
+/// time ran out.
+#[cfg(family = "unix")]
+fn wait_for(fd: i32, events: i16, limit: Option<Duration>) -> Result<bool, Error> {
+    let deadline = match limit {
+        Some(d) => Some(core::time::Instant::now() + d),
+        None => None,
+    };
+    loop {
+        let millis = match deadline {
+            Some(at) => {
+                let left = at.remaining();
+                // round up, so that a wait does not end just before its time
+                let ms = (left.as_nanos() + 999999) / 1000000;
+                if ms > 2147483647 { 2147483647 } else { ms as i32 }
+            }
+            None => -1,
+        };
+        let mut entry = PollFd { fd, events, revents: 0 };
+        let ready = unchecked { poll(&mut entry as *PollFd, 1, millis) };
+        if ready > 0 {
+            return Ok(true);
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        if os::errno() != os::EINTR {
+            return Err(Error::last("waiting on a socket"));
+        }
+    }
+}

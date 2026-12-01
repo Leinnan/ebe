@@ -1,0 +1,74 @@
+// Tests of floats as text.
+
+#[test]
+fn the_fewest_digits_that_read_back() {
+    assert_eq(format("{} {} {} {}", 0.1, 0.1 + 0.2, 1.0 / 3.0, 2.0 / 3.0), "0.1 0.30000000000000004 0.3333333333333333 0.6666666666666666");
+    assert_eq(format("{} {} {} {}", 1.0, 100.0, 1.5, 123456.789), "1.0 100.0 1.5 123456.789");
+    assert_eq(format("{} {} {}", 0.00001, 0.000001, 1.0e15), "0.00001 1e-6 1000000000000000.0");
+    assert_eq(format("{} {} {}", 1.0e16, 1.5e300, 5e-324), "1e16 1.5e300 5e-324");
+    assert_eq(format("{} {} {}", f64::MAX, f64::MIN_POSITIVE, f64::EPSILON), "1.7976931348623157e308 2.2250738585072014e-308 2.220446049250313e-16");
+    assert_eq(format("{} {} {} {}", -2.5, 0.0, -0.0, 0.0 / 0.0), "-2.5 0.0 -0.0 NaN");
+    assert_eq(format("{} {}", f64::INFINITY, f64::NEG_INFINITY), "inf -inf");
+    // every one of these reads back as the number it came from
+    let mut x = 1.0e-10;
+    while x < 1.0e10 {
+        let text = format("{}", x * 1.2345678);
+        assert_eq(text.as_str().parse_float(), Ok(x * 1.2345678));
+        x = x * 7.0;
+    }
+}
+
+#[test]
+fn an_f32_has_digits_of_its_own() {
+    assert_eq(format("{} {} {}", 0.1f32, 1.0f32 / 3.0, 16777216.0f32), "0.1 0.33333334 16777216.0");
+    assert_eq(format("{} {}", f32::MAX, f32::MIN_POSITIVE), "3.4028235e38 1.1754944e-38");
+    assert_eq(format("{:?}", [0.5f32, 2.0]), "[0.5, 2.0]");
+}
+
+#[test]
+fn a_fixed_number_of_decimals() {
+    assert_eq(format("{:.2} {:.0} {:.3}", 3.14159, 2.5, 1.0), "3.14 2 1.000");
+    assert_eq(format("{:.1} {:.1} {:.0} {:.0}", 0.05, 0.25, 0.5, 1.5), "0.1 0.2 0 2");
+    assert_eq(format("{:.20}", 0.1), "0.10000000000000000555");
+    assert_eq(format("{:.2} {:.3}", 1.0e20, -0.0004), "100000000000000000000.00 -0.000");
+    assert_eq(format("{:.2} {:.1}", 9.999, 0.96), "10.00 1.0");
+    assert_eq(format("{:>8.2}|{:<7.1}|{:08.3}", 3.14159, 2.0, -1.5), "    3.14|2.0    |-001.500");
+    assert_eq(format("{:.2}", 1.0f32 / 3.0), "0.33");
+}
+
+#[test]
+fn scientific_notation() {
+    assert_eq(format("{:e} {:e} {:e} {:E}", 1500.0, 0.00025, 1.0, 1.0e100), "1.5e3 2.5e-4 1e0 1E100");
+    assert_eq(format("{:.2e} {:.0e} {:.3E}", 1500.0, 1.5, 123456.0), "1.50e3 2e0 1.235E5");
+    assert_eq(format("{:e} {:.1e} {:e}", 0.0, 0.0, -3.0), "0e0 0.0e0 -3e0");
+    assert_eq(format("{:e} {:e}", 0.1f32, f64::NAN), "1e-1 NaN");
+    assert_eq(format("{:>10e}|", 25.0), "     2.5e1|");
+}
+
+#[test]
+fn ryu_edge_cases_and_round_trip() {
+    assert_eq(format("{} {} {}", 1.0e22, 1.0e23, 5e-324), "1e22 1e23 5e-324");
+    assert_eq(format("{} {}", 2.225073858507201e-308, 2.2250738585072014e-308), "2.225073858507201e-308 2.2250738585072014e-308");
+    assert_eq(format("{} {}", 1.4e-45f32, 1.1754942e-38f32), "1e-45 1.1754942e-38");
+    assert(1.0e-45f32 == 1.4e-45f32);
+    // sweep exponent and mantissa bit patterns across subnormals, powers of two, and normal ranges
+    let mut state: u64 = 0x9E3779B97F4A7C15;
+    let mut i: usize = 0;
+    while i < 1000 {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let exp = (state % 2047) << 52;
+        let mant = (state >> 12) & 0xFFFFFFFFFFFFF;
+        let bits = if exp == 0 && mant == 0 { 1 } else { exp | mant };
+        let v = unchecked { (&bits as *u64 as *f64).read() };
+        let text = format("{}", v);
+        assert_eq(text.as_str().parse_float(), Ok(v));
+        let exp32 = ((state >> 3) % 255) as u32 << 23;
+        let mant32 = ((state >> 20) as u32) & 0x7FFFFF;
+        let bits32 = if exp32 == 0 && mant32 == 0 { 1 } else { exp32 | mant32 };
+        let v32 = unchecked { (&bits32 as *u32 as *f32).read() };
+        let text32 = format("{}", v32);
+        let parsed = text32.as_str().parse_float().unwrap();
+        assert(parsed as f32 == v32);
+        i += 1;
+    }
+}

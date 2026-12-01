@@ -1,0 +1,262 @@
+//! `#[reflect]` and `type_info`: what the description of a type says.
+
+use core::reflect::TypeInfo;
+use reflection::shapes;
+use reflection::shapes::Circle;
+
+/// A point on the plane.
+/// It has two lines of comment.
+#[reflect]
+struct Point {
+    /// Across.
+    x: f64,
+    #[range(min = 0, max = 10, wrap)]
+    #[label("up")]
+    pub y: i32,
+    tag: u8,
+}
+
+#[test]
+fn a_struct_is_described_field_by_field() {
+    let info = type_info::<Point>();
+    assert_eq(format("{} {} {} size={} align={}", info.name, info.path, info.kind, info.size, info.align), "Point reflection::Point Struct size=16 align=8");
+    assert_eq(info.doc, "A point on the plane.\nIt has two lines of comment.");
+    let mut fields = String::new();
+    for f in info.fields {
+        format_into(&mut fields, "{}: {} at {} pub={} doc=[{}]\n", f.name, f.ty.name, f.offset, f.is_pub, f.doc);
+        for a in f.attrs {
+            format_into(&mut fields, "  #{}", a.name);
+            for arg in a.args {
+                format_into(&mut fields, " <{}|{}>", arg.key, arg.value);
+            }
+            fields.push_str("\n");
+        }
+    }
+    let expected = [
+        "x: f64 at 0 pub=false doc=[Across.]",
+        "y: i32 at 8 pub=true doc=[]",
+        "  #range <min|0> <max|10> <wrap|>",
+        "  #label <|up>",
+        "tag: u8 at 12 pub=false doc=[]",
+        "",
+    ];
+    assert_eq(fields, "\n".join(expected.as_slice()));
+    assert_eq(info.variants.len(), 0);
+    assert_eq(info.args.len(), 0);
+
+    // what the description says is what the compiler does
+    let p = Point { x: 1.0, y: 2, tag: 3 };
+    let base = unchecked { (&p as *Point) as usize };
+    let at_y = unchecked { (&p.y as *i32) as usize };
+    let at_tag = unchecked { (&p.tag as *u8) as usize };
+    assert_eq(at_y - base, info.fields[1].offset);
+    assert_eq(at_tag - base, info.fields[2].offset);
+    assert_eq(info.size, size_of::<Point>());
+    assert_eq(info.align, align_of::<Point>());
+    assert_eq(p.x, 1.0);
+}
+
+#[reflect]
+enum Shape {
+    /// Nothing at all.
+    #[label("none")]
+    Empty,
+    Circle(f64),
+    Rect { w: f32, #[unit("px")] h: u8 },
+    Pair(u8, i64),
+}
+
+#[reflect]
+enum Level {
+    Low = 10,
+    Mid,
+    High = 40,
+}
+
+#[test]
+fn an_enum_is_described_variant_by_variant() {
+    let info = type_info::<Shape>();
+    assert_eq(format("{} {} size={} align={}", info.name, info.kind, info.size, info.align), "Shape Enum size=16 align=8");
+    let mut variants = String::new();
+    for v in info.variants {
+        format_into(&mut variants, "{} {} doc=[{}] attrs={}:", v.name, v.kind, v.doc, v.attrs.len());
+        for f in v.fields {
+            format_into(&mut variants, " {}: {} at {} attrs={}", f.name, f.ty.name, f.offset, f.attrs.len());
+        }
+        variants.push_str("\n");
+    }
+    let expected = [
+        "Empty Unit doc=[Nothing at all.] attrs=1:",
+        "Circle Tuple doc=[] attrs=0: 0: f64 at 8 attrs=0",
+        "Rect Record doc=[] attrs=0: w: f32 at 4 attrs=0 h: u8 at 8 attrs=1",
+        "Pair Tuple doc=[] attrs=0: 0: u8 at 4 attrs=0 1: i64 at 8 attrs=0",
+        "",
+    ];
+    assert_eq(variants, "\n".join(expected.as_slice()));
+    let mut levels = String::new();
+    for v in type_info::<Level>().variants {
+        format_into(&mut levels, "{}={} ", v.name, v.value);
+    }
+    assert_eq(levels, "Low=10 Mid=11 High=40 ");
+
+    // the value starts with the position of its variant
+    let shapes = [Shape::Empty, Shape::Circle(1.5), Shape::Rect { w: 1.0, h: 2 }, Shape::Pair(7, 8)];
+    let mut tags = String::new();
+    for s in &shapes {
+        let tag = unchecked { *(s as *Shape as *u32) };
+        format_into(&mut tags, "{} ", info.variants[tag as usize].name);
+    }
+    assert_eq(tags, "Empty Circle Rect Pair ");
+    let pair = info.variants[3];
+    let second = unchecked { *((&shapes[3] as *Shape as *u8).add(pair.fields[1].offset) as *i64) };
+    assert_eq(second, 8);
+    assert_eq(info.size, size_of::<Shape>());
+}
+
+#[reflect]
+struct Unit;
+
+#[reflect]
+struct Everything {
+    a: bool, b: i16, c: u64, d: f32, e: char, f: str, g: (),
+    h: Unit, i: (i32, String), j: Option<u8>, k: Result<i32, String>,
+    l: String, m: Vec<i32>, n: Map<String, Vec<bool>>,
+    o: [u16; 3], p: [u8], q: &i32, r: *Unit, s: fn(i32) -> i32, t: |i32| -> bool,
+    u: [mut i64], v: &mut f64,
+}
+
+fn summary(info: &TypeInfo) -> String {
+    let mut out = format("{} [{}] {} size={} len={} fields={} variants={} args=", info.name, info.path, info.kind,
+        info.size, info.len, info.fields.len(), info.variants.len());
+    for arg in info.args {
+        format_into(&mut out, "{},", arg.name);
+    }
+    out
+}
+
+#[test]
+fn every_kind_of_type_has_a_description() {
+    let all = type_info::<Everything>();
+    let mut summaries: Vec<String> = Vec::new();
+    for f in all.fields {
+        summaries.push(summary(f.ty));
+    }
+    let expected = [
+        "bool [bool] Bool size=1 len=0 fields=0 variants=0 args=",
+        "i16 [i16] Int size=2 len=0 fields=0 variants=0 args=",
+        "u64 [u64] Uint size=8 len=0 fields=0 variants=0 args=",
+        "f32 [f32] Float size=4 len=0 fields=0 variants=0 args=",
+        "char [char] Char size=4 len=0 fields=0 variants=0 args=",
+        "str [str] Str size=16 len=0 fields=0 variants=0 args=",
+        "() [()] Unit size=0 len=0 fields=0 variants=0 args=",
+        "Unit [reflection::Unit] Struct size=0 len=0 fields=0 variants=0 args=",
+        "(i32, String) [(i32, String)] Tuple size=32 len=0 fields=2 variants=0 args=i32,String,",
+        "Option<u8> [Option<u8>] Option size=8 len=0 fields=0 variants=2 args=u8,",
+        "Result<i32, String> [Result<i32, String>] Enum size=32 len=0 fields=0 variants=2 args=i32,String,",
+        "String [String] String size=24 len=0 fields=0 variants=0 args=",
+        "Vec<i32> [Vec<i32>] List size=24 len=0 fields=0 variants=0 args=i32,",
+        "Map<String, Vec<bool>> [Map<String, Vec<bool>>] Map size=56 len=0 fields=0 variants=0 args=String,Vec<bool>,",
+        "[u16; 3] [[u16; 3]] Array size=6 len=3 fields=0 variants=0 args=u16,",
+        "[u8] [[u8]] Slice size=16 len=0 fields=0 variants=0 args=u8,",
+        "&i32 [&i32] Ref size=8 len=0 fields=0 variants=0 args=i32,",
+        "*Unit [*reflection::Unit] Pointer size=8 len=0 fields=0 variants=0 args=",
+        "fn(i32) -> i32 [fn(i32) -> i32] Opaque size=8 len=0 fields=0 variants=0 args=",
+        "|i32| -> bool [|i32| -> bool] Opaque size=24 len=0 fields=0 variants=0 args=",
+        "[mut i64] [[mut i64]] Slice size=16 len=0 fields=0 variants=0 args=i64,",
+        "&mut f64 [&mut f64] Ref size=8 len=0 fields=0 variants=0 args=f64,",
+    ];
+    assert_eq(summaries.len(), expected.len());
+    for i in 0..expected.len() {
+        assert_eq(summaries[i], expected[i]);
+    }
+    let pair = all.fields[8].ty;
+    assert_eq(pair.fields[0].name, "_0");
+    assert_eq(pair.fields[1].name, "_1");
+    assert_eq(pair.fields[1].offset, 8);
+    let option = all.fields[9].ty;
+    assert_eq(option.variants[0].name, "Some");
+    assert_eq(option.variants[1].name, "None");
+    assert_eq(option.variants[0].fields[0].ty.name, "u8");
+    assert_eq(type_info::<Unit>().fields.len(), 0);
+}
+
+#[reflect]
+struct Wrapper<T> {
+    value: T,
+}
+
+#[reflect]
+struct Node {
+    name: String,
+    kids: Vec<Node>,
+    parent: *Node,
+    best: Option<&Node>,
+}
+
+fn info_of<T>() -> &TypeInfo {
+    type_info::<T>()
+}
+
+fn of_value<T>(_value: &T) -> &TypeInfo {
+    type_info::<T>()
+}
+
+#[test]
+fn every_type_has_exactly_one_description() {
+    // the same type, however it is reached
+    let direct = type_info::<Circle>();
+    assert(direct.is(shapes::circle_info()));
+    assert(direct.is(info_of::<Circle>()));
+    assert(direct.is(of_value(&Circle { r: 1.0 })));
+    assert(direct.is(type_info::<Wrapper<Circle>>().fields[0].ty));
+    assert(direct.is(type_info::<Vec<Circle>>().args[0]));
+
+    // different types
+    let ints = type_info::<Wrapper<i32>>();
+    let texts = type_info::<Wrapper<String>>();
+    assert(!ints.is(texts));
+    assert_eq(ints.name, "Wrapper<i32>");
+    assert_eq(texts.name, "Wrapper<String>");
+    assert(ints.id != texts.id);
+    assert(!type_info::<&i32>().is(type_info::<&mut i32>()));
+
+    // a type that holds itself
+    let node = type_info::<Node>();
+    assert(node.fields[1].ty.args[0].is(node));
+    assert(node.fields[3].ty.args[0].args[0].is(node));
+
+    // named by package, and numbered the same way in every build
+    assert_eq(direct.name, "Circle");
+    assert_eq(direct.path, "reflection::shapes::Circle");
+    assert_eq(type_info::<Vec<Circle>>().path, "Vec<reflection::shapes::Circle>");
+    assert_eq(direct.id, 11554407626907560462);
+    assert_eq(type_info::<i32>().id, 3094732814638223685);
+}
+
+/// A point.
+#[reflect]
+#[about("a place", short)]
+#[version("1.2")]
+#[copy]
+struct Place {
+    x: i32,
+}
+
+#[reflect]
+#[label("choice")]
+enum Choice {
+    A,
+}
+
+#[test]
+fn a_reflected_type_keeps_its_own_attributes() {
+    let info = type_info::<Place>();
+    assert_eq(info.attrs.len(), 2);
+    assert_eq(info.doc, "A point.");
+    assert_eq(info.attr("about").unwrap().get(""), Some("a place"));
+    assert(info.attr("about").unwrap().has("short"));
+    assert_eq(info.attr("version").unwrap().get(""), Some("1.2"));
+    assert(info.attr("copy").is_none());
+    assert_eq(type_info::<Choice>().attr("label").unwrap().get(""), Some("choice"));
+    assert_eq(Place { x: 1 }.x, 1);
+}

@@ -1,0 +1,253 @@
+//! Debug drawing: [World::draw] hands what is in the world to a [DebugDraw] as lines,
+//! spheres, capsules, boxes and text, in colors that say what state each part is in.
+//! `box3d_raylib` draws them with raylib.
+
+use box3d::sys;
+
+/// What draws the world for [World::draw]. Every method does nothing unless implemented;
+/// colors are `0xRRGGBB`.
+pub trait DebugDraw {
+    /// A line segment.
+    fn segment(&mut self, _p1: Vec3, _p2: Vec3, _color: u32) {}
+
+    /// The axes of a transform.
+    fn transform(&mut self, _transform: Transform) {}
+
+    /// A point of `size` pixels.
+    fn point(&mut self, _p: Vec3, _size: f32, _color: u32) {}
+
+    /// A solid sphere, `alpha` opaque.
+    fn sphere(&mut self, _center: Vec3, _radius: f32, _color: u32, _alpha: f32) {}
+
+    /// A solid capsule, `alpha` opaque.
+    fn capsule(&mut self, _p1: Vec3, _p2: Vec3, _radius: f32, _color: u32, _alpha: f32) {}
+
+    /// A box's outline.
+    fn bounds(&mut self, _aabb: AABB, _color: u32) {}
+
+    /// A solid box of half-size `extents`, placed by `transform`.
+    fn cuboid(&mut self, _extents: Vec3, _transform: Transform, _color: u32) {}
+
+    /// Text at a point.
+    fn text(&mut self, _p: Vec3, _text: str, _color: u32) {}
+
+    /// A shape, its body at `transform`. Spheres and capsules are drawn with [DebugDraw::sphere]
+    /// and [DebugDraw::capsule], hulls as their edges and other shapes as their bounding boxes;
+    /// implement this to draw them otherwise.
+    fn shape(&mut self, shape: Shape, transform: Transform, color: u32) {
+        draw_shape(self, shape, transform, color);
+    }
+}
+
+/// [DebugDraw::shape]'s way of drawing a shape.
+pub fn draw_shape<D: DebugDraw + ?Sized>(draw: &mut D, shape: Shape, transform: Transform, color: u32) {
+    let kind = shape.shape_type();
+    if kind == SPHERE_SHAPE {
+        let s = shape.sphere();
+        draw.sphere(transform.apply(s.center), s.radius, color, 1.0);
+    } else if kind == CAPSULE_SHAPE {
+        let c = shape.capsule();
+        draw.capsule(transform.apply(c.center1), transform.apply(c.center2), c.radius, color, 1.0);
+    } else if kind == HULL_SHAPE {
+        unchecked {
+            let hull = sys::b3Shape_GetHull(shape.id);
+            let points = sys::b3GetHullPoints(hull);
+            let edges = sys::b3GetHullEdges(hull);
+            let count = (*hull).edgeCount;
+            let mut i = 0;
+            while i < count {
+                let edge = edges.add(i as usize).read();
+                // each edge is two half-edges: draw it once
+                if (edge.twin as i32) > i {
+                    let twin = edges.add(edge.twin as usize).read();
+                    let a = Vec3::from_c(points.add(edge.origin as usize).read());
+                    let b = Vec3::from_c(points.add(twin.origin as usize).read());
+                    draw.segment(transform.apply(a), transform.apply(b), color);
+                }
+                i += 1;
+            }
+        }
+    } else {
+        draw.bounds(shape.aabb(), color);
+    }
+}
+
+/// What [World::draw] draws.
+pub struct DrawOptions {
+    /// Only what is inside this box is drawn.
+    pub bounds: AABB,
+    /// Shapes.
+    pub shapes: bool,
+    /// Joints.
+    pub joints: bool,
+    /// More of each joint: limits, frames.
+    pub joint_extras: bool,
+    /// Shapes' bounding boxes.
+    pub shape_bounds: bool,
+    /// Bodies' centers of mass.
+    pub mass: bool,
+    /// Bodies' names.
+    pub body_names: bool,
+    /// Contact points.
+    pub contacts: bool,
+    /// Contact normals.
+    pub contact_normals: bool,
+    /// Contact forces, scaled by `force_scale`.
+    pub contact_forces: bool,
+    /// The bodies of each island in its own color.
+    pub islands: bool,
+    /// How long a force is drawn: length units per newton.
+    pub force_scale: f32,
+    /// How large joints are drawn.
+    pub joint_scale: f32,
+    /// Only bodies whose shapes are in one of these categories.
+    pub mask_bits: u64,
+}
+
+impl DrawOptions {
+    /// Shapes and joints, everywhere.
+    pub fn new() -> DrawOptions {
+        let huge = 1.0e9;
+        DrawOptions {
+            bounds: AABB::new(Vec3::splat(-huge), Vec3::splat(huge)),
+            shapes: true,
+            joints: true,
+            joint_extras: false,
+            shape_bounds: false,
+            mass: false,
+            body_names: false,
+            contacts: false,
+            contact_normals: false,
+            contact_forces: false,
+            islands: false,
+            force_scale: 1.0,
+            joint_scale: 1.0,
+            mask_bits: 0xFFFFFFFFFFFFFFFF,
+        }
+    }
+}
+
+/// The drawing target behind Box3D's context pointer: a pointer to this is what the
+/// callbacks are handed.
+struct Target {
+    draw: &mut dyn DebugDraw,
+}
+
+unchecked fn target(context: *u8) -> &mut dyn DebugDraw {
+    (*(context as *Target)).draw
+}
+
+fn hex(color: i32) -> u32 {
+    color as u32
+}
+
+fn draw_shape_fcn(user_shape: *u8, transform: sys::b3Transform, color: i32, context: *u8) {
+    unchecked {
+        let id = (user_shape as *sys::b3ShapeId).read();
+        target(context).shape(Shape { id }, Transform::from_c(transform), hex(color));
+    }
+}
+
+fn draw_segment_fcn(p1: sys::b3Vec3, p2: sys::b3Vec3, color: i32, context: *u8) {
+    unchecked {
+        target(context).segment(Vec3::from_c(p1), Vec3::from_c(p2), hex(color));
+    }
+}
+
+fn draw_transform_fcn(transform: sys::b3Transform, context: *u8) {
+    unchecked {
+        target(context).transform(Transform::from_c(transform));
+    }
+}
+
+fn draw_point_fcn(p: sys::b3Vec3, size: f32, color: i32, context: *u8) {
+    unchecked {
+        target(context).point(Vec3::from_c(p), size, hex(color));
+    }
+}
+
+fn draw_sphere_fcn(p: sys::b3Vec3, radius: f32, color: i32, alpha: f32, context: *u8) {
+    unchecked {
+        target(context).sphere(Vec3::from_c(p), radius, hex(color), alpha);
+    }
+}
+
+fn draw_capsule_fcn(p1: sys::b3Vec3, p2: sys::b3Vec3, radius: f32, color: i32, alpha: f32, context: *u8) {
+    unchecked {
+        target(context).capsule(Vec3::from_c(p1), Vec3::from_c(p2), radius, hex(color), alpha);
+    }
+}
+
+fn draw_bounds_fcn(aabb: sys::b3AABB, color: i32, context: *u8) {
+    unchecked {
+        target(context).bounds(AABB::from_c(aabb), hex(color));
+    }
+}
+
+fn draw_box_fcn(extents: sys::b3Vec3, transform: sys::b3Transform, color: i32, context: *u8) {
+    unchecked {
+        target(context).cuboid(Vec3::from_c(extents), Transform::from_c(transform), hex(color));
+    }
+}
+
+fn draw_string_fcn(p: sys::b3Vec3, text: *u8, color: i32, context: *u8) {
+    let text = from_c_str(text);
+    unchecked {
+        target(context).text(Vec3::from_c(p), text.as_str(), hex(color));
+    }
+}
+
+/// Box3D's `createDebugShape`: what a shape is drawn by is its id.
+fn create_debug_shape(shape: *sys::b3DebugShape, _context: *u8) -> *u8 {
+    unchecked {
+        let held = core::alloc::<sys::b3ShapeId>(1);
+        held.write((*shape).shapeId);
+        held as *u8
+    }
+}
+
+/// Box3D's `destroyDebugShape`.
+fn destroy_debug_shape(user_shape: *u8, _context: *u8) {
+    unchecked {
+        core::dealloc(user_shape as *sys::b3ShapeId);
+    }
+}
+
+impl World {
+    /// Draw the world with `draw`, as `options` says.
+    pub fn draw(self, draw: &mut dyn DebugDraw, options: &DrawOptions) {
+        let mut target = Target { draw };
+        let c = sys::b3DebugDraw {
+            DrawShapeFcn: draw_shape_fcn,
+            DrawSegmentFcn: draw_segment_fcn,
+            DrawTransformFcn: draw_transform_fcn,
+            DrawPointFcn: draw_point_fcn,
+            DrawSphereFcn: draw_sphere_fcn,
+            DrawCapsuleFcn: draw_capsule_fcn,
+            DrawBoundsFcn: draw_bounds_fcn,
+            DrawBoxFcn: draw_box_fcn,
+            DrawStringFcn: draw_string_fcn,
+            drawingBounds: options.bounds.to_c(),
+            forceScale: options.force_scale,
+            jointScale: options.joint_scale,
+            drawShapes: options.shapes,
+            drawJoints: options.joints,
+            drawJointExtras: options.joint_extras,
+            drawBounds: options.shape_bounds,
+            drawMass: options.mass,
+            drawSleep: false,
+            drawBodyNames: options.body_names,
+            drawContacts: options.contacts,
+            drawAnchorA: false,
+            drawGraphColors: false,
+            drawContactFeatures: false,
+            drawContactNormals: options.contact_normals,
+            drawContactForces: options.contact_forces,
+            drawIslands: options.islands,
+            context: &mut target as *Target as *u8,
+        };
+        unchecked {
+            sys::b3World_Draw(self.id, &c as *sys::b3DebugDraw, options.mask_bits);
+        }
+    }
+}

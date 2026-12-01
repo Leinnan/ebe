@@ -1,0 +1,79 @@
+// Tests of environment variables, the directories of the user and the program, and the
+// working directory. Each test runs in a process of its own, so what one changes the others
+// do not see.
+
+use core::io::Error;
+use core::path::Path;
+
+#[test]
+fn variables_are_set_and_removed() -> Result<(), Error> {
+    assert(!has_var("EBE_NOT_SET_ANYWHERE"));
+    assert_eq(var("EBE_NOT_SET_ANYWHERE"), None);
+    unchecked {
+        set_var("EBE_SET", "yes")?;
+    }
+    assert_eq(var("EBE_SET"), Some(String::from("yes")));
+    assert(has_var("EBE_SET"));
+    let all = vars();
+    let mut found = false;
+    for (name, value) in &all {
+        if name.as_str() == "EBE_SET" {
+            found = value.as_str() == "yes";
+        }
+    }
+    assert(found, "`vars` has no EBE_SET=yes");
+    unchecked {
+        remove_var("EBE_SET")?;
+    }
+    assert_eq(var("EBE_SET"), None);
+    assert(unchecked { set_var("A=B", "x") }.is_err());
+    Ok(())
+}
+
+#[test]
+fn home_and_the_directories_under_it() -> Result<(), Error> {
+    let home = home_dir().unwrap();
+    assert(home.is_absolute());
+    unchecked {
+        remove_var("HOME")?;
+    }
+    // found in the user database without the variable
+    assert(home_dir().unwrap() == home);
+    assert(username().is_some());
+    assert(config_dir().unwrap().starts_with(home.as_path()));
+    assert(cache_dir().unwrap().starts_with(home.as_path()));
+    assert(data_dir().unwrap().starts_with(home.as_path()));
+    Ok(())
+}
+
+#[test]
+fn the_program_and_the_machine() -> Result<(), Error> {
+    let exe = current_exe()?;
+    assert(exe.is_absolute());
+    assert(exe.file_name().is_some());
+    assert(hostname()?.len() > 0);
+    Ok(())
+}
+
+/// The directory `/` names.
+#[cfg(family = "unix")]
+fn root_of(_dir: Path) -> String {
+    String::from("/")
+}
+
+/// The directory `/` names: on Windows, the root of the drive the program runs on.
+#[cfg(os = "windows")]
+fn root_of(dir: Path) -> String {
+    format("{}\\", dir.as_str()[..2])
+}
+
+#[test]
+fn changing_the_working_directory() -> Result<(), Error> {
+    let before = current_dir()?;
+    set_current_dir("/")?;
+    assert_eq(format("{}", current_dir()?), root_of(before.as_path()).as_str());
+    set_current_dir(before.as_path())?;
+    assert(current_dir()? == before);
+    assert_eq(format("{}", set_current_dir("/no/such/dir").err().unwrap()), "/no/such/dir: not found");
+    Ok(())
+}

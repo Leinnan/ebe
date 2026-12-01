@@ -1,0 +1,64 @@
+//! docs/language/, "Reflection" and "Values through their descriptions".
+
+use core::reflect;
+use core::reflect::{Builder, Value};
+
+/// A player in the game.
+#[reflect]
+struct Player {
+    /// Shown on the scoreboard.
+    name: String,
+    #[range(min = 0, max = 100)]
+    hp: i32,
+}
+
+fn type_name_of<T>(_value: &T) -> str {
+    type_info::<T>().name
+}
+
+#[test]
+fn documented_reflection() {
+    let info = type_info::<Player>();
+    assert_eq(format("{} is {} bytes: {}", info.name, info.size, info.doc), "Player is 32 bytes: A player in the game.");
+    let mut fields = String::new();
+    for f in info.fields {
+        format_into(&mut fields, "  {}: {} at {}\n", f.name, f.ty.name, f.offset);
+    }
+    assert_eq(fields, "  name: String at 0\n  hp: i32 at 24\n");
+    let range = info.fields[1].attr("range").unwrap();
+    assert_eq(range.get("max").unwrap(), "100");
+
+    assert_eq(format("{} {} {}", info.kind, info.path, info.fields[0].doc), "Struct documented::Player Shown on the scoreboard.");
+    assert(info.is(type_info::<Player>()));
+    assert(!(info == type_info::<i32>()));
+    assert_eq(type_name_of(&1.5), "f64");
+    assert(type_info::<Vec<Player>>().args[0] == info);
+    assert(range.has("min") && !range.has("step"));
+}
+
+#[test]
+fn documented_values_through_their_descriptions() {
+    let mut p = Player { name: String::from("Ada"), hp: 7 };
+
+    let r = reflect::of(&p);
+    assert_eq(r.field("hp").unwrap().as_i64().unwrap(), 7);
+
+    let m = reflect::of_mut(&mut p);
+    m.field("hp").unwrap().set_i64(8).unwrap();
+    m.field("name").unwrap().set_str("Grace").unwrap();
+
+    let info = type_info::<Player>();
+    let mut built = Builder::new(info).unwrap();
+    built.set_named("hp", Value::of(9)).unwrap();
+    built.set_named("name", Value::of(String::from("Edsger"))).unwrap();
+    let q = built.finish().unwrap().take::<Player>().ok().unwrap();
+    assert_eq(format("{}", p), "Player { name: Grace, hp: 8 }");
+    assert_eq(format("{}", q), "Player { name: Edsger, hp: 9 }");
+
+    // what does not fit is refused
+    assert_eq(m.field("hp").unwrap().set_i64(3000000000).err().unwrap().message(), "the number does not fit in a `i32`");
+    assert_eq(m.field("hp").unwrap().set_str("many").err().unwrap().message(), "expected a `i32`, found a `str`");
+    assert_eq(Builder::new(info).unwrap().finish().err().unwrap().message(), "field `name` of `Player` has no value");
+    assert(Value::of(1).take::<String>().is_err());
+    assert_eq(format("{}", Value::of("text")), "text");
+}

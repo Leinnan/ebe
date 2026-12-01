@@ -1,0 +1,424 @@
+//! `Vec<T>`: the growable array, the list most code reaches for. Its elements live in one
+//! block on the heap that the vector owns; the methods of views (`[T]`, `[mut T]`) work on
+//! it too, and indexing past the end panics.
+
+/// A growable array.
+#[reflect]
+pub struct Vec<T> {
+    ptr: *T,
+    len: usize,
+    cap: usize,
+}
+
+impl<T> Vec<T> {
+    /// An empty vector. It allocates nothing until the first element is added.
+    pub fn new() -> Vec<T> {
+        Vec { ptr: null(), len: 0, cap: 0 }
+    }
+
+    /// An empty vector with room for `capacity` elements before it has to grow.
+    pub fn with_capacity(capacity: usize) -> Vec<T> {
+        let mut v = Vec::new();
+        v.reserve(capacity);
+        v
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no elements.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// How many elements fit before the vector has to grow.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// The address of the first element, null while nothing has been allocated. It moves
+    /// when the vector grows.
+    pub fn as_ptr(&self) -> *T {
+        self.ptr
+    }
+
+    /// Say that the first `len` elements are the vector's. Elements past a shorter length
+    /// are not dropped; ones up to a longer length have to have been written already, and
+    /// `len` must not pass the capacity.
+    pub unchecked fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+
+    /// Make room for at least `additional` more elements.
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.len + additional;
+        if needed < self.len {
+            panic("capacity overflow");
+        }
+        if needed <= self.cap {
+            return;
+        }
+        let mut new_cap = self.cap * 2;
+        if new_cap < 4 {
+            new_cap = 4;
+        }
+        if new_cap < needed {
+            new_cap = needed;
+        }
+        unchecked {
+            if self.cap == 0 {
+                self.ptr = alloc::<T>(new_cap);
+            } else {
+                self.ptr = grow(self.ptr, new_cap);
+            }
+        }
+        self.cap = new_cap;
+    }
+
+    /// Add `value` at the end, growing the vector when it is full.
+    pub fn push(&mut self, value: T) {
+        self.reserve(1);
+        unchecked {
+            self.ptr.add(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    /// Take the last element out, or `None` when the vector is empty.
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        unchecked { Some(self.ptr.add(self.len).read()) }
+    }
+
+    /// Insert `value` at `index`, shifting later elements up.
+    #[track_caller]
+    pub fn insert(&mut self, index: usize, value: T) {
+        if index > self.len {
+            panic("insertion index {} out of bounds (length {})", index, self.len);
+        }
+        self.reserve(1);
+        unchecked {
+            memmove(
+                self.ptr.add(index + 1) as *u8,
+                self.ptr.add(index) as *u8,
+                (self.len - index) * size_of::<T>(),
+            );
+            self.ptr.add(index).write(value);
+        }
+        self.len += 1;
+    }
+
+    /// Remove and return the element at `index`, shifting later elements down.
+    #[track_caller]
+    pub fn remove(&mut self, index: usize) -> T {
+        if index >= self.len {
+            panic("removal index {} out of bounds (length {})", index, self.len);
+        }
+        unchecked {
+            let value = self.ptr.add(index).read();
+            memmove(
+                self.ptr.add(index) as *u8,
+                self.ptr.add(index + 1) as *u8,
+                (self.len - index - 1) * size_of::<T>(),
+            );
+            self.len -= 1;
+            value
+        }
+    }
+
+    /// Drop every element. The capacity stays.
+    pub fn clear(&mut self) {
+        while self.len > 0 {
+            self.pop();
+        }
+    }
+
+    /// Drop the elements from index `len` on. Does nothing when there are fewer.
+    pub fn truncate(&mut self, len: usize) {
+        while self.len > len {
+            self.pop();
+        }
+    }
+
+    /// Remove the element at `index` by moving the last element into its place. Faster
+    /// than `remove`, but changes the order.
+    #[track_caller]
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        if index >= self.len {
+            panic("removal index {} out of bounds (length {})", index, self.len);
+        }
+        self.swap(index, self.len - 1);
+        self.len -= 1;
+        unchecked { self.ptr.add(self.len).read() }
+    }
+
+    /// Add the items of `items` at the end: `v.extend(0..n)`,
+    /// `v.extend(words.iter().map(|w| w.to_string()))`. `extend_from_slice` copies a view.
+    pub fn extend<I: Iterator<Item = T>>(&mut self, mut items: I) {
+        while let Some(item) = items.next() {
+            self.push(item);
+        }
+    }
+
+    /// Take the elements in `range` (`a..b` or `a..=b`) out of the vector, closing the gap,
+    /// and hand them over in order: `for x in v.drain(1..3) { .. }`. They are taken out at
+    /// once, whether or not the iterator is run.
+    #[track_caller]
+    pub fn drain<R: IndexRange>(&mut self, range: R) -> VecIntoIter<T> {
+        let (start, end) = range.index_range();
+        if start > end || end > self.len {
+            panic("drain range {}..{} out of bounds (length {})", start, end, self.len);
+        }
+        let count = end - start;
+        let mut out: Vec<T> = Vec::with_capacity(count);
+        if count > 0 {
+            unchecked {
+                memcpy(out.ptr as *u8, self.ptr.add(start) as *u8, count * size_of::<T>());
+                memmove(self.ptr.add(start) as *u8, self.ptr.add(end) as *u8, (self.len - end) * size_of::<T>());
+            }
+        }
+        out.len = count;
+        self.len -= count;
+        out.into_iter()
+    }
+
+    /// Cut the vector at `at`: it keeps the elements before `at`, and the rest are moved to
+    /// the vector returned.
+    #[track_caller]
+    pub fn split_off(&mut self, at: usize) -> Vec<T> {
+        if at > self.len {
+            panic("split_off index {} out of bounds (length {})", at, self.len);
+        }
+        let count = self.len - at;
+        let mut out: Vec<T> = Vec::with_capacity(count);
+        if count > 0 {
+            unchecked {
+                memcpy(out.ptr as *u8, self.ptr.add(at) as *u8, count * size_of::<T>());
+            }
+        }
+        out.len = count;
+        self.len = at;
+        out
+    }
+
+    /// Make the vector `len` long: cut it short, or add copies of `value` at the end.
+    pub fn resize(&mut self, len: usize, value: T) {
+        if len <= self.len {
+            self.truncate(len);
+            return;
+        }
+        self.reserve(len - self.len);
+        while self.len + 1 < len {
+            self.push(value.clone());
+        }
+        self.push(value);
+    }
+
+    /// Make the vector `len` long: cut it short, or add what `make` gives at the end.
+    pub fn resize_with(&mut self, len: usize, make: || -> T) {
+        if len <= self.len {
+            self.truncate(len);
+            return;
+        }
+        self.reserve(len - self.len);
+        while self.len < len {
+            self.push(make());
+        }
+    }
+
+    /// Append clones of the elements of a view: `bytes.extend_from_slice(chunk[0..n])`.
+    pub fn extend_from_slice(&mut self, items: [T]) {
+        self.reserve(items.len());
+        for x in &items {
+            self.push(x.clone());
+        }
+    }
+
+    /// Move every element of `other` to the end of this vector, leaving `other` empty.
+    pub fn append(&mut self, other: &mut Vec<T>) {
+        self.reserve(other.len);
+        unchecked {
+            memcpy(
+                self.ptr.add(self.len) as *u8,
+                other.ptr as *u8,
+                other.len * size_of::<T>(),
+            );
+        }
+        self.len += other.len;
+        other.len = 0;
+    }
+
+    /// Append elements by copying their bytes. Only correct for `#[copy]` element types:
+    /// anything else ends up owned twice.
+    pub unchecked fn extend_copy(&mut self, items: [T]) {
+        let count = items.len();
+        if count == 0 {
+            return;
+        }
+        self.reserve(count);
+        unchecked {
+            memcpy(self.ptr.add(self.len) as *u8, items.ptr() as *u8, count * size_of::<T>());
+        }
+        self.len += count;
+    }
+
+    /// Remove each element that equals the one before it, so a sorted vector keeps one of
+    /// each value.
+    pub fn dedup(&mut self) {
+        if self.len < 2 {
+            return;
+        }
+        let mut write = 1;
+        let mut read = 1;
+        unchecked {
+            while read < self.len {
+                if *self.ptr.add(read) == *self.ptr.add(write - 1) {
+                    self.ptr.add(read).read();
+                } else {
+                    if read != write {
+                        self.ptr.add(write).write(self.ptr.add(read).read());
+                    }
+                    write += 1;
+                }
+                read += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    /// Copies of the elements of each of `parts`, one after another.
+    pub fn concat(parts: [Vec<T>]) -> Vec<T> {
+        let mut total = 0;
+        for part in parts.iter() {
+            total += part.len();
+        }
+        let mut out = Vec::with_capacity(total);
+        for part in parts.iter() {
+            out.extend_from_slice(part.as_slice());
+        }
+        out
+    }
+
+    /// Give the vector up for its elements, one at a time and by value.
+    pub fn into_iter(self) -> VecIntoIter<T> {
+        let items = VecIntoIter { buffer: self.ptr, at: 0, len: self.len };
+        forget(self);
+        items
+    }
+
+    /// Drop the elements `keep` says no to, keeping the rest in order.
+    pub fn retain(&mut self, keep: |&T| -> bool) {
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.len {
+            unchecked {
+                if keep(&*self.ptr.add(i)) {
+                    if kept != i {
+                        self.ptr.add(kept).write(self.ptr.add(i).read());
+                    }
+                    kept += 1;
+                } else {
+                    self.ptr.add(i).read();
+                }
+            }
+            i += 1;
+        }
+        self.len = kept;
+    }
+}
+
+impl<T> AsSlice for Vec<T> {
+    type Item = T;
+    /// View the elements. Indexing (`v[i]`) and `for` loops go through this.
+    fn as_slice(&self) -> [T] {
+        unchecked { slice_from_raw(self.ptr, self.len) }
+    }
+}
+
+impl<T> AsMutSlice for Vec<T> {
+    type Item = T;
+    /// View the elements for writing: `v.as_mut_slice()[i] = x`, or pass the view to a
+    /// function that changes them in place. `sort`, `reverse` and the other methods of
+    /// `[mut T]` go through this.
+    fn as_mut_slice(&mut self) -> [mut T] {
+        unchecked { slice_from_raw_mut(self.ptr, self.len) }
+    }
+}
+
+impl<T: Ord> Ord for Vec<T> {
+    /// Order of two vectors, element by element.
+    fn cmp(&self, other: &Vec<T>) -> Ordering {
+        slice_cmp(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T> Drop for Vec<T> {
+    fn drop(&mut self) {
+        self.clear();
+        unchecked {
+            dealloc(self.ptr);
+        }
+    }
+}
+
+// A `Vec` owns its elements: it crosses between threads when they can.
+
+unchecked impl<T: Send> Send for Vec<T> {}
+
+unchecked impl<T: Sync> Sync for Vec<T> {}
+
+impl<T: Eq> Eq for Vec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        slice_eq(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T: Hash> Hash for Vec<T> {
+    fn hash(&self, state: u64) -> u64 {
+        slice_hash(self.as_slice(), state)
+    }
+}
+
+impl<T> Fmt for Vec<T> {
+    fn fmt(&self, w: &mut String) {
+        fmt_slice(w, self.as_slice());
+    }
+}
+
+impl<T> Vec<T> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        fmt_slice_debug(w, self.as_slice());
+    }
+}
+
+impl<T: Clone> Clone for Vec<T> {
+    fn clone(&self) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.len);
+        for x in &self.as_slice() {
+            out.push(x.clone());
+        }
+        out
+    }
+}
+
+impl<T> Default for Vec<T> {
+    fn default() -> Vec<T> {
+        Vec::new()
+    }
+}
+
+impl<T> FromIterator<T> for Vec<T> {
+    fn from_iter<I: Iterator<Item = T>>(mut items: I) -> Vec<T> {
+        let mut out = Vec::new();
+        while let Some(item) = items.next() {
+            out.push(item);
+        }
+        out
+    }
+}

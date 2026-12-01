@@ -1,0 +1,315 @@
+//! `Deque<T>`: a queue that grows and shrinks at both ends, for first-in first-out work
+//! lists and sliding windows. Its elements wrap around a ring buffer, so it is not a view
+//! like a [Vec]: reach them with `get`, `front`, `back` and `iter`.
+
+/// A double-ended queue: a growable ring buffer that adds and takes at both ends in constant
+/// time. Positions count from the front.
+#[reflect]
+pub struct Deque<T> {
+    buffer: *T,
+    cap: usize,
+    /// Slot of the front element.
+    head: usize,
+    len: usize,
+}
+
+impl<T> Deque<T> {
+    /// An empty deque. It allocates nothing until the first element is added.
+    pub fn new() -> Deque<T> {
+        Deque { buffer: null(), cap: 0, head: 0, len: 0 }
+    }
+
+    /// An empty deque with room for `capacity` elements before it has to grow.
+    pub fn with_capacity(capacity: usize) -> Deque<T> {
+        let mut d = Deque::new();
+        if capacity > 0 {
+            d.regrow(capacity);
+        }
+        d
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no elements.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Slot of position `index`.
+    fn slot(&self, index: usize) -> usize {
+        let at = self.head + index;
+        if at >= self.cap { at - self.cap } else { at }
+    }
+
+    fn regrow(&mut self, new_cap: usize) {
+        unchecked {
+            let fresh = alloc::<T>(new_cap);
+            let mut i = 0;
+            while i < self.len {
+                fresh.add(i).write(self.buffer.add(self.slot(i)).read());
+                i += 1;
+            }
+            if self.cap > 0 {
+                dealloc(self.buffer);
+            }
+            self.buffer = fresh;
+        }
+        self.cap = new_cap;
+        self.head = 0;
+    }
+
+    fn reserve_one(&mut self) {
+        if self.len == self.cap {
+            let mut new_cap = self.cap * 2;
+            if new_cap < 4 {
+                new_cap = 4;
+            }
+            self.regrow(new_cap);
+        }
+    }
+
+    /// Add `value` at the back.
+    pub fn push_back(&mut self, value: T) {
+        self.reserve_one();
+        let slot = self.slot(self.len);
+        unchecked {
+            self.buffer.add(slot).write(value);
+        }
+        self.len += 1;
+    }
+
+    /// Add `value` at the front; it becomes position 0.
+    pub fn push_front(&mut self, value: T) {
+        self.reserve_one();
+        self.head = if self.head == 0 { self.cap - 1 } else { self.head - 1 };
+        unchecked {
+            self.buffer.add(self.head).write(value);
+        }
+        self.len += 1;
+    }
+
+    /// Take the front element out, or `None` when the deque is empty.
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = unchecked { self.buffer.add(self.head).read() };
+        self.head = self.slot(1);
+        self.len -= 1;
+        Some(value)
+    }
+
+    /// Take the back element out, or `None` when the deque is empty.
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(unchecked { self.buffer.add(self.slot(self.len)).read() })
+    }
+
+    /// The front element, or `None` when the deque is empty.
+    pub fn front(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    /// The back element, or `None` when the deque is empty.
+    pub fn back(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.get(self.len - 1)
+    }
+
+    /// The element at position `index` from the front, or `None` past the end.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len {
+            return None;
+        }
+        unchecked { Some(&*self.buffer.add(self.slot(index))) }
+    }
+
+    /// The element at position `index` from the front, to change in place, or `None` past
+    /// the end.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len {
+            return None;
+        }
+        unchecked { Some(&mut *self.buffer.add(self.slot(index))) }
+    }
+
+    /// Whether an element equals `value`, looking at each in turn.
+    pub fn contains(&self, value: &T) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if unchecked { *self.buffer.add(self.slot(i)) == *value } {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Move every element of `other` to the back, leaving `other` empty.
+    pub fn append(&mut self, other: &mut Deque<T>) {
+        while let Some(item) = other.pop_front() {
+            self.push_back(item);
+        }
+    }
+
+    /// Drop every element and keep the allocated storage.
+    pub fn clear(&mut self) {
+        while let Some(_item) = self.pop_back() {}
+        self.head = 0;
+    }
+
+    /// The elements, front to back, by reference.
+    pub fn iter(&self) -> DequeIter<T> {
+        DequeIter { buffer: self.buffer, cap: self.cap, at: self.head, left: self.len }
+    }
+
+    /// The elements front to back in a `Vec`, emptying the deque.
+    pub fn into_vec(mut self) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.len);
+        while let Some(item) = self.pop_front() {
+            out.push(item);
+        }
+        out
+    }
+}
+
+/// The elements of a `Deque`, front to back, by reference. `Deque::iter` makes one.
+pub struct DequeIter<T> {
+    buffer: *T,
+    cap: usize,
+    at: usize,
+    left: usize,
+}
+
+impl<T> Iterator for DequeIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let item = unchecked { &*self.buffer.add(self.at) };
+        self.at += 1;
+        if self.at == self.cap {
+            self.at = 0;
+        }
+        Some(item)
+    }
+}
+
+impl<T> Drop for Deque<T> {
+    fn drop(&mut self) {
+        self.clear();
+        if self.cap > 0 {
+            unchecked {
+                dealloc(self.buffer);
+            }
+        }
+    }
+}
+
+unchecked impl<T: Send> Send for Deque<T> {}
+
+unchecked impl<T: Sync> Sync for Deque<T> {}
+
+impl<T: Eq> Eq for Deque<T> {
+    fn eq(&self, other: &Deque<T>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len {
+            if unchecked { *self.buffer.add(self.slot(i)) != *other.buffer.add(other.slot(i)) } {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl<T: Hash> Hash for Deque<T> {
+    fn hash(&self, state: u64) -> u64 {
+        let mut h = state;
+        let mut i = 0;
+        while i < self.len {
+            h = unchecked { hash_of(&*self.buffer.add(self.slot(i)), h) };
+            i += 1;
+        }
+        hash_mix(h, self.len as u64)
+    }
+}
+
+impl<T> Fmt for Deque<T> {
+    fn fmt(&self, w: &mut String) {
+        w.push_byte(91);
+        let mut i = 0;
+        while i < self.len {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            unchecked {
+                fmt_into(&*self.buffer.add(self.slot(i)), w);
+            }
+            i += 1;
+        }
+        w.push_byte(93);
+    }
+}
+
+impl<T> Deque<T> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        w.push_byte(91);
+        let mut i = 0;
+        while i < self.len {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            unchecked {
+                debug_into(&*self.buffer.add(self.slot(i)), w);
+            }
+            i += 1;
+        }
+        w.push_byte(93);
+    }
+}
+
+impl<T: Clone> Clone for Deque<T> {
+    fn clone(&self) -> Deque<T> {
+        let mut out = Deque::with_capacity(self.len);
+        let mut i = 0;
+        while i < self.len {
+            unchecked {
+                out.push_back((*self.buffer.add(self.slot(i))).clone());
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+impl<T> Default for Deque<T> {
+    fn default() -> Deque<T> {
+        Deque::new()
+    }
+}
+
+impl<T> FromIterator<T> for Deque<T> {
+    /// A deque of the items of `items`, front to back.
+    fn from_iter<I: Iterator<Item = T>>(mut items: I) -> Deque<T> {
+        let mut d = Deque::new();
+        while let Some(item) = items.next() {
+            d.push_back(item);
+        }
+        d
+    }
+}

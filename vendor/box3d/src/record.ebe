@@ -1,0 +1,137 @@
+//! Recording what is done to a world, and playing it back: Box3D writes every change to a
+//! world (bodies made, forces applied, steps taken) into a [Recording], which can be saved,
+//! checked to replay to the same results ([validate_replay]), or stepped through with a
+//! [Player]. Box3D's results are the same on every platform and number of threads, so a
+//! recording made anywhere replays anywhere.
+
+use box3d::sys;
+
+/// Room for what is done to a world. Box3D frees it when it is dropped.
+pub struct Recording {
+    raw: *sys::b3Recording,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyRecording(self.raw);
+        }
+    }
+}
+
+impl Recording {
+    /// An empty recording, which grows as it is written.
+    pub fn new() -> Recording {
+        Recording { raw: unchecked { sys::b3CreateRecording(0) } }
+    }
+
+    /// The recording saved in a file by [Recording::save].
+    pub fn load(path: str) -> Result<Recording, String> {
+        let raw = unchecked { sys::b3LoadRecordingFromFile(cstr(path)) };
+        if unchecked { raw.is_null() } { Err(format("{} is no Box3D recording", path)) } else { Ok(Recording { raw }) }
+    }
+
+    /// Save the recording in a file.
+    pub fn save(&self, path: str) -> Result<(), String> {
+        if unchecked { sys::b3SaveRecordingToFile(self.raw, cstr(path)) } { Ok(()) } else { Err(format("could not write {}", path)) }
+    }
+
+    /// How many bytes the recording holds.
+    pub fn len(&self) -> usize {
+        unchecked { sys::b3Recording_GetSize(self.raw) as usize }
+    }
+
+    /// A copy of the recording's bytes.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let n = self.len();
+        unchecked {
+            let data = sys::b3Recording_GetData(self.raw);
+            out.extend_copy(slice_from_raw(data, n));
+        }
+        out
+    }
+}
+
+impl World {
+    /// Write what is done to the world from now on into `recording`, which starts empty. The
+    /// recording must stay alive until [World::stop_recording] or the world is destroyed.
+    pub fn start_recording(self, recording: &Recording) {
+        unchecked {
+            sys::b3World_StartRecording(self.id, recording.raw);
+        }
+    }
+}
+
+/// Whether the recorded bytes replay to the same results: the world is made again from the
+/// recording, every change done again, and the state compared where the recording checked it.
+pub fn validate_replay(bytes: [u8]) -> bool {
+    unchecked { sys::b3ValidateReplay(bytes.ptr(), bytes.len() as i32, 1) }
+}
+
+/// A recording played back frame by frame in a world of its own. Box3D frees it when it is
+/// dropped.
+pub struct Player {
+    raw: *sys::b3RecPlayer,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyPlayer(self.raw);
+        }
+    }
+}
+
+impl Player {
+    /// A player of the recorded `bytes` (which it copies), its world stepped on `workers`
+    /// threads. Fails when the bytes are no recording.
+    pub fn new(bytes: [u8], workers: i32) -> Result<Player, String> {
+        let raw = unchecked { sys::b3CreatePlayer(bytes.ptr(), bytes.len() as i32, workers) };
+        if unchecked { raw.is_null() } { Err("these bytes are no Box3D recording".to_string()) } else { Ok(Player { raw }) }
+    }
+
+    /// Play the next frame; false at the end.
+    pub fn step(&mut self) -> bool {
+        unchecked { sys::b3RecPlayer_StepFrame(self.raw) }
+    }
+
+    /// Go back to the start.
+    pub fn restart(&mut self) {
+        unchecked {
+            sys::b3RecPlayer_Restart(self.raw);
+        }
+    }
+
+    /// Go to frame `frame`.
+    pub fn seek(&mut self, frame: i32) {
+        unchecked {
+            sys::b3RecPlayer_SeekFrame(self.raw, frame);
+        }
+    }
+
+    /// The world the recording plays in.
+    pub fn world(&self) -> World {
+        World { id: unchecked { sys::b3RecPlayer_GetWorldId(self.raw) } }
+    }
+
+    /// The frame played last.
+    pub fn frame(&self) -> i32 {
+        unchecked { sys::b3RecPlayer_GetFrame(self.raw) }
+    }
+
+    /// How many frames the recording has.
+    pub fn frame_count(&self) -> i32 {
+        unchecked { sys::b3RecPlayer_GetFrameCount(self.raw) }
+    }
+
+    /// Whether every frame has been played.
+    pub fn is_at_end(&self) -> bool {
+        unchecked { sys::b3RecPlayer_IsAtEnd(self.raw) }
+    }
+
+    /// Whether playing back gave other results than recording did.
+    pub fn has_diverged(&self) -> bool {
+        unchecked { sys::b3RecPlayer_HasDiverged(self.raw) }
+    }
+}

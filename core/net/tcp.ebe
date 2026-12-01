@@ -1,0 +1,291 @@
+//! TCP: connections that carry bytes in order, in both directions. A [TcpListener] waits
+//! for them on a port, and a [TcpStream] is one connection.
+
+use core::io::{AsFd, Error, ErrorKind, Read, Write};
+use core::time::{Duration, Instant};
+
+/// Bind a socket of `kind` to the first of `addresses` that takes it.
+fn bound(addresses: Vec<SocketAddr>, what: str, kind: i32) -> Result<Socket, Error> {
+    first_working(addresses, what, |address| {
+            let family = address.family();
+            let socket = Socket::new(family, kind)?;
+            if kind == STREAM && REUSE_LISTENER_ADDRESS {
+                // a server that is started again right away gets its port back
+                socket.set_flag(SOL_SOCKET, SO_REUSEADDR, true)?;
+            }
+            if family == AF_INET6 && address.ip().is_unspecified() {
+                // `::` takes IPv4 connections too
+                let _ = socket.set_flag(IPPROTO_IPV6, IPV6_V6ONLY, false);
+            }
+            let mut raw = address.to_raw(family);
+            match socket.bind(&mut raw) {
+                Ok(_) => Ok(socket),
+                Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
+            }
+        })
+}
+
+/// A socket that waits for TCP connections on a port.
+///
+/// ```
+/// let listener = TcpListener::bind("127.0.0.1", 8080)?;
+/// loop {
+///     let connection = listener.accept()?;
+///     thread::spawn_with(connection, |c| serve(c)).detach();
+/// }
+/// ```
+pub struct TcpListener {
+    socket: Socket,
+}
+
+impl TcpListener {
+    /// Listen on a port of this machine. `host` says which of its addresses: `"127.0.0.1"`
+    /// for programs on this machine only, `""` for all of them, IPv4 and IPv6. Port 0 lets
+    /// the system pick a free one, which `port()` then tells.
+    pub fn bind(host: str, port: u16) -> Result<TcpListener, Error> {
+        let what = format("{}:{}", host, port);
+        let socket = bound(bind_addresses(host, port)?, what.as_str(), STREAM)?;
+        socket.listen()?;
+        Ok(TcpListener { socket })
+    }
+
+    /// Listen on an address.
+    pub fn bind_addr(address: SocketAddr) -> Result<TcpListener, Error> {
+        let mut one: Vec<SocketAddr> = Vec::new();
+        one.push(address);
+        let what = format("{}", address);
+        let socket = bound(one, what.as_str(), STREAM)?;
+        socket.listen()?;
+        Ok(TcpListener { socket })
+    }
+
+    /// The address the listener is on.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        let raw = self.socket.local()?;
+        Ok(SocketAddr::from_raw(&raw).unwrap())
+    }
+
+    /// The port the listener is on.
+    pub fn port(&self) -> u16 {
+        match self.local_addr() {
+            Ok(address) => address.port(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Wait for the next connection.
+    pub fn accept(&self) -> Result<TcpStream, Error> {
+        let (socket, from) = self.socket.accept()?;
+        let peer = SocketAddr::from_raw(&from).unwrap_or(SocketAddr::v4(Ipv4Addr::unspecified(), 0));
+        Ok(TcpStream { socket, peer })
+    }
+
+    /// The connections as they come, for a `for` loop. It never ends by itself.
+    pub fn incoming(&self) -> Incoming {
+        Incoming { listener: self }
+    }
+
+    /// Whether `accept` fails with `ErrorKind::WouldBlock` instead of waiting, when no
+    /// connection is there; for a `Poller`.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_nonblocking(on)
+    }
+
+    /// A second listener on the same socket, for another thread.
+    pub fn try_clone(&self) -> Result<TcpListener, Error> {
+        Ok(TcpListener { socket: self.socket.try_clone()? })
+    }
+}
+
+impl AsFd for TcpListener {
+    fn fd(&self) -> i32 {
+        self.socket.raw()
+    }
+}
+
+/// What `TcpListener::incoming` gives: each connection, or why one failed.
+pub struct Incoming {
+    listener: &TcpListener,
+}
+
+impl Iterator for Incoming {
+    type Item = Result<TcpStream, Error>;
+    fn next(&mut self) -> Option<Result<TcpStream, Error>> {
+        Some(self.listener.accept())
+    }
+}
+
+/// A TCP connection: bytes that arrive in the order they were sent, in both directions.
+/// It reads and writes with the traits `Read` and `Write` of `core::io`; `BufReader` gives
+/// it `read_line`, and can still be written through. It is closed when it is dropped.
+pub struct TcpStream {
+    socket: Socket,
+    /// The other side, as the connection was made: what errors are about.
+    peer: SocketAddr,
+}
+
+impl TcpStream {
+    /// Connect to a port of a host, given by name or by number. Each address the name
+    /// stands for is tried in turn.
+    pub fn connect(host: str, port: u16) -> Result<TcpStream, Error> {
+        let what = format("{}:{}", host, port);
+        first_working(resolve(host, port)?, what.as_str(), |address| TcpStream::connect_addr(address))
+    }
+
+    /// `connect`, giving up when no address has answered within `limit` in all.
+    pub fn connect_timeout(host: str, port: u16, limit: Duration) -> Result<TcpStream, Error> {
+        let deadline = Instant::now() + limit;
+        let what = format("{}:{}", host, port);
+        first_working(resolve(host, port)?, what.as_str(), |address| {
+                let left = deadline.remaining();
+                if left.is_zero() {
+                    return Err(Error::new(ErrorKind::TimedOut, ""));
+                }
+                TcpStream::connect_addr_timeout(address, left)
+            })
+    }
+
+    /// Connect to an address.
+    pub fn connect_addr(address: SocketAddr) -> Result<TcpStream, Error> {
+        TcpStream::open(address, None)
+    }
+
+    /// Connect to an address, giving up after `limit`.
+    pub fn connect_addr_timeout(address: SocketAddr, limit: Duration) -> Result<TcpStream, Error> {
+        TcpStream::open(address, Some(limit))
+    }
+
+    fn open(address: SocketAddr, limit: Option<Duration>) -> Result<TcpStream, Error> {
+        let family = address.family();
+        let socket = Socket::new(family, STREAM)?;
+        let mut raw = address.to_raw(family);
+        match socket.connect(&mut raw, limit) {
+            Ok(_) => Ok(TcpStream { socket, peer: address }),
+            Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
+        }
+    }
+
+    fn failure(&self, code: i32) -> Error {
+        self.socket.error(code, format("{}", self.peer).as_str())
+    }
+
+    /// The address of the other side.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer
+    }
+
+    /// The address of this side.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        let raw = self.socket.local()?;
+        Ok(SocketAddr::from_raw(&raw).unwrap())
+    }
+
+    /// Close one direction or both. `Shutdown::Write` says that nothing more will be sent
+    /// while the answer is still read.
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> {
+        self.socket.shutdown(how)
+    }
+
+    /// Give up on a read that takes longer than `limit`, with `ErrorKind::TimedOut` (or
+    /// `WouldBlock`). `None` waits for as long as it takes, which is how a connection starts.
+    pub fn set_read_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, false, limit)
+    }
+
+    /// Give up on a write that takes longer than `limit`.
+    pub fn set_write_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(false, true, limit)
+    }
+
+    /// The same limit for reads and writes.
+    pub fn set_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, true, limit)
+    }
+
+    /// Send small writes at once instead of gathering them (Nagle's algorithm off): for
+    /// conversations of short messages.
+    pub fn set_nodelay(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_flag(IPPROTO_TCP, TCP_NODELAY, on)
+    }
+
+    /// Whether small writes are sent at once, as `set_nodelay` leaves it.
+    pub fn nodelay(&self) -> Result<bool, Error> {
+        Ok(self.socket.get_int(IPPROTO_TCP, TCP_NODELAY)? != 0)
+    }
+
+    /// Have the system check now and then that the other side is still there.
+    pub fn set_keepalive(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_flag(SOL_SOCKET, SO_KEEPALIVE, on)
+    }
+
+    /// How many routers a packet may pass.
+    pub fn set_ttl(&self, hops: u32) -> Result<(), Error> {
+        if self.socket.family == AF_INET6 {
+            return self.socket.set_int(IPPROTO_IPV6, IPV6_UNICAST_HOPS, hops as i32);
+        }
+        self.socket.set_int(IPPROTO_IP, IP_TTL, hops as i32)
+    }
+
+    /// Whether a read or write that cannot be done right away fails with
+    /// `ErrorKind::WouldBlock` instead of waiting; for a `Poller`.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_nonblocking(on)
+    }
+
+    /// Look at what has arrived without taking it.
+    pub fn peek(&self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.socket.recv(buffer, MSG_PEEK) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.failure(code)),
+        }
+    }
+
+    /// A second handle on the same connection, so that one thread can read while another
+    /// writes.
+    pub fn try_clone(&self) -> Result<TcpStream, Error> {
+        Ok(TcpStream { socket: self.socket.try_clone()?, peer: self.peer })
+    }
+
+    /// The error the connection ran into, if any, and forget it.
+    pub fn take_error(&self) -> Option<Error> {
+        self.socket.take_error()
+    }
+}
+
+impl Read for TcpStream {
+    /// Receive into `buffer`, waiting until there is something. Zero means the other side
+    /// has closed the connection.
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.socket.recv(buffer, 0) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.failure(code)),
+        }
+    }
+}
+
+impl Write for TcpStream {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.socket.send(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.failure(code)),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for TcpStream {
+    fn fd(&self) -> i32 {
+        self.socket.raw()
+    }
+}
+
+impl Fmt for TcpStream {
+    fn fmt(&self, out: &mut String) {
+        out.push_str("TcpStream(");
+        fmt_into(&self.peer, out);
+        out.push_str(")");
+    }
+}

@@ -1,0 +1,148 @@
+// Tests of the locks of `core::sync` (`Mutex`, `Condvar`, `RwLock`, `Once`) shared by
+// threads. They are here rather than in `core/sync`, as `core::thread` uses `core::sync`, so a
+// test there cannot use `core::thread`.
+
+use core::sync::{Atomic, Condvar, Mutex, Once, RwLock};
+use core::time::Duration;
+
+struct Account {
+    balance: i64,
+    moves: u32,
+}
+
+#[test]
+fn a_mutex_lets_one_thread_in_at_a_time() {
+    let account = Mutex::new(Account { balance: 0, moves: 0 });
+    let shared = &account;
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    for id in 0..8 {
+        workers.push(spawn(|| {
+                    for _ in 0..2000 {
+                        let mut a = shared.lock();
+                        // not one step: another thread in between would lose a move
+                        let before = a.balance;
+                        a.balance = before + id;
+                        a.moves += 1;
+                    }
+                }));
+    }
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+    // one guard for both: a second `lock()` in the same statement would wait for the first
+    let end = account.lock();
+    assert_eq((end.balance, end.moves), (56000, 16000));
+}
+
+struct Queue {
+    items: Vec<i32>,
+    closed: bool,
+}
+
+#[test]
+fn a_condvar_wakes_threads_that_wait() {
+    let queue = Mutex::new(Queue { items: Vec::new(), closed: false });
+    let arrived = Condvar::new();
+    let q = &queue;
+    let signal = &arrived;
+    let consumer = spawn(|| {
+            let mut sum = 0;
+            let mut seen = 0;
+            loop {
+                let mut state = q.lock();
+                while state.items.is_empty() && !state.closed {
+                    signal.wait(&mut state);
+                }
+                match state.items.pop() {
+                    Some(item) => {
+                        sum += item;
+                        seen += 1;
+                    }
+                    None => break,
+                }
+            }
+            (seen, sum)
+        });
+    for i in 1..=100 {
+        queue.lock().items.push(i);
+        arrived.notify_one();
+    }
+    queue.lock().closed = true;
+    arrived.notify_all();
+    assert_eq(consumer.join(), (100, 5050));
+
+    // nobody notifies: the wait runs out of time
+    let mut guard = queue.lock();
+    let woken = arrived.wait_timeout(&mut guard, Duration::from_millis(20));
+    assert(!woken);
+    assert(guard.closed);
+}
+
+#[test]
+fn an_rwlock_lets_many_read() {
+    let table: RwLock<Vec<i64>> = RwLock::new(Vec::new());
+    let wrong: Atomic<u32> = Atomic::new(0);
+    let shared = &table;
+    let errors = &wrong;
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    for _ in 0..2 {
+        workers.push(spawn(|| {
+                    for i in 0..500 {
+                        let mut list = shared.write();
+                        // two steps that readers must never see between
+                        list.push(i);
+                        list.push(0 - i);
+                    }
+                }));
+    }
+    for _ in 0..4 {
+        workers.push(spawn(|| {
+                    for _ in 0..500 {
+                        let list = shared.read();
+                        let mut sum = 0;
+                        for value in list.iter() {
+                            sum += *value;
+                        }
+                        if sum != 0 || list.len() % 2 != 0 {
+                            errors.fetch_add(1);
+                        }
+                    }
+                }));
+    }
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+    {
+        // two readers at once
+        let first = table.read();
+        let second = table.read();
+        assert_eq((first.len(), second.len()), (2000, 2000));
+    }
+    assert_eq(wrong.load(), 0);
+    assert_eq(table.into_inner().len(), 2000);
+}
+
+#[test]
+fn once_happens_once() {
+    let setup = Once::new();
+    let runs: Atomic<u32> = Atomic::new(0);
+    let once = &setup;
+    let count = &runs;
+    let mut workers: Vec<JoinHandle<u32>> = Vec::new();
+    for _ in 0..8 {
+        workers.push(spawn(|| {
+                    once.call(|| {
+                            count.fetch_add(1);
+                        });
+                    // whoever gets here sees it done
+                    count.load()
+                }));
+    }
+    let mut seen = 0;
+    for worker in workers.into_iter() {
+        seen += worker.join();
+    }
+    assert_eq(runs.load(), 1);
+    assert_eq(seen, 8);
+    assert(setup.is_done());
+}

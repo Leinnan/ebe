@@ -1,0 +1,178 @@
+//! Bounds, bodies and supertraits: generic code that calls the methods of traits.
+
+trait Shape {
+    fn area(&self) -> f64;
+    fn unit() -> Self;
+    fn grow(&mut self, by: f64);
+    fn into_area(self) -> f64;
+}
+
+struct Circle { r: f64 }
+struct Square { side: f64 }
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn unit() -> Circle { Circle { r: 1.0 } }
+    fn grow(&mut self, by: f64) {
+        self.r = self.r * by;
+    }
+    fn into_area(self) -> f64 { self.area() }
+}
+
+impl Shape for Square {
+    fn area(&self) -> f64 { self.side * self.side }
+    fn unit() -> Square { Square { side: 1.0 } }
+    fn grow(&mut self, by: f64) {
+        self.side = self.side * by;
+    }
+    fn into_area(self) -> f64 { self.area() }
+}
+
+// an impl for a generic type can ask something of what the type holds
+impl<T: Shape> Shape for Vec<T> {
+    fn area(&self) -> f64 {
+        let mut sum = 0.0;
+        for item in &self {
+            sum += item.area();
+        }
+        sum
+    }
+    fn unit() -> Vec<T> {
+        let mut v = Vec::new();
+        v.push(T::unit());
+        v
+    }
+    fn grow(&mut self, by: f64) {
+        for item in &mut self {
+            item.grow(by);
+        }
+    }
+    fn into_area(self) -> f64 { self.area() }
+}
+
+fn total<T: Shape>(items: &Vec<T>) -> f64 {
+    let mut sum = 0.0;
+    for item in &items {
+        sum += item.area();
+    }
+    sum
+}
+
+fn make<T>() -> T where T: Shape { T::unit() }
+
+fn doubled<T: Shape>(mut shape: T) -> f64 {
+    shape.grow(2.0);
+    let through_the_trait = Shape::area(&shape);
+    // a closure in generic code calls the method of whatever `T` turns out to be
+    let measure = |s: &T| s.area();
+    through_the_trait + measure(&shape) + shape.into_area()
+}
+
+struct Holder<T> { item: T }
+
+impl<T: Shape> Holder<T> {
+    fn area(&self) -> f64 { self.item.area() }
+}
+
+#[test]
+fn bounds_let_generic_code_call_methods() {
+    let mut circles: Vec<Circle> = Vec::new();
+    circles.push(Circle { r: 1.0 });
+    circles.push(Circle { r: 2.0 });
+    assert_eq((total(&circles), circles.area()), (15.0, 15.0));
+    assert_eq((make::<Square>().area(), make::<Vec<Circle>>().area()), (1.0, 3.0));
+    assert_eq((doubled(Square { side: 1.0 }), doubled(Circle::unit())), (12.0, 36.0));
+    let mut nested: Vec<Vec<Square>> = Vec::new();
+    nested.push(Shape::unit());
+    nested.push(make());
+    nested.grow(3.0);
+    assert_eq((nested.area(), total(&nested)), (18.0, 18.0));
+    assert_eq(Holder { item: Square { side: 4.0 } }.area(), 16.0);
+}
+
+trait Outline {
+    fn area(&self) -> f64;
+    fn name(&self) -> str { "shape" }
+    fn describe(&self) -> String { format("{} of {}", self.name(), self.area()) }
+    fn bigger<T: Outline>(&self, other: &T) -> bool { self.area() > other.area() }
+    fn unit_area() -> f64 { Self::unit().area() }
+    fn unit() -> Self;
+}
+
+struct Round { r: f64 }
+struct Block { side: f64 }
+
+impl Outline for Round {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn name(&self) -> str { "circle" }
+    fn unit() -> Round { Round { r: 1.0 } }
+}
+
+impl Outline for Block {
+    fn area(&self) -> f64 { self.side * self.side }
+    fn unit() -> Block { Block { side: 1.0 } }
+    // an impl can replace a body the trait gives
+    fn describe(&self) -> String { format("a square, {}", self.area()) }
+}
+
+impl Outline for i32 {
+    fn area(&self) -> f64 { *self as f64 }
+    fn unit() -> i32 { 1 }
+}
+
+fn report<T: Outline>(shape: &T) -> String { shape.describe() }
+
+#[test]
+fn a_trait_gives_methods_a_body() {
+    let c = Round { r: 2.0 };
+    let s = Block { side: 3.0 };
+    assert_eq(c.describe(), "circle of 12.0");
+    assert_eq(s.describe(), "a square, 9.0");
+    assert_eq(7.describe(), "shape of 7.0");
+    assert_eq(report(&7), "shape of 7.0");
+    assert_eq(report(&c), "circle of 12.0");
+    assert_eq(Outline::describe(&s), "a square, 9.0");
+    assert_eq((c.bigger(&s), s.bigger(&c), 5.bigger::<i32>(&4)), (true, false, true));
+    assert_eq((Round::unit_area(), Block::unit_area(), i32::unit_area()), (3.0, 1.0, 1.0));
+}
+
+trait Named {
+    fn name(&self) -> str;
+}
+trait Sized2 {
+    fn size(&self) -> i32;
+}
+
+trait Figure: Named + Sized2 {
+    fn area(&self) -> i32;
+    fn label(&self) -> String { format("{} {}x{}", self.name(), self.size(), self.area()) }
+}
+
+trait Solid: Figure {
+    fn volume(&self) -> i32 { self.area() * self.size() }
+}
+
+struct Cube { side: i32 }
+
+impl Named for Cube {
+    fn name(&self) -> str { "cube" }
+}
+impl Sized2 for Cube {
+    fn size(&self) -> i32 { self.side }
+}
+impl Figure for Cube {
+    fn area(&self) -> i32 { 6 * self.side * self.side }
+}
+impl Solid for Cube {}
+
+// a bound brings what its trait requires with it
+fn show<T: Solid>(s: &T) -> String { format("{} / {} / {}", s.label(), s.name(), s.volume()) }
+fn named<T: Named>(s: &T) -> str { s.name() }
+fn pass<T: Figure>(s: &T) -> str { named(s) }
+
+#[test]
+fn supertraits() {
+    let c = Cube { side: 2 };
+    assert_eq(show(&c), "cube 2x24 / cube / 48");
+    assert_eq((pass(&c), c.volume()), ("cube", 48));
+}

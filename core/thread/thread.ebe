@@ -1,0 +1,375 @@
+//! Threads: running code at the same time as the rest of the program.
+//!
+//! A thread here is a thread of the operating system. [spawn] starts one running a
+//! closure and gives a [JoinHandle], whose `join` waits for it and takes what the closure
+//! returned; [spawn_with] hands the thread a value to own, and [Builder] names a thread or
+//! gives it a stack of its own size. The closure is a `send` closure, so everything the
+//! thread starts with is [core::Send]. Two things differ from what other languages do: a
+//! handle that is dropped waits for its thread (call `detach` to let it run on), and a
+//! panic on any thread ends the whole program.
+//!
+//! For many small jobs, a [Pool] keeps a few threads busy with a queue of them, and
+//! [par_map], [par_for_each] and [par_chunks_mut] spread a loop over all processors
+//! ([available_parallelism] says how many). What threads share, and how they hand values
+//! to each other, is [core::sync]: [core::sync::Arc], [core::sync::Mutex],
+//! [core::sync::channel]. Pausing a thread is [core::time::sleep].
+
+use core::{alloc, dealloc, Cell, SendPtr};
+use core::io;
+use core::sync::Atomic;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn pthread_create(thread: *usize, attr: *u8, start: fn(*u8) -> *u8, arg: *u8) -> i32;
+    fn pthread_join(thread: usize, result: **u8) -> i32;
+    fn pthread_detach(thread: usize) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_attr_init(attr: *u8) -> i32;
+    fn pthread_attr_destroy(attr: *u8) -> i32;
+    fn pthread_attr_setstacksize(attr: *u8, bytes: usize) -> i32;
+    fn sched_yield() -> i32;
+    fn sysconf(name: i32) -> i64;
+}
+
+// Where the C library keeps threads apart from the rest of itself.
+#[cfg(os = "linux")]
+#[link(name = "pthread")]
+extern "C" {
+    #[link_name("pthread_self")]
+    fn linked_pthread_self() -> usize;
+}
+
+#[cfg(os = "macos")]
+const ONLINE_PROCESSORS: i32 = 58;
+
+#[cfg(os = "linux")]
+const ONLINE_PROCESSORS: i32 = 84;
+
+#[cfg(os = "windows")]
+const ONLINE_PROCESSORS: i32 = 0;
+
+// Windows threads, behind the names of the POSIX calls the rest of this file makes. The
+// attribute block only holds the stack size.
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn _beginthreadex(security: *u8, stack: u32, start: fn(*u8) -> *u8, arg: *u8, flags: u32, id: *u32) -> usize;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: usize) -> i32;
+    fn GetCurrentThreadId() -> u32;
+    fn SwitchToThread() -> i32;
+    fn GetActiveProcessorCount(group: u16) -> u32;
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_attr_init(attr: *u8) -> i32 {
+    (attr as *usize).write(0);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_attr_destroy(attr: *u8) -> i32 {
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_attr_setstacksize(attr: *u8, bytes: usize) -> i32 {
+    (attr as *usize).write(bytes);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_create(thread: *usize, attr: *u8, start: fn(*u8) -> *u8, arg: *u8) -> i32 {
+    let stack = (attr as *usize).read();
+    if stack > 0xFFFFFFFF {
+        // more than `_beginthreadex` can be asked for: ENOMEM
+        return 12;
+    }
+    // STACK_SIZE_PARAM_IS_A_RESERVATION: the size is the room set aside, committed as used
+    let handle = _beginthreadex(null(), stack as u32, start, arg, 0x10000, null());
+    if handle == 0 {
+        return core::os::errno();
+    }
+    thread.write(handle);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_join(thread: usize, result: **u8) -> i32 {
+    // INFINITE
+    WaitForSingleObject(thread, 0xFFFFFFFF);
+    CloseHandle(thread);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_detach(thread: usize) -> i32 {
+    CloseHandle(thread);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_self() -> usize {
+    GetCurrentThreadId() as usize
+}
+
+#[cfg(os = "windows")]
+unchecked fn sched_yield() -> i32 {
+    SwitchToThread();
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn sysconf(name: i32) -> i64 {
+    // ALL_PROCESSOR_GROUPS
+    GetActiveProcessorCount(0xFFFF) as i64
+}
+
+/// Room for a `pthread_attr_t`, which is 64 bytes at most on the systems Ebe runs on.
+const ATTR_BYTES: usize = 128;
+
+/// The stack a thread gets. The main thread has as much; what a system gives other
+/// threads by itself can be a sixteenth of that.
+const STACK_BYTES: usize = 8388608;
+
+/// The least stack a thread gets, and what its size is rounded up to: 64 KiB, a whole number
+/// of pages on every system.
+const MIN_STACK_BYTES: usize = 65536;
+
+// What the handle and the thread do with what they share.
+const RUNNING: u32 = 0;
+const FINISHED: u32 = 1;
+const DETACHED: u32 = 2;
+
+/// What a thread and its handle share: where the thread leaves what its closure returned.
+/// Whichever of the two is done with it last gives it back.
+struct Packet<R> {
+    result: Option<R>,
+    state: Atomic<u32>,
+}
+
+/// A thread that was started. `join` waits for it and takes what its closure returned.
+///
+/// A handle that is dropped waits for its thread as well, so a thread never outlives the
+/// variables it was given references to by accident; `detach` lets it run on by itself.
+pub struct JoinHandle<R> {
+    thread: usize,
+    packet: *Packet<R>,
+}
+
+impl<R> JoinHandle<R> {
+    /// Wait for the thread to finish, and take what its closure returned.
+    pub fn join(self) -> R {
+        unchecked {
+            pthread_join(self.thread, null());
+            let packet = self.packet;
+            forget(self);
+            let Packet { result, state: _ } = packet.read();
+            dealloc(packet);
+            match result {
+                Some(value) => value,
+                None => panic("a thread ended without a result"),
+            }
+        }
+    }
+
+    /// Let the thread run on by itself. Nothing waits for it: when `main` returns while it
+    /// still runs, it ends with the program, wherever it is.
+    pub fn detach(self) {
+        unchecked {
+            pthread_detach(self.thread);
+            let packet = self.packet;
+            forget(self);
+            if (*packet).state.swap(DETACHED) == FINISHED {
+                drop_in_place(packet);
+                dealloc(packet);
+            }
+        }
+    }
+
+    /// Whether the thread's closure has returned.
+    pub fn is_finished(&self) -> bool {
+        unchecked { (*self.packet).state.load() == FINISHED }
+    }
+}
+
+impl<R> Drop for JoinHandle<R> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_join(self.thread, null());
+            drop_in_place(self.packet);
+            dealloc(self.packet);
+        }
+    }
+}
+
+// The handle is the only way to what the thread returns.
+
+unchecked impl<R: Send> Send for JoinHandle<R> {}
+
+unchecked impl<R: Send> Sync for JoinHandle<R> {}
+
+/// What a new thread starts in: the closure it was given, which was moved to the heap for
+/// the way here.
+fn thread_main(arg: *u8) -> *u8 {
+    unchecked {
+        let boxed = arg as *send ||;
+        let job = boxed.read();
+        dealloc(boxed);
+        job();
+    }
+    null::<u8>()
+}
+
+/// Run a closure on a new thread.
+///
+/// The closure is a `send` closure: everything it captured is `Send`. What it returns is
+/// what `join` gives.
+///
+/// ```
+/// let worker = thread::spawn(|| expensive(42));
+/// let here = expensive(7);
+/// println("{} {}", here, worker.join());
+/// ```
+///
+/// A panic in any thread ends the whole program, and so does a system that will not start
+/// another thread; `Builder::spawn` says so instead.
+#[track_caller]
+pub fn spawn<R: Send>(f: send || -> R) -> JoinHandle<R> {
+    match start(f, STACK_BYTES, None) {
+        Ok(handle) => handle,
+        Err(status) => panic("could not start a thread: error {} from the system", status),
+    }
+}
+
+/// How a thread is to be started: with a name, which `current_name` gives inside it, and
+/// with a stack of a size of its own. `spawn` says when the system will not start it.
+///
+/// ```
+/// let worker = thread::Builder::new().name("indexer").stack_size(1 << 20).spawn(|| index(root))?;
+/// ```
+pub struct Builder {
+    name: Option<String>,
+    stack_size: usize,
+}
+
+impl Builder {
+    /// A thread with no name and a stack of 8 MiB, as `thread::spawn` starts.
+    pub fn new() -> Builder {
+        Builder { name: None, stack_size: STACK_BYTES }
+    }
+
+    /// Name the thread.
+    pub fn name(self, name: str) -> Builder {
+        Builder { name: Some(String::from(name)), stack_size: self.stack_size }
+    }
+
+    /// Give the thread a stack of `bytes` bytes, rounded up to a multiple of 64 KiB.
+    pub fn stack_size(self, bytes: usize) -> Builder {
+        let Builder { name, stack_size: _ } = self;
+        Builder { name, stack_size: bytes }
+    }
+
+    /// Start the thread running `f`, or say why the system would not.
+    pub fn spawn<R: Send>(self, f: send || -> R) -> Result<JoinHandle<R>, io::Error> {
+        let Builder { name, stack_size } = self;
+        match start(f, stack_size, name) {
+            Ok(handle) => Ok(handle),
+            Err(status) => Err(io::Error::from_code(status, "could not start a thread")),
+        }
+    }
+}
+
+/// The name the running thread was given by `Builder::name`; `None` for the main thread and
+/// one started without a name.
+pub fn current_name() -> Option<String> {
+    let name = THREAD_NAME.replace(None);
+    let copy = name.clone();
+    THREAD_NAME.set(name);
+    copy
+}
+
+#[thread_local]
+static THREAD_NAME: Cell<Option<String>> = Cell::new(None);
+
+/// Start a thread running `f` with a stack of `stack` bytes, or give the system's error code.
+fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result<JoinHandle<R>, i32> {
+    unchecked {
+        let packet = alloc::<Packet<R>>(1);
+        packet.write(Packet { result: None, state: Atomic::new(RUNNING) });
+        let shared = SendPtr { ptr: packet };
+        let mut named = Some(name);
+        let job: send || = || {
+            THREAD_NAME.set(named.take().unwrap_or(None));
+            let value = f();
+            unchecked {
+                let packet = shared.ptr;
+                (*packet).result = Some(value);
+                if (*packet).state.swap(FINISHED) == DETACHED {
+                    drop_in_place(packet);
+                    dealloc(packet);
+                }
+            }
+        };
+        let boxed = alloc::<send ||>(1);
+        boxed.write(job);
+        // the systems refuse a stack below their least, or not a whole number of pages
+        let wanted = if stack < MIN_STACK_BYTES { MIN_STACK_BYTES } else { stack };
+        let stack = (wanted + MIN_STACK_BYTES - 1) / MIN_STACK_BYTES * MIN_STACK_BYTES;
+        let attr = alloc::<u8>(ATTR_BYTES);
+        pthread_attr_init(attr);
+        pthread_attr_setstacksize(attr, stack);
+        let mut thread: usize = 0;
+        let status = pthread_create(&mut thread as *usize, attr, thread_main, boxed as *u8);
+        pthread_attr_destroy(attr);
+        dealloc(attr);
+        if status != 0 {
+            // the thread never ran: what it would have owned goes here
+            drop_in_place(boxed);
+            dealloc(boxed);
+            drop_in_place(packet);
+            dealloc(packet);
+            return Err(status);
+        }
+        Ok(JoinHandle { thread, packet })
+    }
+}
+
+/// Run a closure on a new thread, with a value that is handed over to it.
+///
+/// A closure cannot give away a variable it captured, since it may be called again. What
+/// the thread is to own, and pass on or send somewhere, goes to it as the argument:
+///
+/// ```
+/// let lines: Vec<String> = read_lines();
+/// let worker = thread::spawn_with(lines, |lines| count_words(lines));
+/// ```
+pub fn spawn_with<T: Send, R: Send>(arg: T, f: send |T| -> R) -> JoinHandle<R> {
+    let mut handed = Some(arg);
+    spawn(|| match handed.take() {
+            Some(arg) => f(arg),
+            None => panic("a thread was started twice"),
+        })
+}
+
+/// Let other threads run before this one goes on.
+pub fn yield_now() {
+    unchecked {
+        sched_yield();
+    }
+}
+
+/// A number that tells the thread that asks apart from every other thread that is running.
+pub fn current_id() -> u64 {
+    unchecked { pthread_self() as u64 }
+}
+
+/// How many threads can run at the same time on this machine: the number of processors
+/// that are in use. At least 1.
+pub fn available_parallelism() -> usize {
+    let count = unchecked { sysconf(ONLINE_PROCESSORS) };
+    if count < 1 {
+        return 1;
+    }
+    count as usize
+}

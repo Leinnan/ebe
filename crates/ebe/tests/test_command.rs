@@ -1,0 +1,221 @@
+//! End-to-end test of `ebe test`.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const EBE: &str = env!("CARGO_BIN_EXE_ebe");
+
+struct Project {
+    root: PathBuf,
+}
+
+impl Project {
+    fn new(name: &str) -> Project {
+        let base = std::env::temp_dir().join(format!("ebe-test-cmd-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let out = Command::new(EBE).args(["new", "demo"]).current_dir(&base).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Project { root: dunce::canonicalize(base.join("demo")).unwrap() }
+    }
+
+    fn ebe(&self, args: &[&str]) -> Output {
+        Command::new(EBE)
+            .args(args)
+            .current_dir(&self.root)
+            .env("EBE_DAEMON_IDLE_SECS", "600")
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = Command::new(EBE).args(["daemon", "stop"]).current_dir(&self.root).output();
+        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+/// Standard output, without the run's duration (`; finished in 0.12s`).
+fn stdout(out: &Output) -> String {
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    match text.find("; finished in ") {
+        Some(at) => {
+            let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+            format!("{}{}", &text[..at], &text[end..])
+        }
+        None => text,
+    }
+}
+
+#[test]
+fn test_command_runs_reports_and_filters() {
+    let p = Project::new("tests");
+
+    // a new project has no tests yet
+    let out = p.ebe(&["test"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "running 0 tests\n\ntest result: ok. 0 passed; 0 failed\n");
+
+    std::fs::write(
+        p.root.join("src/main.ebe"),
+        "fn double(x: i32) -> i32 { x * 2 }\n\n\
+         fn main() {\n    println(\"{}\", double(2));\n}\n\n\
+         #[test]\nfn doubles_small_numbers() {\n    assert_eq(double(2), 4);\n}\n\n\
+         #[test]\nfn doubles_wrongly() {\n    println(\"checking\");\n    assert_eq(double(2), 5);\n}\n\n\
+         #[test]\nfn crashes() {\n    let v: Vec<i32> = Vec::new();\n    println(\"{}\", v[1]);\n}\n",
+    )
+    .unwrap();
+
+    let out = p.ebe(&["test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "running 3 tests\n\
+         test crashes ... FAILED\n\
+         test doubles_small_numbers ... ok\n\
+         test doubles_wrongly ... FAILED\n\
+         \n---- crashes ----\n\
+         panic at src/main.ebe:21: index out of bounds: the length is 0 but the index is 1\n\
+         \n---- doubles_wrongly ----\n\
+         checking\n\
+         panic at src/main.ebe:15: assertion `left == right` failed\n\
+         \x20 left: 4\n\
+         \x20right: 5\n\
+         \ntest result: FAILED. 1 passed; 2 failed\n"
+    );
+
+    let out = p.ebe(&["test", "small"]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "running 1 test\ntest doubles_small_numbers ... ok\n\ntest result: ok. 1 passed; 0 failed; 2 filtered out\n"
+    );
+
+    // several filters, whole names, leaving some out, one at a time
+    let out = p.ebe(&["test", "-j", "1", "--exact", "crashes", "doubles", "doubles_wrongly", "--skip", "wrong"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).starts_with("running 1 test\ntest crashes ... FAILED\n"), "{}", stdout(&out));
+    assert!(stdout(&out).ends_with("1 failed; 2 filtered out\n"), "{}", stdout(&out));
+
+    // listing runs nothing
+    let out = p.ebe(&["test", "--list", "doubles"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "doubles_small_numbers\ndoubles_wrongly\n");
+
+    // what passing tests printed, on request
+    let out = p.ebe(&["test", "--show-output", "doubles"]);
+    assert!(stdout(&out).contains("---- doubles_wrongly ----\nchecking\n"));
+
+    // JSON lines
+    let out = p.ebe(&["test", "--format", "json", "small"]);
+    assert!(out.status.success());
+    let events: Vec<serde_json::Value> = stdout(&out).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["name"], "doubles_small_numbers");
+    assert_eq!(events[2]["event"], "ok");
+
+    // the release profile builds a test executable of its own
+    let out = p.ebe(&["test", "--release", "small"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(p.root.join(".ebe/test/release/cranelift").exists());
+
+    // the program is unaffected
+    assert_eq!(stdout(&p.ebe(&["run"])), "4\n");
+
+    // a compile error is reported instead of running anything
+    std::fs::write(p.root.join("src/main.ebe"), "fn main() {}\n\n#[test]\nfn broken() {\n    nope();\n}\n").unwrap();
+    let out = p.ebe(&["test"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot find `nope` in this scope"));
+}
+
+#[test]
+fn renaming_a_program_to_the_previous_test_name_runs_the_program() {
+    let p = Project::new("renamed");
+    std::fs::write(p.root.join("src/main.ebe"), "fn main() { println(\"program\"); }\n#[test] fn smoke() {}\n").unwrap();
+    assert!(p.ebe(&["test"]).status.success());
+    std::fs::write(p.root.join("ebe.toml"), "[package]\nname = \"demo-test\"\n").unwrap();
+    for _ in 0..2 {
+        let out = p.ebe(&["run"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stdout(&out), "program\n");
+        let tests = p.ebe(&["test"]);
+        assert!(tests.status.success(), "{tests:?}");
+        assert!(stdout(&tests).contains("test smoke ... ok"));
+    }
+}
+
+#[test]
+fn a_slow_test_is_stopped() {
+    let p = Project::new("slow");
+    std::fs::write(
+        p.root.join("src/main.ebe"),
+        "use core::time::{sleep, Duration};\n\nfn main() {}\n\n#[test]\nfn sleeps() {\n    sleep(Duration::from_secs(20));\n}\n",
+    )
+    .unwrap();
+    let out = p.ebe(&["test", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "running 1 test\ntest sleeps ... FAILED\n\n---- sleeps ----\nnote: test timed out after 1s\n\ntest result: FAILED. 0 passed; 1 failed\n"
+    );
+}
+
+#[test]
+fn no_run_says_how_to_run_one_test() {
+    let p = Project::new("norun");
+    std::fs::create_dir_all(p.root.join("src/shapes")).unwrap();
+    std::fs::write(p.root.join("src/shapes/shapes.ebe"), "pub fn side() -> i32 { 2 }\n").unwrap();
+    std::fs::write(
+        p.root.join("src/shapes/shapes_test.ebe"),
+        "#[test]\nfn passes() {\n    assert_eq(side(), 2);\n}\n\n#[test]\nfn fails() {\n    assert_eq(side(), 3);\n}\n",
+    )
+    .unwrap();
+    let out = p.ebe(&["test", "--exact", "shapes::fails", "--no-run", "--format", "json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let test = &lines[0];
+    assert_eq!(test["name"], "shapes::fails");
+    assert_eq!(test["env"]["EBE_TEST_DIR"], "src/shapes");
+    // what it prints runs that test, and only that one
+    let mut command = Command::new(test["program"].as_str().unwrap());
+    command.args(test["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap())).current_dir(test["cwd"].as_str().unwrap());
+    for (key, value) in test["env"].as_object().unwrap() {
+        command.env(key, value.as_str().unwrap());
+    }
+    let ran = command.output().unwrap();
+    assert!(!ran.status.success());
+    assert!(String::from_utf8_lossy(&ran.stderr).contains("shapes_test.ebe:8"), "{}", String::from_utf8_lossy(&ran.stderr));
+    let out = p.ebe(&["test", "--no-run"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
+}
+
+#[test]
+fn doc_examples_run_as_tests() {
+    let p = Project::new("doctests");
+    std::fs::write(
+        p.root.join("src/main.ebe"),
+        "/// Twice `x`.\n///\n/// ```\n/// # let base = 3;\n/// assert_eq(double(base), 6);\n/// ```\n///\n/// ```should_panic\n/// assert_eq(double(1), 3);\n/// ```\n///\n/// ```ignore\n/// not code\n/// ```\n///\n/// ```no_run\n/// loop {}\n/// ```\nfn double(x: i32) -> i32 { x * 2 }\n\nfn main() {\n    println(\"{}\", double(2));\n}\n\n#[test]\nfn an_ordinary_test() {}\n",
+    )
+    .unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains("test doc_main_line_3 ... ok"), "{text}");
+    assert!(text.contains("test doc_main_line_8 ... ok"), "{text}");
+    assert!(text.contains("test doc_main_line_16 ... ok"), "{text}");
+    assert!(!text.contains("line_12") && !text.contains("an_ordinary_test ... ok"), "{text}");
+
+    // an example that does not compile is reported where it is written
+    std::fs::write(p.root.join("src/main.ebe"), "/// ```\n/// let s: str = double(1);\n/// ```\nfn double(x: i32) -> i32 { x * 2 }\n\nfn main() {}\n").unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(!out.status.success());
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(errors.contains("mismatched types") && errors.contains("src/main.ebe:2:"), "{errors}");
+    // the project's own tests are not run by --doc, nor examples by a plain run
+    let out = p.ebe(&["test"]);
+    assert!(stdout(&out).contains("running 0 tests"), "{}", stdout(&out));
+}

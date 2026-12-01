@@ -1,0 +1,85 @@
+//! The program from the design document, exercising most of the first slice at once. It is a
+//! package of its own as its types share names with those of the other programs.
+
+use core::fs;
+use core::io;
+use core::math::sqrt;
+use core::sync::Mutex;
+use core::testing::Test;
+
+#[copy]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+enum ParseError {
+    Empty,
+    BadDigit(u8),
+}
+
+enum AppError {
+    Parse(ParseError),
+    Io(io::Error),
+}
+
+impl Point {
+    pub fn len(&self) -> f64 {
+        sqrt(self.x * self.x + self.y * self.y)
+    }
+}
+
+fn parse(s: str) -> Result<i32, ParseError> {
+    if s.len() == 0 {
+        return Err(ParseError::Empty);
+    }
+    let mut n = 0;
+    for b in s.bytes() {
+        if b < 48 || b > 57 {
+            return Err(ParseError::BadDigit(b));
+        }
+        n = n * 10 + (b - 48) as i32;
+    }
+    Ok(n)
+}
+
+/// The lines the program would print.
+static PRINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn say(line: String) {
+    PRINTED.lock().push(line);
+}
+
+fn printed() -> String {
+    let lines = PRINTED.lock();
+    let mut all = String::new();
+    for line in lines.iter() {
+        if !all.is_empty() {
+            all.push_str("\n");
+        }
+        all.push_str(line.as_str());
+    }
+    all
+}
+
+fn sample(t: &mut Test) -> Result<(), AppError> {
+    let n = parse("123")?; // ParseError -> AppError::Parse
+    let mut v: Vec<i32> = Vec::new();
+    defer say(String::from("done"));
+    v.push(n);
+    let p = Point { x: 3.0, y: 4.0 };
+    say(format("n = {}, v = {}, p = {}, len = {}", n, v, p, p.len()));
+    let path = t.temp_dir().join("ebe-sample.txt");
+    fs::write_str(path.as_path(), "from ebe")?; // io::Error -> AppError::Io
+    say(fs::read_to_string(path.as_path())?);
+    fs::read_to_string("/nonexistent/file")?;
+    say(String::from("not reached"));
+    Ok(())
+}
+
+#[test]
+fn design_sample_program(t: &mut Test) {
+    let result = sample(t);
+    assert_eq(format("{}", result), "Err(Io(/nonexistent/file: not found))");
+    assert_eq(printed(), "n = 123, v = [123], p = Point { x: 3.0, y: 4.0 }, len = 5.0\nfrom ebe\ndone");
+}

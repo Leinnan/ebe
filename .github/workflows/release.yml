@@ -1,0 +1,176 @@
+name: Release
+
+# A tag `vX.Y.Z` builds `ebe` for every platform, checks that each binary can build and run
+# a program, and publishes a GitHub release with the archives, their checksums, build
+# provenance and the VS Code extension. Started by hand, it does all of that except
+# publishing, unless asked to.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a release (needs the version's section in CHANGELOG.md)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Version and notes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the tag against the workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=${{ inputs.publish }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Take the release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          awk -v want="## $version" '
+            $0 == want { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [[ ! -s notes.md ]]; then
+            if [[ "${{ steps.version.outputs.publish }}" == "true" ]]; then
+              echo "::error::CHANGELOG.md has no section '## $version'"
+              exit 1
+            fi
+            echo "No section for $version yet: a dry run." > notes.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin, archive: tar.gz }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: cargo build --locked --profile dist -p ebe --target ${{ matrix.target }}
+      # The binary on its own, as an install leaves it: it must build and run a program.
+      - name: Smoke test
+        shell: bash
+        run: |
+          exe=ebe
+          if [[ "$RUNNER_OS" == "Windows" ]]; then exe=ebe.exe; fi
+          bin="$GITHUB_WORKSPACE/target/${{ matrix.target }}/dist/$exe"
+          "$bin" --version
+          cd "$RUNNER_TEMP"
+          "$bin" new hello
+          cd hello
+          "$bin" run | tee out.txt
+          grep -q "Hello" out.txt
+          "$bin" daemon stop --all
+      - name: Package
+        shell: bash
+        run: |
+          name="ebe-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/${{ matrix.target }}/dist/ebe.exe" "dist/$name/"
+          else
+            cp "target/${{ matrix.target }}/dist/ebe" "dist/$name/"
+          fi
+          cp README.md CHANGELOG.md "dist/$name/"
+          cd dist
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ebe-${{ matrix.target }}
+          path: dist/ebe-${{ matrix.target }}.${{ matrix.archive }}
+
+  vscode:
+    name: VS Code extension
+    needs: gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - run: npm ci
+      - run: npm run package
+      - name: Name the package after its version only
+        run: mv ./*.vsix "ebe-vscode.vsix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ebe-vscode
+          path: editors/vscode/ebe-vscode.vsix
+
+  release:
+    name: Publish
+    needs: [gate, build, vscode]
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        working-directory: artifacts
+        run: sha256sum ebe-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "artifacts/ebe-*"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v${{ needs.gate.outputs.version }}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Ebe ${{ needs.gate.outputs.version }}" \
+            --notes-file artifacts/notes.md --verify-tag \
+            artifacts/ebe-* artifacts/SHA256SUMS

@@ -1,0 +1,100 @@
+//! What a failed `assert_eq` or `assert_ne` reports: both values as `{:?}` shows them, and
+//! where they differ. The compiler calls [assert_failed]; [diff_lines] is the line-by-line
+//! comparison it uses, which [core::testing::Test::golden] shows differences with too.
+
+/// Report a failed `assert_eq(left, right)` or `assert_ne`, and abort. The compiler calls it
+/// with the operator, both values, the message given (empty without one) and the place of
+/// the assertion.
+///
+/// Both values are shown as `{:?}` shows them. When text that spans lines differs, the lines
+/// are compared one by one; when long values on one line differ, a mark shows where.
+pub fn assert_failed<T>(op: str, left: &T, right: &T, message: str, location: str) -> ! {
+    let mut l = String::new();
+    debug_into(left, &mut l);
+    let mut r = String::new();
+    debug_into(right, &mut r);
+    let mut report = String::new();
+    format_into(&mut report, "assertion `left {} right` failed", op);
+    if !message.is_empty() {
+        format_into(&mut report, ": {}", message);
+    }
+    format_into(&mut report, "\n  left: {}\n right: {}", l, r);
+    if op == "==" {
+        let mut plain_left = String::new();
+        fmt_into(left, &mut plain_left);
+        let mut plain_right = String::new();
+        fmt_into(right, &mut plain_right);
+        if plain_left.contains("\n") || plain_right.contains("\n") {
+            report.push_str("\n\nline by line (- left, + right):");
+            diff_lines(&mut report, plain_left.as_str(), plain_right.as_str());
+        } else if l.len() >= 20 || r.len() >= 20 {
+            mark_difference(&mut report, l.as_str(), r.as_str());
+        }
+    }
+    panic_str(report.as_str(), location)
+}
+
+/// A line under two values on lines of their own (after `  left: ` and ` right: `) with a
+/// mark where they start to differ.
+fn mark_difference(out: &mut String, left: str, right: str) {
+    let a = left.chars().collect::<Vec<_>>();
+    let b = right.chars().collect::<Vec<_>>();
+    let mut at = 0;
+    while at < a.len() && at < b.len() && a[at] == b[at] {
+        at += 1;
+    }
+    out.push_str("\n        ");
+    let mut i = 0;
+    while i < at {
+        out.push_char(' ');
+        i += 1;
+    }
+    out.push_str("^ from here");
+}
+
+/// The lines of `left` and `right` in order, each on a line of its own and marked as in
+/// both (`  `), only in `left` (`- `) or only in `right` (`+ `), as few marked as can be.
+pub fn diff_lines(out: &mut String, left: str, right: str) {
+    let a = left.split("\n").collect::<Vec<_>>();
+    let b = right.split("\n").collect::<Vec<_>>();
+    let (n, m) = (a.len(), b.len());
+    if n * m > 4000000 {
+        out.push_str("\n(too many lines to compare)");
+        return;
+    }
+    // longest common subsequence of the lines from each pair of positions to the end
+    let width = m + 1;
+    let mut common: Vec<u32> = Vec::with_capacity((n + 1) * width);
+    let mut k = 0;
+    while k < (n + 1) * width {
+        common.push(0);
+        k += 1;
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let mut j = m;
+        while j > 0 {
+            j -= 1;
+            common[i * width + j] = if a[i] == b[j] {
+                common[(i + 1) * width + j + 1] + 1
+            } else {
+                common[(i + 1) * width + j].max(common[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            format_into(out, "\n  {}", a[i]);
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+            format_into(out, "\n- {}", a[i]);
+            i += 1;
+        } else {
+            format_into(out, "\n+ {}", b[j]);
+            j += 1;
+        }
+    }
+}

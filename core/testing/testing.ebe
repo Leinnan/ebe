@@ -1,0 +1,314 @@
+//! What a test can ask of the test runner. A test that takes a `&mut Test` can report
+//! failures without stopping, run subtests, clean up after itself, get a scratch directory
+//! and compare what it made with a file of the expected result.
+//!
+//! ```
+//! use core::testing::Test;
+//!
+//! #[test]
+//! fn parses_numbers(t: &mut Test) {
+//!     let cases = [("1", Some(1)), ("x", None), ("-0", Some(0))];
+//!     for (text, want) in cases {
+//!         t.run(text, |t: &mut Test| {
+//!             let got = text.parse_int().ok();
+//!             if got != want {
+//!                 t.error(format("parse({:?}) = {:?}, want {:?}", text, got, want));
+//!             }
+//!         });
+//!     }
+//! }
+//! ```
+//!
+//! A test runs in a process of its own, and a panic ends that process: when a subtest
+//! panics, or calls `fatal` or `skip`, the test ends there, with the subtests after it not
+//! run.
+//!
+//! A test is a function marked `#[test]` that takes nothing or a `&mut` [Test], and returns
+//! `()` or a `Result`; it fails when it panics or returns an `Err`. Tests sit next to the
+//! code they check or in the `_test.ebe` files of its package, and `ebe test` builds and
+//! runs them. The reporting methods take a `Message`: a `str` or a `String`.
+
+use core::Cell;
+use core::diff_lines;
+use core::env;
+use core::fs;
+use core::path::PathBuf;
+use core::process;
+use core::time::Instant;
+
+/// Text a test reports: a `str` or a `String`.
+pub trait Message {
+    /// The text itself.
+    fn text(&self) -> str;
+}
+
+impl Message for str {
+    fn text(&self) -> str {
+        *self
+    }
+}
+
+impl Message for String {
+    fn text(&self) -> str {
+        self.as_str()
+    }
+}
+
+/// A running test, or a subtest of one.
+pub struct Test {
+    /// `package::test`, and `/name` for each level of subtest.
+    name: String,
+    failed: bool,
+    /// What the subtests to run must contain, level by level (`ebe test parse/empty`).
+    filter: Vec<String>,
+    started: Instant,
+}
+
+// What a test cleans up when it ends: a list for the test and one for each subtest that is
+// running. A test ends in many places (a fatal failure stops the process), so the lists are
+// kept where every one of them can reach.
+#[thread_local]
+static CLEANUPS: Cell<Vec<Vec<|| -> ()>>> = Cell::new(Vec::new());
+
+// How many scratch directories the test has made.
+#[thread_local]
+static TEMP_DIRS: Cell<i32> = Cell::new(0);
+
+impl Test {
+    /// `package::test`, with `/name` for each subtest it is in.
+    pub fn name(&self) -> str {
+        self.name.as_str()
+    }
+
+    /// Whether the test has failed so far.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Report a failure and go on: the test fails when it ends.
+    #[track_caller]
+    pub fn error<M: Message>(&mut self, message: M) {
+        eprintln("{}: {}", caller_location(), message.text());
+        self.failed = true;
+    }
+
+    /// Mark the test failed without saying why, and go on.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Report a failure and end the test here, after its cleanups.
+    #[track_caller]
+    pub fn fatal<M: Message>(&mut self, message: M) -> ! {
+        eprintln("{}: {}", caller_location(), message.text());
+        self.failed = true;
+        end(1)
+    }
+
+    /// Show a line with the test's output: it is printed when the test fails, or with
+    /// `ebe test --show-output`.
+    #[track_caller]
+    pub fn log<M: Message>(&self, message: M) {
+        println("{}: {}", caller_location(), message.text());
+    }
+
+    /// End the test here as skipped, saying why: a test that needs what this machine does
+    /// not have. Its cleanups run.
+    pub fn skip<M: Message>(&mut self, reason: M) -> ! {
+        event(format("{{\"event\":\"skip\",\"reason\":{}}}", json_text(reason.text())));
+        end(0)
+    }
+
+    /// Run `body` as a subtest named `name`, which is reported on its own and can be
+    /// chosen by name (`ebe test parses/empty`). A failure in it fails this test too. The
+    /// result is whether the subtest passed; a subtest left out by the filter passes.
+    pub fn run(&mut self, name: str, body: |&mut Test| -> ()) -> bool {
+        if let Some(wanted) = self.filter.first() {
+            if !name.contains(wanted.as_str()) {
+                return true;
+            }
+        }
+        let mut sub = Test {
+            name: format("{}/{}", self.name, name),
+            failed: false,
+            filter: self.filter.iter().skip(1).map(|f: &String| f.clone()).collect(),
+            started: Instant::now(),
+        };
+        event(format("{{\"event\":\"start\",\"name\":{}}}", json_text(sub.name.as_str())));
+        push_cleanups();
+        body(&mut sub);
+        run_cleanups();
+        let status = if sub.failed { "failed" } else { "ok" };
+        event(format(
+                "{{\"event\":\"end\",\"name\":{},\"status\":\"{}\",\"exec_time\":{}}}",
+                json_text(sub.name.as_str()),
+                status,
+                sub.started.elapsed().as_secs_f64()
+            ));
+        if sub.failed {
+            self.failed = true;
+        }
+        !sub.failed
+    }
+
+    /// Run `f` when the test (or the subtest it is called in) ends, also when it fails or
+    /// is skipped, but not when it panics. What is added last runs first.
+    pub fn cleanup(&mut self, f: || -> ()) {
+        let mut all = CLEANUPS.replace(Vec::new());
+        if all.is_empty() {
+            all.push(Vec::new());
+        }
+        let last = all.len() - 1;
+        all[last].push(f);
+        CLEANUPS.replace(all);
+    }
+
+    /// A new, empty directory for the test to use, removed when the test ends. Each call
+    /// makes another.
+    #[track_caller]
+    pub fn temp_dir(&mut self) -> PathBuf {
+        let n = TEMP_DIRS.get() + 1;
+        TEMP_DIRS.set(n);
+        let dir = scratch().join(format("{}", n));
+        if let Err(e) = fs::create_dir_all(dir.as_path()) {
+            self.fatal(format("cannot make a scratch directory {}: {}", dir, e));
+        }
+        dir
+    }
+
+    /// Compare `actual` with the file `testdata/<file>` in the directory of the test's
+    /// package, which holds the result expected. `ebe test --update` writes `actual` to the
+    /// file instead, for a result that changed on purpose or a new test.
+    #[track_caller]
+    pub fn golden(&mut self, file: str, actual: str) {
+        let dir = match env::var("EBE_TEST_DIR") {
+            Some(dir) => PathBuf::from_string(dir).join("testdata"),
+            None => PathBuf::from("testdata"),
+        };
+        let path = dir.join(file);
+        if env::var("EBE_UPDATE").is_some() {
+            if let Err(e) = fs::create_dir_all(dir.as_path()) {
+                self.fatal(format("cannot make {}: {}", dir, e));
+            }
+            if let Err(e) = fs::write(path.as_path(), actual.bytes()) {
+                self.fatal(format("cannot write {}: {}", path, e));
+            }
+            return;
+        }
+        match fs::read_to_string(path.as_path()) {
+            Ok(expected) => {
+                if expected.as_str() != actual {
+                    let mut report = format("{} differs from what the test made (- expected, + actual):", path);
+                    diff_lines(&mut report, expected.as_str(), actual);
+                    report.push_str("\nrun `ebe test --update` to accept the new result");
+                    self.error(report);
+                }
+            }
+            Err(e) => self.error(format("cannot read {}: {}; run `ebe test --update` to write it", path, e)),
+        }
+    }
+}
+
+/// The directory the test's scratch directories go in.
+fn scratch() -> PathBuf {
+    match env::var("EBE_TEST_TEMP") {
+        Some(dir) => PathBuf::from_string(dir),
+        None => env::temp_dir().join(format("ebe-test-{}", process::id())),
+    }
+}
+
+fn push_cleanups() {
+    let mut all = CLEANUPS.replace(Vec::new());
+    all.push(Vec::new());
+    CLEANUPS.replace(all);
+}
+
+/// Run the cleanups of the innermost (sub)test that is running, last added first.
+fn run_cleanups() {
+    let mut all = CLEANUPS.replace(Vec::new());
+    let frame = all.pop();
+    CLEANUPS.replace(all);
+    if let Some(mut frame) = frame {
+        while let Some(f) = frame.pop() {
+            f();
+        }
+    }
+}
+
+/// End the test: run every cleanup, innermost first, remove the scratch directories and
+/// exit with `code`.
+fn end(code: i32) -> ! {
+    loop {
+        let all = CLEANUPS.replace(Vec::new());
+        let more = !all.is_empty();
+        CLEANUPS.replace(all);
+        if !more {
+            break;
+        }
+        run_cleanups();
+    }
+    if TEMP_DIRS.get() > 0 {
+        let _ = fs::remove_dir_all(scratch().as_path());
+    }
+    process::exit(code)
+}
+
+/// Tell the runner something about the test: a JSON object on a line of the file it
+/// named. The line is written at once, so that it is there even if the test aborts.
+fn event(line: String) {
+    if let Some(path) = env::var("EBE_TEST_EVENTS") {
+        let mut line = line;
+        line.push_str("\n");
+        let _ = fs::append(path.as_str(), line.as_str().bytes());
+    }
+}
+
+/// `text` as a JSON string.
+fn json_text(text: str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push_char('\\');
+            out.push_char(c);
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if (c as u32) < 32 {
+            out.push_str(format("\\u{:04x}", c as u32).as_str());
+        } else {
+            out.push_char(c);
+        }
+    }
+    out.push_char('"');
+    out
+}
+
+/// Start a test: the test executable calls this before it runs the test `name`, with its
+/// own arguments, the second of which says which subtests to run.
+fn begin(name: str, argc: i32, argv: **u8) -> Test {
+    let args = core::collect_args(argc, argv);
+    let filter: Vec<String> = match args.get(2) {
+        Some(f) => f.as_str().split('/').map(|part: str| String::from(part)).collect(),
+        None => Vec::new(),
+    };
+    push_cleanups();
+    Test { name: String::from(name), failed: false, filter, started: Instant::now() }
+}
+
+/// End a test that returned, with the exit code that says whether it passed.
+fn finish(t: Test) -> i32 {
+    end(if t.failed { 1 } else { 0 })
+}
+
+/// End a test that returned a `Result`: an `Err` fails it.
+fn finish_result<E>(t: Test, result: Result<(), E>) -> i32 {
+    let mut t = t;
+    if let Err(e) = result {
+        eprintln("Error: {}", e);
+        t.failed = true;
+    }
+    finish(t)
+}

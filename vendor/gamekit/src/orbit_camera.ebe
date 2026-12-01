@@ -1,0 +1,142 @@
+//! A third-person camera that orbits a target: the mouse turns it while the cursor is locked,
+//! the wheel zooms between two distances, and it follows the target smoothly.
+
+use raylib;
+use raylib::{Camera3D, Vector3};
+
+/// A camera that orbits a target at a distance, turned by the mouse and zoomed by the wheel.
+/// Call `update` every frame and draw with `camera()`.
+#[reflect]
+pub struct OrbitCamera {
+    /// The point looked at; set it to what the camera follows.
+    pub target: Vector3,
+    /// Turn around the vertical axis, in radians; at 0 the camera is on the +z side of the
+    /// target, looking along -z.
+    pub yaw: f32,
+    /// Angle above the horizon, in radians.
+    pub pitch: f32,
+    /// How far the camera is from the target, in world units.
+    pub distance: f32,
+    /// The nearest the wheel zooms in to; half the starting distance at first.
+    pub min_distance: f32,
+    /// The farthest the wheel zooms out to; twice the starting distance at first.
+    pub max_distance: f32,
+    /// The lowest the mouse tilts the camera, in radians above the horizon.
+    pub min_pitch: f32,
+    /// The highest the mouse tilts the camera, in radians above the horizon.
+    pub max_pitch: f32,
+    /// Radians per pixel of mouse movement.
+    pub sensitivity: f32,
+    /// How much one notch of the wheel changes the distance.
+    pub zoom_step: f32,
+    /// How quickly the camera catches up with its target; 0 jumps at once.
+    pub smoothing: f32,
+    /// The key that locks and frees the cursor; `KEY_NULL` keeps it always free.
+    pub lock_key: i32,
+    /// The vertical field of view, in degrees.
+    pub fovy: f32,
+    /// Whether `update` reads the mouse, the wheel and the lock key. Turn it off while
+    /// something else has the pointer, such as a debug panel; the camera still follows.
+    pub input: bool,
+    locked: bool,
+    focus: Vector3,
+}
+
+impl OrbitCamera {
+    /// A camera `distance` away from `target`, looking down at it from `pitch` radians.
+    pub fn new(target: Vector3, distance: f32, pitch: f32) -> OrbitCamera {
+        OrbitCamera {
+            target,
+            yaw: 0.0,
+            pitch,
+            distance,
+            min_distance: distance * 0.5,
+            max_distance: distance * 2.0,
+            min_pitch: 0.1,
+            max_pitch: 1.45,
+            sensitivity: 0.004,
+            zoom_step: 0.5,
+            smoothing: 12.0,
+            lock_key: raylib::KEY_SPACE,
+            fovy: 45.0,
+            input: true,
+            locked: false,
+            focus: target,
+        }
+    }
+
+    /// A camera placed like one at `position` looking at `target`.
+    pub fn looking_from(position: Vector3, target: Vector3) -> OrbitCamera {
+        let d = position - target;
+        let distance = d.length();
+        let pitch = (d.y / distance).asin();
+        let mut cam = OrbitCamera::new(target, distance, pitch);
+        cam.yaw = d.x.atan2(d.z);
+        cam
+    }
+
+    /// Whether the cursor is locked, turning the camera with the mouse.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Lock the cursor (hide it and turn with the mouse) or free it.
+    pub fn set_locked(&mut self, locked: bool) {
+        if locked == self.locked {
+            return;
+        }
+        self.locked = locked;
+        if locked {
+            raylib::disable_cursor();
+        } else {
+            raylib::enable_cursor();
+        }
+    }
+
+    /// Read this frame's input and follow the target.
+    pub fn update(&mut self, dt: f32) {
+        if self.input {
+            self.read_input();
+        }
+        if self.smoothing <= 0.0 {
+            self.focus = self.target;
+        } else {
+            let t = (self.smoothing * dt).min(1.0);
+            self.focus = self.focus.lerp(self.target, t);
+        }
+    }
+
+    /// The lock key, the mouse's turn while locked, and the wheel's zoom.
+    fn read_input(&mut self) {
+        if self.lock_key != raylib::KEY_NULL && raylib::is_key_pressed(self.lock_key) {
+            let locked = !self.locked;
+            self.set_locked(locked);
+        }
+        if self.locked {
+            let d = raylib::mouse_delta();
+            self.yaw -= d.x * self.sensitivity;
+            self.pitch = (self.pitch + d.y * self.sensitivity).clamp(self.min_pitch, self.max_pitch);
+        }
+        let wheel = raylib::mouse_wheel_move();
+        if wheel != 0.0 {
+            self.distance = (self.distance - wheel * self.zoom_step).clamp(self.min_distance, self.max_distance);
+        }
+    }
+
+    /// Jump straight to the target, as after a teleport.
+    pub fn snap(&mut self) {
+        self.focus = self.target;
+    }
+
+    /// Where the camera is.
+    pub fn position(&self) -> Vector3 {
+        let horizontal = self.distance * self.pitch.cos();
+        self.focus
+            + Vector3::new(horizontal * self.yaw.sin(), self.distance * self.pitch.sin(), horizontal * self.yaw.cos())
+    }
+
+    /// The raylib camera for drawing this frame.
+    pub fn camera(&self) -> Camera3D {
+        Camera3D::perspective(self.position(), self.focus, self.fovy)
+    }
+}

@@ -1,0 +1,201 @@
+//! Temporary files and directories with names no one else has, removed when they are
+//! dropped: [TempDir] and [TempFile]. Keep one with `keep`, or give a file its final name
+//! in one step with [TempFile::persist].
+
+use core::env;
+use core::io::{AsFd, Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use core::os::Fd;
+use core::path::{AsPath, Path, PathBuf};
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn mkdtemp(template: *u8) -> *u8;
+}
+
+/// `dir/prefixXXXXXX` with a NUL after it, for `mkstemp` and `mkdtemp` to fill in.
+fn template(dir: Path, prefix: str) -> Result<Vec<u8>, Error> {
+    if prefix.contains("/") {
+        return Err(Error::new(ErrorKind::InvalidInput, format("{}: a prefix with a `/` in it", prefix).as_str()));
+    }
+    let mut name = String::from(prefix);
+    name.push_str("XXXXXX");
+    let full = dir.join(name.as_str());
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(c_path(full.as_str())?.as_str().bytes());
+    Ok(out)
+}
+
+/// What `mkstemp` and `mkdtemp` filled in, without the NUL.
+fn filled(bytes: Vec<u8>) -> PathBuf {
+    let len = bytes.len() - 1;
+    PathBuf::from_string(String::from_utf8_lossy(bytes.as_slice()[0..len]))
+}
+
+/// A new directory with a name no one else has, removed with everything in it when this
+/// is dropped:
+///
+/// ```
+/// let scratch = TempDir::new("build-")?;
+/// fs::write_str(scratch.join("input.txt"), "...")?;
+/// // scratch and input.txt are gone at the end of the block
+/// ```
+pub struct TempDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempDir {
+    /// A directory in `env::temp_dir()` whose name starts with `prefix`.
+    pub fn new(prefix: str) -> Result<TempDir, Error> {
+        TempDir::new_in(env::temp_dir(), prefix)
+    }
+
+    /// A directory in `dir` whose name starts with `prefix`.
+    pub fn new_in<P: AsPath>(dir: P, prefix: str) -> Result<TempDir, Error> {
+        let mut bytes = template(dir.as_path(), prefix)?;
+        let made = unchecked { mkdtemp(bytes.as_mut_slice().ptr()) };
+        if made.is_null() {
+            return Err(Error::last(dir.as_path().as_str()));
+        }
+        Ok(TempDir { path: filled(bytes), keep: false })
+    }
+
+    /// Where the directory is.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+
+    /// A path inside the directory.
+    pub fn join<P: AsPath>(&self, more: P) -> PathBuf {
+        self.path.join(more.as_path())
+    }
+
+    /// Keep the directory: it is not removed, and the path is the caller's.
+    pub fn keep(self) -> PathBuf {
+        let mut me = self;
+        me.keep = true;
+        me.path.clone()
+    }
+
+    /// Remove the directory now, and report what goes wrong.
+    pub fn close(self) -> Result<(), Error> {
+        let mut me = self;
+        me.keep = true;
+        remove_dir_all(me.path.as_path())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove_dir_all(self.path.as_path());
+        }
+    }
+}
+
+/// A new file with a name no one else has, open for reading and writing, and removed
+/// when this is dropped unless `persist` gives it a name to keep. The file is made with
+/// permissions for its owner only.
+///
+/// ```
+/// let mut part = TempFile::new_in("downloads")?;
+/// part.write_all(bytes)?;
+/// part.persist("downloads/page.html")?;    // renamed in one step
+/// ```
+pub struct TempFile {
+    file: File,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempFile {
+    /// A file in `env::temp_dir()`.
+    pub fn new() -> Result<TempFile, Error> {
+        TempFile::with_prefix(env::temp_dir(), ".tmp")
+    }
+
+    /// A file in `dir`: on the same file system as the files there, so that `persist` can
+    /// rename it over one of them.
+    pub fn new_in<P: AsPath>(dir: P) -> Result<TempFile, Error> {
+        TempFile::with_prefix(dir.as_path(), ".tmp")
+    }
+
+    /// A file in `dir` whose name starts with `prefix`.
+    pub fn with_prefix<P: AsPath>(dir: P, prefix: str) -> Result<TempFile, Error> {
+        let mut bytes = template(dir.as_path(), prefix)?;
+        let raw = unchecked { mkstemp(bytes.as_mut_slice().ptr()) };
+        if raw < 0 {
+            return Err(Error::last(dir.as_path().as_str()));
+        }
+        let path = filled(bytes);
+        let fd = Fd::from_raw(raw);
+        if let Err(code) = fd.set_cloexec(true) {
+            return Err(Error::from_code(code, path.as_str()));
+        }
+        Ok(TempFile { file: File { fd, path: String::from(path.as_str()) }, path, keep: false })
+    }
+
+    /// Where the file is, under its made-up name.
+    pub fn path(&self) -> Path {
+        self.path.as_path()
+    }
+
+    /// The open file.
+    pub fn file(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    /// Give the file the name `to`, replacing a file that is there in one step, and keep it.
+    /// The result is the file, still open.
+    pub fn persist<P: AsPath>(self, to: P) -> Result<File, Error> {
+        let mut me = self;
+        rename(me.path.as_path(), to.as_path())?;
+        me.keep = true;
+        let fd = core::replace(&mut me.file.fd, Fd::from_raw(-1));
+        Ok(File { fd, path: String::from(to.as_path().as_str()) })
+    }
+
+    /// Keep the file where it is, under its made-up name.
+    pub fn keep(self) -> (File, PathBuf) {
+        let mut me = self;
+        me.keep = true;
+        let fd = core::replace(&mut me.file.fd, Fd::from_raw(-1));
+        (File { fd, path: String::from(me.path.as_str()) }, me.path.clone())
+    }
+}
+
+impl Read for TempFile {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        self.file.read(buffer)
+    }
+}
+
+impl Write for TempFile {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl Seek for TempFile {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        self.file.seek(to)
+    }
+}
+
+impl AsFd for TempFile {
+    fn fd(&self) -> i32 {
+        self.file.fd.raw()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = remove_file(self.path.as_path());
+        }
+    }
+}

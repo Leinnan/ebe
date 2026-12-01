@@ -1,0 +1,241 @@
+//! UDP: single messages to and from any address, with a [UdpSocket]. Messages may arrive
+//! out of order, twice or not at all; a socket can also join multicast groups.
+
+use core::io::{AsFd, Error, ErrorKind};
+use core::time::Duration;
+
+/// A UDP socket: single messages to and from any address, which may arrive out of order
+/// or not at all.
+///
+/// ```
+/// let socket = UdpSocket::bind("127.0.0.1", 0)?;
+/// socket.send_to("ping".bytes(), SocketAddr::parse("127.0.0.1:9000").unwrap())?;
+/// let mut room: [u8; 512] = [0; 512];
+/// let got = socket.recv_from(room.as_mut_slice())?;
+/// println("{} bytes from {}", got.len, got.from);
+/// ```
+pub struct UdpSocket {
+    socket: Socket,
+}
+
+/// A message that a `UdpSocket` received: how long it is, and who sent it.
+pub struct Received {
+    /// How many bytes of the buffer the message filled.
+    pub len: usize,
+    /// The address it came from.
+    pub from: SocketAddr,
+}
+
+impl UdpSocket {
+    /// A socket on a port of this machine; see `TcpListener::bind` for `host` and port 0.
+    pub fn bind(host: str, port: u16) -> Result<UdpSocket, Error> {
+        let what = format("{}:{}", host, port);
+        Ok(UdpSocket { socket: bound(bind_addresses(host, port)?, what.as_str(), DATAGRAM)? })
+    }
+
+    /// A socket on an address.
+    pub fn bind_addr(address: SocketAddr) -> Result<UdpSocket, Error> {
+        let mut one: Vec<SocketAddr> = Vec::new();
+        one.push(address);
+        let what = format("{}", address);
+        Ok(UdpSocket { socket: bound(one, what.as_str(), DATAGRAM)? })
+    }
+
+    /// The address the socket is on.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        let raw = self.socket.local()?;
+        Ok(SocketAddr::from_raw(&raw).unwrap())
+    }
+
+    /// The port the socket is on.
+    pub fn port(&self) -> u16 {
+        match self.local_addr() {
+            Ok(address) => address.port(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Send one message to an address. The result is how much of it was sent, which is all
+    /// of it or an error.
+    pub fn send_to(&self, bytes: [u8], to: SocketAddr) -> Result<usize, Error> {
+        if self.socket.family == AF_INET && !to.is_ipv4() {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: an IPv6 address for an IPv4 socket", to).as_str()));
+        }
+        let mut raw = to.to_raw(self.socket.family);
+        match self.socket.send_to(bytes, &mut raw) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.socket.error(code, format("{}", to).as_str())),
+        }
+    }
+
+    /// Send one message to a port of a host given by name, at the first of its addresses
+    /// this socket can reach.
+    pub fn send_to_host(&self, bytes: [u8], host: str, port: u16) -> Result<usize, Error> {
+        let what = format("{}:{}", host, port);
+        first_working(resolve(host, port)?, what.as_str(), |address| self.send_to(bytes, address))
+    }
+
+    /// Wait for a message and put it into `buffer`; what does not fit is lost.
+    pub fn recv_from(&self, buffer: [mut u8]) -> Result<Received, Error> {
+        match self.socket.recv_from(buffer) {
+            Ok((len, raw)) => {
+                let from = SocketAddr::from_raw(&raw).unwrap_or(SocketAddr::v4(Ipv4Addr::unspecified(), 0));
+                Ok(Received { len, from })
+            }
+            Err(code) => Err(self.socket.error(code, "receiving a message")),
+        }
+    }
+
+    /// Send to, and receive from, only `to` from now on: `send` and `recv` need no address.
+    pub fn connect(&self, to: SocketAddr) -> Result<(), Error> {
+        let mut raw = to.to_raw(self.socket.family);
+        match self.socket.connect(&mut raw, None) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", to) }),
+        }
+    }
+
+    /// Send one message to the address of `connect`.
+    pub fn send(&self, bytes: [u8]) -> Result<usize, Error> {
+        match self.socket.send(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.socket.error(code, "sending a message")),
+        }
+    }
+
+    /// Wait for a message from the address of `connect`.
+    pub fn recv(&self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.socket.recv(buffer, 0) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(self.socket.error(code, "receiving a message")),
+        }
+    }
+
+    /// The address of `connect`.
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> {
+        let raw = self.socket.peer()?;
+        Ok(SocketAddr::from_raw(&raw).unwrap())
+    }
+
+    /// Give up on a receive that takes longer than `limit`, with `ErrorKind::TimedOut`.
+    pub fn set_read_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, false, limit)
+    }
+
+    /// Give up on a send that takes longer than `limit`.
+    pub fn set_write_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(false, true, limit)
+    }
+
+    /// The same limit for receiving and sending.
+    pub fn set_timeout(&self, limit: Option<Duration>) -> Result<(), Error> {
+        self.socket.set_timeouts(true, true, limit)
+    }
+
+    /// Whether messages may go to a broadcast address such as `255.255.255.255`.
+    pub fn set_broadcast(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_flag(SOL_SOCKET, SO_BROADCAST, on)
+    }
+
+    /// How many routers a message may pass.
+    pub fn set_ttl(&self, hops: u32) -> Result<(), Error> {
+        if self.socket.family == AF_INET6 {
+            return self.socket.set_int(IPPROTO_IPV6, IPV6_UNICAST_HOPS, hops as i32);
+        }
+        self.socket.set_int(IPPROTO_IP, IP_TTL, hops as i32)
+    }
+
+    /// Receive the messages sent to the IPv4 multicast `group`, on the network that
+    /// `interface` is an address of (`Ipv4Addr::unspecified()` lets the system choose).
+    pub fn join_multicast_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<(), Error> {
+        self.membership_v4(IP_ADD_MEMBERSHIP, group, interface)
+    }
+
+    /// Stop receiving what is sent to `group`, as joined with `join_multicast_v4`.
+    pub fn leave_multicast_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<(), Error> {
+        self.membership_v4(IP_DROP_MEMBERSHIP, group, interface)
+    }
+
+    fn membership_v4(&self, option: i32, group: Ipv4Addr, interface: Ipv4Addr) -> Result<(), Error> {
+        let mut request: [u8; 8] = [0; 8];
+        let g = group.octets();
+        let i = interface.octets();
+        let mut k = 0;
+        while k < 4 {
+            request[k] = g[k];
+            request[4 + k] = i[k];
+            k += 1;
+        }
+        let status = unchecked {
+            setsockopt(self.socket.raw(), IPPROTO_IP, option, request.as_mut_slice().ptr(), 8)
+        };
+        if status != 0 {
+            return Err(Error::last(format("multicast group {}", group).as_str()));
+        }
+        Ok(())
+    }
+
+    /// Receive the messages sent to the IPv6 multicast `group`, on the network interface
+    /// with number `interface` (0 lets the system choose).
+    pub fn join_multicast_v6(&self, group: Ipv6Addr, interface: u32) -> Result<(), Error> {
+        self.membership_v6(IPV6_JOIN_GROUP, group, interface)
+    }
+
+    /// Stop receiving what is sent to `group`, as joined with `join_multicast_v6`.
+    pub fn leave_multicast_v6(&self, group: Ipv6Addr, interface: u32) -> Result<(), Error> {
+        self.membership_v6(IPV6_LEAVE_GROUP, group, interface)
+    }
+
+    fn membership_v6(&self, option: i32, group: Ipv6Addr, interface: u32) -> Result<(), Error> {
+        let mut request: [u8; 20] = [0; 20];
+        let g = group.octets();
+        let mut k = 0;
+        while k < 16 {
+            request[k] = g[k];
+            k += 1;
+        }
+        // the number of the interface, in the order of this machine
+        request[16] = interface as u8;
+        request[17] = (interface >> 8) as u8;
+        request[18] = (interface >> 16) as u8;
+        request[19] = (interface >> 24) as u8;
+        let status = unchecked {
+            setsockopt(self.socket.raw(), IPPROTO_IPV6, option, request.as_mut_slice().ptr(), 20)
+        };
+        if status != 0 {
+            return Err(Error::last(format("multicast group {}", group).as_str()));
+        }
+        Ok(())
+    }
+
+    /// Whether messages this socket sends to a multicast group come back to it.
+    pub fn set_multicast_loop_v4(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_flag(IPPROTO_IP, IP_MULTICAST_LOOP, on)
+    }
+
+    /// How many routers a multicast message may pass; 1, the local network, at first.
+    pub fn set_multicast_ttl_v4(&self, hops: u32) -> Result<(), Error> {
+        self.socket.set_int(IPPROTO_IP, IP_MULTICAST_TTL, hops as i32)
+    }
+
+    /// Whether `recv_from` fails with `ErrorKind::WouldBlock` instead of waiting.
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> {
+        self.socket.set_nonblocking(on)
+    }
+
+    /// A second handle on the same socket, for another thread.
+    pub fn try_clone(&self) -> Result<UdpSocket, Error> {
+        Ok(UdpSocket { socket: self.socket.try_clone()? })
+    }
+
+    /// The error the socket ran into, if any, and forget it.
+    pub fn take_error(&self) -> Option<Error> {
+        self.socket.take_error()
+    }
+}
+
+impl AsFd for UdpSocket {
+    fn fd(&self) -> i32 {
+        self.socket.raw()
+    }
+}

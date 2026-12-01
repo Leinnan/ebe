@@ -1,0 +1,277 @@
+//! Iterators: types of their own that implement `Iterator`, `for` loops over them, and the
+//! adapters of the library.
+
+use core::SliceIter;
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers that something happened, for a test to check when it did.
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(", ");
+    }
+    events.push_str(event);
+}
+
+/// What happened since the last call, in order.
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+struct Countdown { from: i32 }
+
+impl Iterator for Countdown {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.from == 0 {
+            return None;
+        }
+        self.from -= 1;
+        Some(self.from + 1)
+    }
+}
+
+impl Drop for Countdown {
+    fn drop(&mut self) {
+        note(format("countdown dropped at {}", self.from).as_str());
+    }
+}
+
+struct Noisy { id: i32 }
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        note(format("drop {}", self.id).as_str());
+    }
+}
+
+fn first_even(from: i32) -> i32 {
+    for n in count(from) {
+        if n % 2 == 0 {
+            return n;
+        }
+    }
+    0
+}
+
+fn count(from: i32) -> Countdown { Countdown { from } }
+
+fn drain<I: Iterator<Item = i32>>(it: &mut I) -> i32 {
+    let mut sum = 0;
+    for n in it {
+        sum += n;
+    }
+    sum
+}
+
+#[test]
+fn for_loops_over_iterators() {
+    for n in count(3) {
+        note(format("{}", n).as_str());
+    }
+    assert_eq(taken(), "3, 2, 1, countdown dropped at 0");
+    for n in (Countdown { from: 9 }) {
+        if n < 8 {
+            break;
+        }
+        note(format("{}", n).as_str());
+    }
+    assert_eq(taken(), "9, 8, countdown dropped at 6");
+    assert_eq(first_even(5), 4);
+    assert_eq(taken(), "countdown dropped at 3");
+
+    // an iterator that is only borrowed goes on afterwards
+    {
+        let mut rest = count(5);
+        for n in &mut rest {
+            if n == 4 {
+                break;
+            }
+        }
+        assert_eq(rest.next(), Some(3));
+        assert_eq(drain(&mut rest), 3);
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "countdown dropped at 0");
+
+    let mut words = Vec::new();
+    words.push("a");
+    words.push("b");
+    words.push("c");
+    let mut out = String::new();
+    for (i, word) in words.iter().enumerate() {
+        format_into(&mut out, "{}={} ", i, word);
+    }
+    for word in words.iter().filter(|w| **w != "b") {
+        format_into(&mut out, "{} ", word);
+    }
+    assert_eq(out, "0=a 1=b 2=c a c ");
+
+    let mut totals: Map<str, i32> = Map::new();
+    totals.insert("x", 1);
+    let mut seen = 0;
+    for (key, value) in totals.iter() {
+        seen += *value + key.len() as i32;
+    }
+    assert_eq(seen, 2);
+
+    let mut numbers = Vec::new();
+    numbers.push(1);
+    numbers.push(2);
+    for n in numbers.iter_mut() {
+        *n = *n * 10;
+    }
+    assert_eq(numbers.as_slice(), [10, 20].as_slice());
+    assert_eq(SliceIter::over([7, 8].as_slice()).count(), 2);
+
+    // values taken out one by one; what is left over is dropped with the iterator
+    let mut noisy = Vec::new();
+    noisy.push(Noisy { id: 1 });
+    noisy.push(Noisy { id: 2 });
+    noisy.push(Noisy { id: 3 });
+    for item in noisy.into_iter() {
+        note(format("got {}", item.id).as_str());
+        if item.id == 2 {
+            break;
+        }
+    }
+    assert_eq(taken(), "got 1, drop 1, got 2, drop 2, drop 3");
+}
+
+struct Item { name: str, price: i64 }
+
+fn squares(limit: i32) -> Vec<i32> {
+    let mut all = Vec::new();
+    for n in 0..limit {
+        all.push(n);
+    }
+    all.into_iter().map(|n| n * n).filter(|n| *n % 2 == 0).collect()
+}
+
+#[test]
+fn iterators_instead_of_lists() {
+    let mut items = Vec::new();
+    items.push(Item { name: "pear", price: 40 });
+    items.push(Item { name: "fig", price: 15 });
+    items.push(Item { name: "apple", price: 25 });
+    let names = items.iter().filter(|i| i.price > 20).map(|i| i.name).collect::<Vec<_>>();
+    let total = items.iter().fold(0, |sum, i| sum + i.price);
+    assert_eq(format("{} {} {}", names, total, squares(7)), "[pear, apple] 80 [0, 4, 16, 36]");
+    assert(items.iter().any(|i| i.price > 30));
+    assert(!items.iter().all(|i| i.price > 30));
+    assert_eq(items.iter().position(|i| i.name == "fig"), Some(1));
+    assert_eq(items.iter().count(), 3);
+    let cheap = match items.iter().find(|i| i.price < 20) {
+        Some(item) => item.name,
+        None => "none",
+    };
+    assert_eq(cheap, "fig");
+    let mut labels = String::new();
+    let out = &mut labels;
+    items.iter().enumerate().each(|pair| format_into(out, "{}:{} ", pair.0, pair.1.name));
+    assert_eq(labels, "0:pear 1:fig 2:apple ");
+    let mut scores: Map<str, i32> = Map::new();
+    scores.insert("ann", 3);
+    scores.insert("bo", 9);
+    assert_eq(scores.iter().map(|entry| *entry.1).fold(0, |a, b| a + b), 12);
+}
+
+struct Descending { from: i32 }
+
+impl Iterator for Descending {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.from == 0 {
+            return None;
+        }
+        self.from -= 1;
+        Some(self.from + 1)
+    }
+}
+
+// some iterator over numbers, whichever: the caller does not get to know
+fn numbers(down: bool, limit: i32) -> Box<dyn Iterator<Item = i32>> {
+    if down {
+        return Box::new(Descending { from: limit });
+    }
+    let mut up = Vec::new();
+    for n in 0..limit {
+        up.push(n);
+    }
+    Box::new(up.into_iter().map(|n| n * 10))
+}
+
+fn sum(it: &mut dyn Iterator<Item = i32>) -> i32 {
+    let mut total = 0;
+    while let Some(n) = it.next() {
+        total += n;
+    }
+    total
+}
+
+#[test]
+fn boxed_iterators() {
+    assert_eq(format("{} {}", numbers(true, 3).collect::<Vec<_>>(), numbers(false, 3).collect::<Vec<_>>()), "[3, 2, 1] [0, 10, 20]");
+    let mut evens = numbers(true, 6).filter(|n| *n % 2 == 0);
+    assert_eq(evens.next(), Some(6));
+    assert_eq(format("{}", evens.map(|n| n + 1).collect::<Vec<_>>()), "[5, 3]");
+    let mut rest = numbers(false, 4);
+    assert_eq(rest.next(), Some(0));
+    assert_eq(sum(rest.as_mut()), 60);
+    let mut out = String::new();
+    for n in numbers(true, 2) {
+        format_into(&mut out, "{} ", n);
+    }
+    assert_eq(out, "2 1 ");
+    let mut direct = Descending { from: 4 };
+    assert_eq(sum(&mut direct), 10);
+}
+
+/// A collection of its own that `collect` can build.
+struct Tally { total: i64, count: usize }
+
+impl FromIterator<i64> for Tally {
+    fn from_iter<I: Iterator<Item = i64>>(mut items: I) -> Tally {
+        let mut tally = Tally { total: 0, count: 0 };
+        while let Some(n) = items.next() {
+            tally.total += n;
+            tally.count += 1;
+        }
+        tally
+    }
+}
+
+struct Settings { width: i32, title: String, tags: Vec<str> }
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { width: 80, title: Default::default(), tags: Default::default() }
+    }
+}
+
+fn fresh<T: Default>() -> T {
+    T::default()
+}
+
+#[test]
+fn collecting_into_types_of_your_own() {
+    let items = [Item { name: "pen", price: 3 }, Item { name: "ink", price: 12 }];
+    let tally: Tally = items.iter().map(|i| i.price).collect();
+    assert_eq((tally.total, tally.count), (15, 2));
+    let names = items.iter().map(|i| i.name).collect::<Set<_>>();
+    assert(names.contains(&"ink"));
+    let prices: Map<str, i64> = items.iter().map(|i| (i.name, i.price)).collect();
+    assert_eq(prices.get(&"pen"), Some(&3));
+    let shout: String = "quiet".chars().map(|c| c.to_upper()).collect();
+    assert_eq(shout.as_str(), "QUIET");
+    let s: Settings = fresh();
+    assert_eq((s.width, s.title.len(), s.tags.len()), (80, 0, 0));
+    assert_eq(fresh::<Option<i32>>(), None);
+    let (small, big) = items.iter().map(|i| i.price).partition(|p| *p < 10);
+    assert_eq((small.len(), big.len()), (1, 1));
+}

@@ -1,0 +1,494 @@
+//! Reading HTTP/1.1 messages: heads from bytes as they arrive, and bodies in their
+//! framings, within [Limits]. The client and the server are made of these, and so is any
+//! code that speaks HTTP over a connection of its own.
+
+use core::io;
+use core::io::{BufRead, ErrorKind, Read};
+
+/// How large a message may be before reading it is given up.
+#[copy]
+pub struct Limits {
+    /// The request or status line and the headers together.
+    pub head_bytes: usize,
+    /// How many headers there may be.
+    pub headers: usize,
+    /// A body read whole into memory.
+    pub body_bytes: u64,
+}
+
+impl Limits {
+    /// 64 KiB of head, 100 headers, 16 MiB of body.
+    pub fn standard() -> Limits {
+        Limits { head_bytes: 65536, headers: 100, body_bytes: 16777216 }
+    }
+}
+
+/// The start of a request: its line and headers.
+pub struct RequestHead {
+    /// What the request asks the server to do.
+    pub method: Method,
+    /// What the request line asks for, as written: `/path?query`, or a whole URL.
+    pub target: String,
+    /// 1 for HTTP/1.1, 0 for HTTP/1.0.
+    pub minor_version: u8,
+    /// The headers, in order.
+    pub headers: Headers,
+}
+
+/// The start of a response: its status line and headers.
+pub struct ResponseHead {
+    /// 1 for HTTP/1.1, 0 for HTTP/1.0.
+    pub minor_version: u8,
+    /// The status code: 200, 404, ...
+    pub status: u16,
+    /// The words after the status, such as `Not Found`.
+    pub reason: String,
+    /// The headers, in order.
+    pub headers: Headers,
+}
+
+/// Where the head of a message in `bytes` ends: just after its empty line. `None` when it
+/// has not all arrived.
+fn head_end(bytes: [u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            // an empty line: LF LF or LF CR LF
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                return Some(i + 2);
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                return Some(i + 3);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The lines of a head, without their line ends, and without the empty line.
+fn head_lines(bytes: [u8]) -> Result<Vec<str>, Error> {
+    let text = match str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return Err(malformed("a head that is not UTF-8")),
+    };
+    let mut lines: Vec<str> = Vec::new();
+    for line in text.split("\n") {
+        let line = if line.ends_with("\r") { line.slice(0, line.len() - 1) } else { line };
+        if line.is_empty() {
+            break;
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+fn is_token_byte(b: u8) -> bool {
+    core::encoding::is_unreserved(b) || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|'
+}
+
+fn is_token(text: str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    for b in text.bytes() {
+        if !is_token_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_headers(lines: [str], limits: Limits) -> Result<Headers, Error> {
+    if lines.len() > limits.headers {
+        return Err(Error::TooLarge(format("more than {} headers", limits.headers)));
+    }
+    let mut headers = Headers::new();
+    for line in lines.iter() {
+        let line = *line;
+        if line.starts_with(" ") || line.starts_with("\t") {
+            // a header folded over lines: no longer allowed, and a way to smuggle requests
+            return Err(malformed("a header folded over two lines"));
+        }
+        let (name, value) = match line.split_once(":") {
+            Some(pair) => pair,
+            None => return Err(malformed(format("a header line without `:`: {}", line).as_str())),
+        };
+        // a name with space before its colon is how requests are smuggled past proxies
+        if !is_token(name) {
+            return Err(malformed(format("`{}` is not a header name", name).as_str()));
+        }
+        headers.add(name, value.trim());
+    }
+    Ok(headers)
+}
+
+fn parse_version(text: str) -> Result<u8, Error> {
+    if text == "HTTP/1.1" {
+        return Ok(1);
+    }
+    if text == "HTTP/1.0" {
+        return Ok(0);
+    }
+    Err(malformed(format("`{}` is not HTTP/1.0 or HTTP/1.1", text).as_str()))
+}
+
+/// Read the head of a request from the start of `bytes`: the head, and how many bytes it
+/// took, or `None` when it has not all arrived.
+pub fn parse_request_head(all: [u8], limits: Limits) -> Result<Option<(RequestHead, usize)>, Error> {
+    // an empty line or two before a request is to be ignored
+    let mut skip = 0;
+    while skip < all.len() && (all[skip] == b'\r' || all[skip] == b'\n') {
+        skip += 1;
+    }
+    let bytes = all[skip..all.len()];
+    let end = match head_end(bytes) {
+        Some(end) => end,
+        None => {
+            if bytes.len() > limits.head_bytes {
+                return Err(Error::TooLarge(String::from("the head of a request")));
+            }
+            return Ok(None);
+        }
+    };
+    if end > limits.head_bytes {
+        return Err(Error::TooLarge(String::from("the head of a request")));
+    }
+    let lines = head_lines(bytes[0..end])?;
+    if lines.len() == 0 {
+        return Err(malformed("an empty request"));
+    }
+    let words = lines[0].split(" ").collect::<Vec<_>>();
+    if words.len() != 3 || !is_token(words[0]) || words[1].is_empty() {
+        return Err(malformed(format("`{}` is not a request line", lines[0]).as_str()));
+    }
+    let minor_version = parse_version(words[2])?;
+    let headers = parse_headers(lines.as_slice()[1..lines.len()], limits)?;
+    let head = RequestHead { method: Method::parse(words[0]), target: String::from(words[1]), minor_version, headers };
+    Ok(Some((head, skip + end)))
+}
+
+/// Read the head of a response from the start of `bytes`, as `parse_request_head` does.
+pub fn parse_response_head(bytes: [u8], limits: Limits) -> Result<Option<(ResponseHead, usize)>, Error> {
+    let end = match head_end(bytes) {
+        Some(end) => end,
+        None => {
+            if bytes.len() > limits.head_bytes {
+                return Err(Error::TooLarge(String::from("the head of a response")));
+            }
+            return Ok(None);
+        }
+    };
+    if end > limits.head_bytes {
+        return Err(Error::TooLarge(String::from("the head of a response")));
+    }
+    let lines = head_lines(bytes[0..end])?;
+    if lines.len() == 0 {
+        return Err(malformed("an empty response"));
+    }
+    let line = lines[0];
+    let (version, rest) = match line.split_once(" ") {
+        Some(pair) => pair,
+        None => return Err(malformed(format("`{}` is not a status line", line).as_str())),
+    };
+    let minor_version = parse_version(version)?;
+    let (code, reason) = match rest.split_once(" ") {
+        Some(pair) => pair,
+        None => (rest, ""),
+    };
+    let status = match code.parse_uint() {
+        Ok(n) => {
+            if code.len() != 3 || n < 100 {
+                return Err(malformed(format("`{}` is not a status", code).as_str()));
+            }
+            n as u16
+        }
+        Err(_) => return Err(malformed(format("`{}` is not a status", code).as_str())),
+    };
+    let headers = parse_headers(lines.as_slice()[1..lines.len()], limits)?;
+    Ok(Some((ResponseHead { minor_version, status, reason: String::from(reason), headers }, end)))
+}
+
+/// Read a head from `input`, whichever kind `parse` reads: it is given what has arrived so
+/// far, and more is read until it has a head. `None` when the input ends before anything.
+fn read_head<R: BufRead, H>(input: &mut R, limits: Limits, parse: |[u8], Limits| -> Result<Option<(H, usize)>, Error>) -> Result<Option<H>, Error> {
+    let mut gathered: Vec<u8> = Vec::new();
+    loop {
+        let available = match input.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        if available.len() == 0 {
+            if gathered.is_empty() {
+                return Ok(None);
+            }
+            return Err(malformed("the connection closed in the middle of a head"));
+        }
+        let before = gathered.len();
+        gathered.extend_from_slice(available);
+        match parse(gathered.as_slice(), limits)? {
+            Some((head, used)) => {
+                // only what belongs to the head is taken from the input
+                input.consume(used - before);
+                return Ok(Some(head));
+            }
+            None => {
+                let count = available.len();
+                input.consume(count);
+            }
+        }
+    }
+}
+
+/// Read the head of the next request on a connection; `None` when the client closed it.
+pub fn read_request_head<R: BufRead>(input: &mut R, limits: Limits) -> Result<Option<RequestHead>, Error> {
+    read_head(input, limits, |bytes, limits| parse_request_head(bytes, limits))
+}
+
+/// Read the head of a response.
+pub fn read_response_head<R: BufRead>(input: &mut R, limits: Limits) -> Result<ResponseHead, Error> {
+    match read_head(input, limits, |bytes, limits| parse_response_head(bytes, limits))? {
+        Some(head) => Ok(head),
+        None => Err(malformed("the connection closed before a response")),
+    }
+}
+
+/// How the body of a message is told apart from what follows it.
+#[copy]
+pub enum Framing {
+    /// No body.
+    Empty,
+    /// This many bytes.
+    Length(u64),
+    /// Pieces, each with its size, until one of size zero.
+    Chunked,
+    /// Everything until the connection closes: only a response can have this.
+    UntilClose,
+}
+
+/// How the body of a request is framed, from its headers.
+pub fn request_framing(headers: &Headers) -> Result<Framing, Error> {
+    if let Some(framing) = coded_framing(headers)? {
+        return Ok(framing);
+    }
+    Ok(Framing::Empty)
+}
+
+/// How the body of a response is framed, from the method of the request, its status and
+/// its headers.
+pub fn response_framing(method: &Method, status: u16, headers: &Headers) -> Result<Framing, Error> {
+    let bodiless = match method {
+        Method::Head => true,
+        _ => false,
+    };
+    if bodiless || (status >= 100 && status < 200) || status == 204 || status == 304 {
+        return Ok(Framing::Empty);
+    }
+    if let Some(framing) = coded_framing(headers)? {
+        return Ok(framing);
+    }
+    Ok(Framing::UntilClose)
+}
+
+/// What `Transfer-Encoding` or `Content-Length` say, if either is there.
+fn coded_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
+    let codings = headers.get_all("Transfer-Encoding");
+    if codings.len() > 0 {
+        // both at once is a way to smuggle requests
+        if headers.contains("Content-Length") {
+            return Err(malformed("both Transfer-Encoding and Content-Length"));
+        }
+        let last = codings[codings.len() - 1];
+        let items = last.split(",").collect::<Vec<_>>();
+        if items[items.len() - 1].trim().eq_ignore_ascii_case("chunked") {
+            return Ok(Some(Framing::Chunked));
+        }
+        return Err(Error::Unsupported(format("Transfer-Encoding: {}", last)));
+    }
+    let lengths = headers.get_all("Content-Length");
+    if lengths.len() == 0 {
+        return Ok(None);
+    }
+    let mut length: Option<u64> = None;
+    for value in lengths.iter() {
+        for item in value.split(",") {
+            let n = match item.trim().parse_uint() {
+                Ok(n) => n,
+                Err(_) => return Err(malformed(format("`{}` is not a length", item.trim()).as_str())),
+            };
+            if length.is_some() && length != Some(n) {
+                return Err(malformed("two different Content-Lengths"));
+            }
+            length = Some(n);
+        }
+    }
+    Ok(Some(match length {
+                Some(0) => Framing::Empty,
+                Some(n) => Framing::Length(n),
+                None => Framing::Empty,
+            }))
+}
+
+/// The body of a message, read from the connection it came on: a `Read` that ends where
+/// the body does, whatever the framing.
+pub struct BodyReader<S> {
+    input: S,
+    framing: Framing,
+    /// What is left of the body, or of the chunk being read.
+    left: u64,
+    done: bool,
+}
+
+impl<S> BodyReader<S> {
+    /// The body that `input`, which it takes, has next, framed as `framing` says. The
+    /// head must have been read from `input` already.
+    pub fn new(input: S, framing: Framing) -> BodyReader<S> {
+        let (left, done) = match framing {
+            Framing::Empty => (0, true),
+            Framing::Length(n) => (n, false),
+            Framing::Chunked => (0, false),
+            Framing::UntilClose => (0, false),
+        };
+        BodyReader { input, framing, left, done }
+    }
+
+    /// Whether the whole body was read.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The connection it reads from.
+    pub fn get_ref(&self) -> &S {
+        &self.input
+    }
+
+    /// The connection it reads from, to change. Reading from it directly loses track of
+    /// where the body ends.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.input
+    }
+
+    /// The connection, for the next message when the body was read to its end.
+    pub fn into_inner(self) -> S {
+        let BodyReader { input, framing: _, left: _, done: _ } = self;
+        input
+    }
+}
+
+impl<S: BufRead> BodyReader<S> {
+    /// Read the size line of the next chunk; zero ends the body, after its trailers.
+    fn next_chunk(&mut self) -> Result<u64, io::Error> {
+        let line = match self.input.read_line()? {
+            Some(line) => line,
+            None => return Err(io::Error::new(ErrorKind::UnexpectedEof, "a chunked body")),
+        };
+        // extensions after `;` mean nothing to us
+        let size_text = match line.as_str().split_once(";") {
+            Some((size, _)) => size.trim(),
+            None => line.as_str().trim(),
+        };
+        let size = match size_text.parse_uint_radix(16) {
+            Ok(size) => size,
+            Err(_) => return Err(io::Error::new(ErrorKind::InvalidData, format("`{}` is not the size of a chunk", size_text).as_str())),
+        };
+        if size == 0 {
+            // trailers, until an empty line
+            loop {
+                match self.input.read_line()? {
+                    Some(line) => {
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(size)
+    }
+
+    fn end_of_chunk(&mut self) -> Result<(), io::Error> {
+        match self.input.read_line()? {
+            Some(line) => {
+                if line.is_empty() {
+                    return Ok(());
+                }
+                Err(io::Error::new(ErrorKind::InvalidData, "a chunk longer than its size"))
+            }
+            None => Err(io::Error::new(ErrorKind::UnexpectedEof, "a chunked body")),
+        }
+    }
+}
+
+impl<S: BufRead> Read for BodyReader<S> {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, io::Error> {
+        if self.done || buffer.len() == 0 {
+            return Ok(0);
+        }
+        let chunked = match self.framing {
+            Framing::Chunked => true,
+            _ => false,
+        };
+        if chunked && self.left == 0 {
+            let size = self.next_chunk()?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.left = size;
+        }
+        let until_close = match self.framing {
+            Framing::UntilClose => true,
+            _ => false,
+        };
+        let room = if until_close || self.left > buffer.len() as u64 { buffer.len() } else { self.left as usize };
+        let count = self.input.read(buffer[0..room])?;
+        if count == 0 {
+            if until_close {
+                self.done = true;
+                return Ok(0);
+            }
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "the connection closed in the middle of a body"));
+        }
+        if !until_close {
+            self.left -= count as u64;
+            if self.left == 0 {
+                if chunked {
+                    self.end_of_chunk()?;
+                } else {
+                    self.done = true;
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Read a whole body, `limit` bytes at most.
+pub fn read_body<R: Read>(body: &mut R, limit: u64) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk: [u8; 8192] = [0; 8192];
+    loop {
+        let count = match body.read(chunk.as_mut_slice()) {
+            Ok(count) => count,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        if count == 0 {
+            return Ok(out);
+        }
+        if out.len() as u64 + count as u64 > limit {
+            return Err(Error::TooLarge(format("a body of more than {} bytes", limit)));
+        }
+        out.extend_from_slice(chunk.as_slice()[0..count]);
+    }
+}
+
+/// `bytes` as one chunk of a chunked body; an empty slice is the last chunk.
+pub fn write_chunk<W: io::Write>(out: &mut W, bytes: [u8]) -> Result<(), io::Error> {
+    let mut size = String::new();
+    core::fmt_radix(&mut size, bytes.len() as u64, 64, 16, false, false);
+    size.push_str("\r\n");
+    out.write_str(size.as_str())?;
+    out.write_all(bytes)?;
+    out.write_str("\r\n")
+}

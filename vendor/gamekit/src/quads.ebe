@@ -1,0 +1,110 @@
+//! Many textured quads in a few meshes: a tile map's floors and walls, drawn with a handful of
+//! draw calls instead of one per tile.
+
+use raylib;
+use raylib::{Color, Material, Matrix, Mesh, Quaternion, Rectangle, Vector2, Vector3};
+
+/// How many quads go in one mesh: indices are 16 bits, four vertices a quad.
+const QUADS_PER_MESH: usize = 16000;
+
+/// Quads collected on the CPU; `build` turns them into meshes on the GPU.
+pub struct QuadBatch {
+    vertices: Vec<f32>,
+    texcoords: Vec<f32>,
+    normals: Vec<f32>,
+    colors: Vec<u8>,
+}
+
+impl QuadBatch {
+    /// No quads yet.
+    pub fn new() -> QuadBatch {
+        QuadBatch { vertices: Vec::new(), texcoords: Vec::new(), normals: Vec::new(), colors: Vec::new() }
+    }
+
+    /// How many quads have been pushed.
+    pub fn len(&self) -> usize {
+        self.vertices.len() / 12
+    }
+
+    /// A quad `size` big centred on `center`. Unturned it lies in the xy plane facing +z (its
+    /// top towards +y); `rotation` turns it. `uv` is the part of the texture on it, in
+    /// texture coordinates (see `Atlas::uv`), with its top edge at the top of the quad.
+    pub fn push(&mut self, center: Vector3, rotation: Quaternion, size: Vector2, uv: Rectangle, tint: Color) {
+        let hx = size.x * 0.5;
+        let hy = size.y * 0.5;
+        let corners = [
+            Vector3::new(-hx, -hy, 0.0),
+            Vector3::new(hx, -hy, 0.0),
+            Vector3::new(hx, hy, 0.0),
+            Vector3::new(-hx, hy, 0.0),
+        ];
+        let uvs = [
+            Vector2::new(uv.x, uv.y + uv.height),
+            Vector2::new(uv.x + uv.width, uv.y + uv.height),
+            Vector2::new(uv.x + uv.width, uv.y),
+            Vector2::new(uv.x, uv.y),
+        ];
+        let normal = rotation.rotate(Vector3::z_axis());
+        for i in 0..4 {
+            let p = center + rotation.rotate(corners[i]);
+            self.vertices.push(p.x);
+            self.vertices.push(p.y);
+            self.vertices.push(p.z);
+            self.texcoords.push(uvs[i].x);
+            self.texcoords.push(uvs[i].y);
+            self.normals.push(normal.x);
+            self.normals.push(normal.y);
+            self.normals.push(normal.z);
+            self.colors.push(tint.r);
+            self.colors.push(tint.g);
+            self.colors.push(tint.b);
+            self.colors.push(tint.a);
+        }
+    }
+
+    /// The quads as meshes uploaded to the GPU, each of at most 16000 quads.
+    pub fn build(&self) -> Vec<Mesh> {
+        let mut meshes = Vec::new();
+        let total = self.len();
+        let mut start = 0;
+        while start < total {
+            let end = (start + QUADS_PER_MESH).min(total);
+            let n = end - start;
+            let mut indices: Vec<u16> = Vec::with_capacity(n * 6);
+            for q in 0..n {
+                let b = (q * 4) as u16;
+                indices.push(b);
+                indices.push(b + 1);
+                indices.push(b + 2);
+                indices.push(b);
+                indices.push(b + 2);
+                indices.push(b + 3);
+            }
+            let mut mesh = Mesh::from_buffers(
+                self.vertices.as_slice()[start * 12..end * 12],
+                self.texcoords.as_slice()[start * 8..end * 8],
+                self.normals.as_slice()[start * 12..end * 12],
+                self.colors.as_slice()[start * 16..end * 16],
+                indices.as_slice(),
+            );
+            raylib::upload_mesh(&mut mesh, false);
+            meshes.push(mesh);
+            start = end;
+        }
+        meshes
+    }
+}
+
+/// Draw meshes made by `QuadBatch::build` with one material.
+pub fn draw_meshes(meshes: &Vec<Mesh>, material: Material) {
+    for mesh in meshes.iter() {
+        raylib::draw_mesh(*mesh, material, Matrix::identity());
+    }
+}
+
+/// Free meshes made by `QuadBatch::build`.
+pub fn unload_meshes(meshes: Vec<Mesh>) {
+    for mesh in meshes.into_iter() {
+        raylib::unload_mesh(mesh);
+    }
+}

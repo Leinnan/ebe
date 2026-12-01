@@ -1,0 +1,210 @@
+//! Buttons that open one of the system's choosers: for a font, a colour, or a date and time.
+
+/// A button that shows a font and lets the user choose another.
+#[copy]
+pub struct FontButton {
+    raw: *u8,
+}
+
+impl FontButton {
+    /// A font button; [FontButton::font] reads what the user chose.
+    pub fn new() -> FontButton {
+        FontButton { raw: unchecked { uiNewFontButton() } }
+    }
+
+    /// The general view of the font button, which containers take.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// The chosen font.
+    pub fn font(self) -> FontDescriptor {
+        let mut raw = RawFontDescriptor {
+            family: null::<u8>(),
+            size: 0.0,
+            weight: 0,
+            italic: 0,
+            stretch: 0,
+        };
+        unchecked {
+            uiFontButtonFont(self.raw, &mut raw as *RawFontDescriptor);
+            let font = FontDescriptor {
+                family: copy_text(raw.family),
+                size: raw.size,
+                weight: raw.weight,
+                italic: raw.italic,
+                stretch: raw.stretch,
+            };
+            uiFreeFontButtonFont(&mut raw as *RawFontDescriptor);
+            font
+        }
+    }
+
+    /// Call `f` when the user chooses a font.
+    pub fn on_changed(self, f: ||) {
+        unchecked {
+            uiFontButtonOnChanged(self.raw, call_event, box_closure(f));
+        }
+    }
+}
+
+/// A button that shows a colour and lets the user choose another.
+#[copy]
+pub struct ColorButton {
+    raw: *u8,
+}
+
+impl ColorButton {
+    /// A colour button; [ColorButton::color] reads what the user chose.
+    pub fn new() -> ColorButton {
+        ColorButton { raw: unchecked { uiNewColorButton() } }
+    }
+
+    /// The general view of the colour button, which containers take.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// The chosen colour: red, green, blue and opacity, each from 0.0 to 1.0.
+    pub fn color(self) -> (f64, f64, f64, f64) {
+        let mut r: f64 = 0.0;
+        let mut g: f64 = 0.0;
+        let mut b: f64 = 0.0;
+        let mut a: f64 = 0.0;
+        unchecked {
+            uiColorButtonColor(self.raw, &mut r as *f64, &mut g as *f64, &mut b as *f64, &mut a as *f64);
+        }
+        (r, g, b, a)
+    }
+
+    /// Show a colour: red, green, blue and opacity, each from 0.0 to 1.0.
+    pub fn set_color(self, r: f64, g: f64, b: f64, a: f64) {
+        unchecked {
+            uiColorButtonSetColor(self.raw, r, g, b, a);
+        }
+    }
+
+    /// Call `f` when the user chooses a colour.
+    pub fn on_changed(self, f: ||) {
+        unchecked {
+            uiColorButtonOnChanged(self.raw, call_event, box_closure(f));
+        }
+    }
+}
+
+/// C's `struct tm`, which has this layout on both macOS and Linux.
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: i64,
+    zone: *u8,
+}
+
+/// A date and a time of day, in local time.
+#[copy]
+pub struct DateTime {
+    /// The year in full, such as 2026.
+    pub year: i32,
+    /// 1 for January to 12 for December.
+    pub month: i32,
+    /// The day of the month, from 1.
+    pub day: i32,
+    /// The hour, from 0 to 23.
+    pub hour: i32,
+    /// The minute, from 0 to 59.
+    pub minute: i32,
+    /// The second, from 0 to 59.
+    pub second: i32,
+}
+
+/// A control for choosing a date, a time of day, or both.
+#[copy]
+pub struct DateTimePicker {
+    raw: *u8,
+}
+
+impl DateTimePicker {
+    /// A picker for a date and a time.
+    pub fn date_time() -> DateTimePicker {
+        DateTimePicker { raw: unchecked { uiNewDateTimePicker() } }
+    }
+
+    /// A picker for a date alone.
+    pub fn date_only() -> DateTimePicker {
+        DateTimePicker { raw: unchecked { uiNewDatePicker() } }
+    }
+
+    /// A picker for a time of day alone.
+    pub fn time_only() -> DateTimePicker {
+        DateTimePicker { raw: unchecked { uiNewTimePicker() } }
+    }
+
+    /// The general view of the picker, which containers take.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// The date and time shown, in local time. The parts a picker does not show are not to be
+    /// relied on.
+    pub fn value(self) -> DateTime {
+        let mut tm = Tm {
+            sec: 0,
+            min: 0,
+            hour: 0,
+            mday: 0,
+            mon: 0,
+            year: 0,
+            wday: 0,
+            yday: 0,
+            isdst: 0,
+            gmtoff: 0,
+            zone: null::<u8>(),
+        };
+        unchecked {
+            uiDateTimePickerTime(self.raw, &mut tm as *Tm);
+        }
+        DateTime {
+            year: tm.year + 1900,
+            month: tm.mon + 1,
+            day: tm.mday,
+            hour: tm.hour,
+            minute: tm.min,
+            second: tm.sec,
+        }
+    }
+
+    /// Show a date and time, in local time.
+    pub fn set_value(self, value: DateTime) {
+        // -1 leaves it to the system to say whether daylight saving time applies
+        let mut tm = Tm {
+            sec: value.second,
+            min: value.minute,
+            hour: value.hour,
+            mday: value.day,
+            mon: value.month - 1,
+            year: value.year - 1900,
+            wday: 0,
+            yday: 0,
+            isdst: -1,
+            gmtoff: 0,
+            zone: null::<u8>(),
+        };
+        unchecked {
+            uiDateTimePickerSetTime(self.raw, &mut tm as *Tm);
+        }
+    }
+
+    /// Call `f` when the user changes the date or the time.
+    pub fn on_changed(self, f: ||) {
+        unchecked {
+            uiDateTimePickerOnChanged(self.raw, call_event, box_closure(f));
+        }
+    }
+}

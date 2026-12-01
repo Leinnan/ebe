@@ -1,0 +1,157 @@
+//! Starting libui, running its event loop and stopping it.
+//!
+//! Everything in this package must be called from the thread that called `init`, which on
+//! macOS has to be the one `main` runs on. `queue_main` is the one exception: it is how
+//! another thread gets something done on that thread.
+
+use core::thread;
+use core::sync::Atomic;
+
+/// The thread that called `init`, which is the one the event loop runs on.
+static UI_THREAD: Atomic<u64> = Atomic::new(0);
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn ebe_libui_activate();
+}
+
+/// Bring the program in front of the others. A program started from a terminal on macOS
+/// would otherwise open its windows behind it.
+#[cfg(os = "macos")]
+fn activate() {
+    unchecked {
+        ebe_libui_activate();
+    }
+}
+
+#[cfg(os = "linux")]
+fn activate() {}
+
+#[cfg(os = "windows")]
+fn activate() {}
+
+/// Start libui. Call this before anything else in the package.
+pub fn init() -> Result<(), String> {
+    UI_THREAD.store(thread::current_id());
+    let mut options = InitOptions { size: 0 };
+    unchecked {
+        let error = uiInit(&mut options as *InitOptions);
+        if error.is_null() {
+            return Ok(());
+        }
+        let message = copy_text(error);
+        uiFreeInitError(error);
+        Err(message)
+    }
+}
+
+/// Release what libui holds. Every window and every control without a parent must have been
+/// destroyed first: libui checks, and stops the program when something is left. A program
+/// that is about to exit can skip this.
+pub fn uninit() {
+    unchecked {
+        uiUninit();
+    }
+}
+
+/// Run the event loop until `quit` is called.
+pub fn run() {
+    activate();
+    unchecked {
+        uiMain();
+    }
+}
+
+/// Prepare to run the event loop one step at a time with `main_step`.
+pub fn main_steps() {
+    activate();
+    unchecked {
+        uiMainSteps();
+    }
+}
+
+/// Handle one event, waiting for it when `wait` is true. False once `quit` was called.
+pub fn main_step(wait: bool) -> bool {
+    unchecked { uiMainStep(c_bool(wait)) != 0 }
+}
+
+/// Make the event loop stop.
+pub fn quit() {
+    unchecked {
+        uiQuit();
+    }
+}
+
+/// Run `f` once, soon, on the thread of the event loop. This is the one function of the
+/// package that any thread may call: it is how a thread that worked on something in the
+/// background shows the result.
+///
+/// The closure crosses to the thread of the event loop, so it is a `send` closure, and a
+/// control is not `Send`. Wrap the controls it is to use in a `MainThread` before the other
+/// thread is started:
+///
+/// ```
+/// let status = MainThread::new(label);
+/// let worker = thread::spawn(|| {
+///     let total = add_it_all_up();
+///     libui::queue_main(|| status.get().set_text(format("{}", total).as_str()));
+/// });
+/// ```
+pub fn queue_main(f: send ||) {
+    unchecked {
+        uiQueueMain(call_once, box_closure(f));
+    }
+}
+
+/// Whether the caller is on the thread of the event loop: the one that called `init`.
+pub fn on_ui_thread() -> bool {
+    thread::current_id() == UI_THREAD.load()
+}
+
+/// A value that belongs to the thread of the event loop, such as a control, in a form
+/// other threads may hold and hand on but not use: `get` gives the value on the thread of
+/// the event loop and is a panic on any other. It is what lets a closure given to
+/// `queue_main` from another thread reach the window.
+///
+/// A `MainThread` of a control is copied like the control itself.
+#[copy]
+pub struct MainThread<T> {
+    value: T,
+}
+
+impl<T> MainThread<T> {
+    /// Wrap a value. Called on the thread of the event loop, where the value is.
+    pub fn new(value: T) -> MainThread<T> {
+        if !on_ui_thread() {
+            panic("a `MainThread` is made on the thread that called `libui::init`");
+        }
+        MainThread { value }
+    }
+
+    /// The value. A panic on any thread but the one of the event loop.
+    pub fn get(&self) -> &T {
+        if !on_ui_thread() {
+            panic("a value that belongs to the thread of the event loop was used on another thread");
+        }
+        &self.value
+    }
+}
+
+unchecked impl<T> Send for MainThread<T> {}
+
+unchecked impl<T> Sync for MainThread<T> {}
+
+/// Call `f` every `milliseconds` for as long as it returns true.
+pub fn timer(milliseconds: i32, f: || -> bool) {
+    unchecked {
+        uiTimer(milliseconds, call_timer, box_closure(f));
+    }
+}
+
+/// Call `f` when the user asks the whole program to quit (the Quit menu item). Returning
+/// true lets it quit: destroy the windows first.
+pub fn on_should_quit(f: || -> bool) {
+    unchecked {
+        uiOnShouldQuit(call_should_quit, box_closure(f));
+    }
+}

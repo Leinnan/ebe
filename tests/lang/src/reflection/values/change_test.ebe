@@ -1,0 +1,66 @@
+//! Changing a value through its description.
+
+use core::reflect;
+use core::reflect::Value;
+
+#[reflect]
+struct Settings {
+    volume: u8, offset: i16, scale: f32, on: bool, key: char, title: String,
+    inner: Inner, pair: (i32, String), shape: Shape, maybe: Option<i32>,
+    list: Vec<i32>, grid: [u16; 2], ages: Map<String, u8>,
+}
+
+#[test]
+fn a_value_can_be_changed_through_its_description() {
+    let mut s = Settings {
+        volume: 1, offset: 2, scale: 3.0, on: false, key: 'a', title: String::from("old"),
+        inner: Inner { a: 1, b: 2 }, pair: (1, String::from("one")), shape: Shape::Empty,
+        maybe: Some(5), list: Vec::new(), grid: [0, 0], ages: Map::new(),
+    };
+    let m = reflect::of_mut(&mut s);
+    m.field("volume").unwrap().set_i64(200).unwrap();
+    m.field("offset").unwrap().set_i64(-32768).unwrap();
+    m.field("scale").unwrap().set_f64(0.25).unwrap();
+    m.field("on").unwrap().set_bool(true).unwrap();
+    m.field("key").unwrap().set_char('z').unwrap();
+    m.field("title").unwrap().set_str("new title").unwrap();
+    m.field("inner").unwrap().field("b").unwrap().set_i64(-77).unwrap();
+    m.field("pair").unwrap().field_at(1).set_str("uno").unwrap();
+    m.field("shape").unwrap().set(Value::of(Shape::Circle(2.5))).unwrap();
+    m.field("maybe").unwrap().some().unwrap().set_i64(6).unwrap();
+    let list = m.field("list").unwrap();
+    list.push(Value::of(10)).unwrap();
+    list.push(Value::of(20)).unwrap();
+    list.at(0).set_i64(11).unwrap();
+    m.field("grid").unwrap().at(1).set_u64(65535).unwrap();
+    let ages = m.field("ages").unwrap();
+    ages.insert(Value::of(String::from("ada")), Value::of(36 as u8)).unwrap();
+    ages.insert(Value::of(String::from("ada")), Value::of(37 as u8)).unwrap();
+    let key = String::from("ada");
+    ages.get(reflect::of(&key)).unwrap().set_u64(38).unwrap();
+    *m.field("inner").unwrap().downcast::<Inner>().unwrap() = Inner { a: 9, b: -77 };
+    let expected = [
+        "Settings{volume=200u, offset=-32768, scale=0.25, on=true, key='z', title=\"new title\", ",
+        "inner=Inner{a=9u, b=-77}, pair=(i32, String){_0=1, _1=\"uno\"}, shape=Circle{0=2.50}, ",
+        "maybe=6, list=[11, 20], grid=[0u, 65535u], ages=<\"ada\": 38u>}",
+    ];
+    assert_eq(show(&s), "".join(expected.as_slice()));
+    assert_eq(s.volume, 200);
+    assert_eq(s.title, "new title");
+    assert_eq(s.ages.len(), 1);
+
+    // what does not fit, or is of another type, is refused and changes nothing
+    assert_eq(m.field("volume").unwrap().set_i64(256).err().unwrap().message(), "the number does not fit in a `u8`");
+    assert_eq(m.field("volume").unwrap().set_i64(-1).err().unwrap().message(), "the number does not fit in a `u8`");
+    assert_eq(m.field("offset").unwrap().set_i64(32768).err().unwrap().message(), "the number does not fit in a `i16`");
+    assert_eq(m.field("offset").unwrap().set_u64(40000).err().unwrap().message(), "the number does not fit in a `i16`");
+    assert_eq(m.field("title").unwrap().set_i64(1).err().unwrap().message(), "expected a `String`, found a `i64`");
+    assert_eq(m.field("volume").unwrap().set_str("loud").err().unwrap().message(), "expected a `u8`, found a `str`");
+    assert_eq(m.field("shape").unwrap().set(Value::of(3)).err().unwrap().message(), "expected a `Shape`, found a `i32`");
+    assert_eq(list.push(Value::of(String::from("x"))).err().unwrap().message(), "expected a `i32`, found a `String`");
+    assert_eq(m.field("title").unwrap().push(Value::of(1)).err().unwrap().message(), "cannot push to a `String`");
+    assert_eq(ages.insert(Value::of(1), Value::of(2 as u8)).err().unwrap().message(), "expected a `String`, found a `i32`");
+    assert_eq(s.volume, 200);
+    assert_eq(s.offset, -32768);
+    assert_eq(s.list.len(), 2);
+}

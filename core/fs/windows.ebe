@@ -1,0 +1,948 @@
+//! The file system on Windows, through the system's wide functions.
+//!
+//! Files are opened so that others may read, write, rename and delete them while they are
+//! open, as on Unix: a temporary file can be removed or renamed while it is still in use.
+
+use core::io::{Error, ErrorKind, Seek, SeekFrom};
+use core::os;
+use core::os::Fd;
+use core::path::{AsPath, Path, PathBuf};
+use core::time::SystemTime;
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetLastError() -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn CreateFileW(name: *u16, access: u32, share: u32, security: *u8, disposition: u32, flags: u32, template: isize) -> isize;
+    fn GetFileInformationByHandle(handle: isize, info: *u8) -> i32;
+    fn GetFileInformationByHandleEx(handle: isize, class: i32, info: *u8, size: u32) -> i32;
+    fn SetFileInformationByHandle(handle: isize, class: i32, info: *u8, size: u32) -> i32;
+    fn GetFileAttributesW(name: *u16) -> u32;
+    fn GetFileAttributesExW(name: *u16, level: i32, info: *u8) -> i32;
+    fn SetFileAttributesW(name: *u16, attributes: u32) -> i32;
+    fn SetFilePointerEx(handle: isize, distance: i64, position: *i64, method: u32) -> i32;
+    fn FlushFileBuffers(handle: isize) -> i32;
+    fn LockFileEx(handle: isize, flags: u32, reserved: u32, low: u32, high: u32, overlapped: *u8) -> i32;
+    fn UnlockFileEx(handle: isize, reserved: u32, low: u32, high: u32, overlapped: *u8) -> i32;
+    fn SetFileTime(handle: isize, created: *u64, accessed: *u64, written: *u64) -> i32;
+    fn DeleteFileW(name: *u16) -> i32;
+    fn MoveFileExW(from: *u16, to: *u16, flags: u32) -> i32;
+    fn GetFullPathNameW(name: *u16, size: u32, buffer: *u16, file_part: **u16) -> u32;
+    fn CreateHardLinkW(name: *u16, existing: *u16, security: *u8) -> i32;
+    fn CreateSymbolicLinkW(link: *u16, target: *u16, flags: u32) -> u8;
+    fn DeviceIoControl(handle: isize, code: u32, input: *u8, input_size: u32, output: *u8, output_size: u32, returned: *u32, overlapped: *u8) -> i32;
+    fn GetFinalPathNameByHandleW(handle: isize, buffer: *u16, size: u32, flags: u32) -> u32;
+    fn CreateDirectoryW(name: *u16, security: *u8) -> i32;
+    fn RemoveDirectoryW(name: *u16) -> i32;
+    fn FindFirstFileExW(name: *u16, level: i32, data: *u8, search: i32, filter: *u8, flags: u32) -> isize;
+    fn FindNextFileW(find: isize, data: *u8) -> i32;
+    fn FindClose(find: isize) -> i32;
+}
+
+#[cfg(os = "windows")]
+const GENERIC_READ: u32 = 0x80000000;
+#[cfg(os = "windows")]
+const GENERIC_WRITE: u32 = 0x40000000;
+#[cfg(os = "windows")]
+const DELETE: u32 = 0x10000;
+#[cfg(os = "windows")]
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+/// `FILE_GENERIC_WRITE` without `FILE_WRITE_DATA`: every write goes to the end.
+#[cfg(os = "windows")]
+const APPEND_ACCESS: u32 = 0x120114;
+#[cfg(os = "windows")]
+const SHARE_ALL: u32 = 7;
+#[cfg(os = "windows")]
+const CREATE_NEW: u32 = 1;
+#[cfg(os = "windows")]
+const CREATE_ALWAYS: u32 = 2;
+#[cfg(os = "windows")]
+const OPEN_EXISTING: u32 = 3;
+#[cfg(os = "windows")]
+const OPEN_ALWAYS: u32 = 4;
+#[cfg(os = "windows")]
+const TRUNCATE_EXISTING: u32 = 5;
+/// Lets a directory be opened, as a file can be.
+#[cfg(os = "windows")]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+#[cfg(os = "windows")]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+#[cfg(os = "windows")]
+const FILE_ATTRIBUTE_READONLY: u32 = 1;
+#[cfg(os = "windows")]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(os = "windows")]
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+#[cfg(os = "windows")]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+#[cfg(os = "windows")]
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+#[cfg(os = "windows")]
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
+#[cfg(os = "windows")]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
+#[cfg(os = "windows")]
+const FILE_BASIC_INFO: i32 = 0;
+#[cfg(os = "windows")]
+const FILE_END_OF_FILE_INFO: i32 = 6;
+#[cfg(os = "windows")]
+const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+#[cfg(os = "windows")]
+const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+#[cfg(os = "windows")]
+const FILE_RENAME_INFO_EX: i32 = 22;
+#[cfg(os = "windows")]
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 1;
+#[cfg(os = "windows")]
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 2;
+#[cfg(os = "windows")]
+const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 1;
+#[cfg(os = "windows")]
+const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 2;
+#[cfg(os = "windows")]
+const FSCTL_GET_REPARSE_POINT: u32 = 0x000900A8;
+#[cfg(os = "windows")]
+const REPARSE_BUFFER_BYTES: usize = 16384;
+#[cfg(os = "windows")]
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+#[cfg(os = "windows")]
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+#[cfg(os = "windows")]
+const ERROR_FILE_EXISTS: u32 = 80;
+#[cfg(os = "windows")]
+const ERROR_ALREADY_EXISTS: u32 = 183;
+#[cfg(os = "windows")]
+const ERROR_LOCK_VIOLATION: u32 = 33;
+#[cfg(os = "windows")]
+const ERROR_IO_PENDING: u32 = 997;
+#[cfg(os = "windows")]
+const ERROR_NO_MORE_FILES: u32 = 18;
+#[cfg(os = "windows")]
+const ERROR_SHARING_VIOLATION: u32 = 32;
+
+/// `sizeof(BY_HANDLE_FILE_INFORMATION)` and where its fields are.
+#[cfg(os = "windows")]
+const HANDLE_INFO_BYTES: usize = 52;
+/// `sizeof(WIN32_FIND_DATAW)`, and where the reparse tag and the name are in it.
+#[cfg(os = "windows")]
+const FIND_DATA_BYTES: usize = 592;
+#[cfg(os = "windows")]
+const FIND_DATA_TAG: usize = 36;
+#[cfg(os = "windows")]
+const FIND_DATA_NAME: usize = 44;
+
+/// `path` as UTF-16 with a NUL after it, or `ErrorKind::InvalidInput` when it has one inside.
+#[cfg(os = "windows")]
+fn wide_path(path: str) -> Result<Vec<u16>, Error> {
+    match os::wide(path) {
+        Some(name) => Ok(name),
+        None => Err(Error::new(ErrorKind::InvalidInput, path)),
+    }
+}
+
+/// The error the last failed call reported, about `detail`.
+#[cfg(os = "windows")]
+fn last(detail: str) -> Error {
+    Error::from_code(os::last_error(), detail)
+}
+
+/// Open `path` to look at it or change what the system keeps about it.
+#[cfg(os = "windows")]
+fn open_handle(path: str, access: u32, flags: u32) -> Result<Fd, Error> {
+    let name = wide_path(path)?;
+    let handle = unchecked {
+        CreateFileW(name.as_ptr(), access, SHARE_ALL, null(), OPEN_EXISTING, flags | FILE_FLAG_BACKUP_SEMANTICS, 0)
+    };
+    if handle == -1 {
+        return Err(last(path));
+    }
+    Ok(Fd::from_handle(handle))
+}
+
+/// A `FILETIME`, 100 ns ticks since the start of 1601, as a `SystemTime`.
+#[cfg(os = "windows")]
+fn from_filetime(ticks: u64) -> SystemTime {
+    let ticks = ticks as i64;
+    SystemTime::from_unix(ticks / 10000000 - 11644473600, ((ticks % 10000000) * 100) as u32)
+}
+
+#[cfg(os = "windows")]
+fn to_filetime(time: SystemTime) -> u64 {
+    ((time.unix_seconds() + 11644473600) * 10000000 + (time.subsec_nanos() / 100) as i64) as u64
+}
+
+/// The permission bits Windows' read-only attribute stands for.
+#[cfg(os = "windows")]
+fn mode_of(attributes: u32) -> u32 {
+    let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let readonly = attributes & FILE_ATTRIBUTE_READONLY != 0;
+    if directory {
+        if readonly { 365 } else { 511 }
+    } else if readonly {
+        292
+    } else {
+        438
+    }
+}
+
+/// What a set of attributes and a reparse tag say a file is. Symbolic links and junctions
+/// are both links.
+#[cfg(os = "windows")]
+fn kind_of(attributes: u32, tag: u32) -> FileType {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT) {
+        FileType::Symlink
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        FileType::Dir
+    } else {
+        FileType::File
+    }
+}
+
+/// What the system knows about an open file. `own_kind` asks for the reparse tag, so that a
+/// link opened as itself says so.
+#[cfg(os = "windows")]
+fn handle_metadata(handle: isize, own_kind: bool, detail: str) -> Result<Metadata, Error> {
+    let mut info: [u8; HANDLE_INFO_BYTES] = [0; HANDLE_INFO_BYTES];
+    if unchecked { GetFileInformationByHandle(handle, info.as_mut_slice().ptr()) } == 0 {
+        return Err(last(detail));
+    }
+    let info = info.as_slice();
+    let attributes = field(info, 0, 4) as u32;
+    let mut tag: u32 = 0;
+    if own_kind && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let mut tags: [u8; 8] = [0; 8];
+        if unchecked { GetFileInformationByHandleEx(handle, FILE_ATTRIBUTE_TAG_INFO, tags.as_mut_slice().ptr(), 8) } != 0 {
+            tag = field(tags.as_slice(), 4, 4) as u32;
+        }
+    }
+    let len = (field(info, 32, 4) << 32) | field(info, 36, 4);
+    let written = from_filetime(field(info, 20, 8));
+    Ok(Metadata {
+            kind: kind_of(attributes, tag),
+            len,
+            mode: mode_of(attributes),
+            uid: 0,
+            gid: 0,
+            links: field(info, 40, 4),
+            inode: (field(info, 44, 4) << 32) | field(info, 48, 4),
+            device: field(info, 28, 4),
+            blocks: (len + 511) / 512,
+            accessed: from_filetime(field(info, 12, 8)),
+            modified: written,
+            changed: written,
+            created: Some(from_filetime(field(info, 4, 8))),
+        })
+}
+
+/// What the directory listing knows about a file, for one that cannot be opened: the paging
+/// file, or one another program holds without sharing.
+#[cfg(os = "windows")]
+fn attribute_metadata(path: str) -> Result<Metadata, Error> {
+    let name = wide_path(path)?;
+    let mut info: [u8; 36] = [0; 36];
+    if unchecked { GetFileAttributesExW(name.as_ptr(), 0, info.as_mut_slice().ptr()) } == 0 {
+        return Err(last(path));
+    }
+    let info = info.as_slice();
+    let attributes = field(info, 0, 4) as u32;
+    let len = (field(info, 28, 4) << 32) | field(info, 32, 4);
+    let written = from_filetime(field(info, 20, 8));
+    Ok(Metadata {
+            kind: kind_of(attributes, 0),
+            len,
+            mode: mode_of(attributes),
+            uid: 0,
+            gid: 0,
+            links: 1,
+            inode: 0,
+            device: 0,
+            blocks: (len + 511) / 512,
+            accessed: from_filetime(field(info, 12, 8)),
+            modified: written,
+            changed: written,
+            created: Some(from_filetime(field(info, 4, 8))),
+        })
+}
+
+#[cfg(os = "windows")]
+fn path_metadata(path: str, follow: bool) -> Result<Metadata, Error> {
+    let flags = if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    match open_handle(path, 0, flags) {
+        Ok(fd) => handle_metadata(fd.handle(), !follow, path),
+        Err(e) => {
+            if unchecked { GetLastError() } == ERROR_SHARING_VIOLATION {
+                attribute_metadata(path)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+// Files.
+
+#[cfg(os = "windows")]
+impl File {
+    /// What the system knows about the file.
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        handle_metadata(self.fd.handle(), false, self.path.as_str())
+    }
+
+    /// Make the file `len` bytes long, cutting off the end or adding zeros.
+    pub fn set_len(&self, len: u64) -> Result<(), Error> {
+        let mut end = len as i64;
+        if unchecked { SetFileInformationByHandle(self.fd.handle(), FILE_END_OF_FILE_INFO, &mut end as *i64 as *u8, 8) } == 0 {
+            return Err(last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Make sure what was written is on the disk, not only with the system.
+    pub fn sync_all(&self) -> Result<(), Error> {
+        if unchecked { FlushFileBuffers(self.fd.handle()) } == 0 {
+            return Err(last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Windows keeps one permission of its own: whether the file is read-only.
+    pub fn set_permissions(&self, permissions: Permissions) -> Result<(), Error> {
+        // FILE_BASIC_INFO: four times, which zero leaves as they are, and the attributes
+        let mut info: [u8; 40] = [0; 40];
+        let handle = self.fd.handle();
+        if unchecked { GetFileInformationByHandleEx(handle, FILE_BASIC_INFO, info.as_mut_slice().ptr(), 40) } == 0 {
+            return Err(last(self.path.as_str()));
+        }
+        let attributes = field(info.as_slice(), 32, 4) as u32;
+        let wanted = with_readonly(attributes, permissions.readonly());
+        if wanted == attributes {
+            return Ok(());
+        }
+        let mut change: [u8; 40] = [0; 40];
+        unchecked {
+            (change.as_mut_slice().ptr().add(32) as *u32).write(wanted);
+        }
+        if unchecked { SetFileInformationByHandle(handle, FILE_BASIC_INFO, change.as_mut_slice().ptr(), 40) } == 0 {
+            return Err(last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// `LOCK_SH`, `LOCK_EX` or `LOCK_UN`, waiting for the lock. Locks on Windows keep out
+    /// reads and writes of other programs too, not only their locks.
+    fn flock(&self, operation: i32) -> Result<(), Error> {
+        if self.lock_file(operation, false)? {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::WouldBlock, self.path.as_str()))
+        }
+    }
+
+    fn try_flock(&self, operation: i32) -> Result<bool, Error> {
+        self.lock_file(operation, true)
+    }
+
+    /// Lock or unlock all of the file; `false` when `now` asks not to wait and the lock is
+    /// held elsewhere.
+    fn lock_file(&self, operation: i32, now: bool) -> Result<bool, Error> {
+        // an OVERLAPPED that says the range starts at 0
+        let mut overlapped: [u64; 4] = [0; 4];
+        let place = overlapped.as_mut_slice().ptr() as *u8;
+        let handle = self.fd.handle();
+        if operation == LOCK_UN {
+            if unchecked { UnlockFileEx(handle, 0, 0xFFFFFFFF, 0xFFFFFFFF, place) } == 0 {
+                return Err(last(self.path.as_str()));
+            }
+            return Ok(true);
+        }
+        let mut flags = if operation == LOCK_EX { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+        if now {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        if unchecked { LockFileEx(handle, flags, 0, 0xFFFFFFFF, 0xFFFFFFFF, place) } == 0 {
+            let code = unchecked { GetLastError() };
+            if now && (code == ERROR_LOCK_VIOLATION || code == ERROR_IO_PENDING) {
+                return Ok(false);
+            }
+            return Err(Error::from_code(os::error_code(code), self.path.as_str()));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(os = "windows")]
+fn with_readonly(attributes: u32, readonly: bool) -> u32 {
+    let wanted = if readonly { attributes | FILE_ATTRIBUTE_READONLY } else { attributes & !FILE_ATTRIBUTE_READONLY };
+    if wanted == 0 { FILE_ATTRIBUTE_NORMAL } else { wanted }
+}
+
+#[cfg(os = "windows")]
+impl Seek for File {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        let (offset, method) = match to {
+            SeekFrom::Start(offset) => (offset as i64, 0),
+            SeekFrom::End(offset) => (offset, 2),
+            SeekFrom::Current(offset) => (offset, 1),
+        };
+        let mut at: i64 = 0;
+        if unchecked { SetFilePointerEx(self.fd.handle(), offset, &mut at as *i64, method as u32) } == 0 {
+            return Err(last(self.path.as_str()));
+        }
+        Ok(at as u64)
+    }
+}
+
+#[cfg(os = "windows")]
+impl OpenOptions {
+    /// Open the file at `path` the ways chosen. Choosing none of `read`, `write` and
+    /// `append` is `ErrorKind::InvalidInput`; a file that is not there and is not to be
+    /// created is `ErrorKind::NotFound`. Others may read, write, rename and delete the file
+    /// while it is open.
+    pub fn open<P: AsPath>(&self, path: P) -> Result<File, Error> {
+        let path = path.as_path().as_str();
+        let writes = self.write || self.append;
+        if !self.read && !writes {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: open for neither reading nor writing", path).as_str()));
+        }
+        let mut access: u32 = 0;
+        if self.read {
+            access |= GENERIC_READ;
+        }
+        if self.append {
+            access |= APPEND_ACCESS;
+        } else if self.write {
+            access |= GENERIC_WRITE;
+        }
+        let truncate = self.truncate && writes;
+        let disposition = if self.create_new {
+            CREATE_NEW
+        } else if self.create && truncate {
+            CREATE_ALWAYS
+        } else if self.create {
+            OPEN_ALWAYS
+        } else if truncate {
+            TRUNCATE_EXISTING
+        } else {
+            OPEN_EXISTING
+        };
+        let name = wide_path(path)?;
+        let handle = unchecked {
+            CreateFileW(name.as_ptr(), access, SHARE_ALL, null(), disposition, FILE_FLAG_BACKUP_SEMANTICS, 0)
+        };
+        if handle == -1 {
+            return Err(last(path));
+        }
+        Ok(File { fd: Fd::from_handle(handle), path: String::from(path) })
+    }
+}
+
+// What the system knows about a file.
+
+/// What the system knows about the file at `path`, following links to what they point at.
+#[cfg(os = "windows")]
+pub fn metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
+    path_metadata(path.as_path().as_str(), true)
+}
+
+/// What the system knows about `path` itself: for a link, the link and not what it points
+/// at.
+#[cfg(os = "windows")]
+pub fn symlink_metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
+    path_metadata(path.as_path().as_str(), false)
+}
+
+/// Whether something is at `path`, following links.
+#[cfg(os = "windows")]
+pub fn exists<P: AsPath>(path: P) -> bool {
+    metadata(path.as_path()).is_ok()
+}
+
+/// Windows keeps one permission of its own: whether the file is read-only.
+#[cfg(os = "windows")]
+pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = wide_path(path)?;
+    let attributes = unchecked { GetFileAttributesW(name.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(last(path));
+    }
+    let wanted = with_readonly(attributes, permissions.readonly());
+    if wanted != attributes && unchecked { SetFileAttributesW(name.as_ptr(), wanted) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+/// Set when the file was last read and last changed. `None` leaves that time as it is.
+#[cfg(os = "windows")]
+pub fn set_times<P: AsPath>(path: P, accessed: Option<SystemTime>, modified: Option<SystemTime>) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let fd = open_handle(path, FILE_WRITE_ATTRIBUTES, 0)?;
+    let mut read_at: u64 = 0;
+    let mut written_at: u64 = 0;
+    let mut read_place = null::<u64>();
+    let mut written_place = null::<u64>();
+    if let Some(time) = accessed {
+        read_at = to_filetime(time);
+        read_place = &mut read_at as *u64;
+    }
+    if let Some(time) = modified {
+        written_at = to_filetime(time);
+        written_place = &mut written_at as *u64;
+    }
+    if unchecked { SetFileTime(fd.handle(), null(), read_place, written_place) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+// Names of files.
+
+/// Remove the file at `path`, or the link itself when it is a link. A directory is an
+/// error: remove one with `remove_dir` or `remove_dir_all`.
+#[cfg(os = "windows")]
+pub fn remove_file<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = wide_path(path)?;
+    if unchecked { DeleteFileW(name.as_ptr()) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+/// Give a file or directory another name. A file at `to` is replaced in one step, also one
+/// that is open, as on Unix. File systems without POSIX renames (FAT) replace only a file
+/// that is not open.
+#[cfg(os = "windows")]
+pub fn rename<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<(), Error> {
+    let from = from.as_path().as_str();
+    let to = to.as_path().as_str();
+    let detail = format("renaming {} to {}", from, to);
+    let source = wide_path(from)?;
+    let destination = wide_path(to)?;
+    if posix_rename(from, destination.as_slice()) {
+        return Ok(());
+    }
+    if unchecked { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return Err(last(detail.as_str()));
+    }
+    Ok(())
+}
+
+/// Rename the file at `from` to `to` (UTF-16 with its NUL) with POSIX semantics, which
+/// replace a file that is open; whether that was done.
+#[cfg(os = "windows")]
+fn posix_rename(from: str, to: [u16]) -> bool {
+    let fd = match open_handle(from, DELETE, FILE_FLAG_OPEN_REPARSE_POINT) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    // the new name in full: it is not taken from the working directory otherwise
+    let mut full: Vec<u16> = Vec::with_capacity(1024);
+    let length = unchecked { GetFullPathNameW(to.ptr(), 1024, full.as_ptr(), null()) };
+    if length == 0 || length >= 1024 {
+        return false;
+    }
+    // FILE_RENAME_INFO: flags, a root directory, the length of the name in bytes, the name
+    let bytes = length as usize * 2;
+    let mut info: Vec<u8> = Vec::with_capacity(24 + bytes);
+    unchecked {
+        let at = info.as_ptr();
+        let mut i = 0;
+        while i < 24 + bytes {
+            at.add(i).write(0);
+            i += 1;
+        }
+        (at as *u32).write(FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS);
+        (at.add(16) as *u32).write(bytes as u32);
+        let name = at.add(20) as *u16;
+        let mut k = 0;
+        while k < length as usize {
+            name.add(k).write(full.as_ptr().add(k).read());
+            k += 1;
+        }
+        SetFileInformationByHandle(fd.handle(), FILE_RENAME_INFO_EX, at, (24 + bytes) as u32) != 0
+    }
+}
+
+/// Give the file `existing` a second name, `new`: both are then the same file.
+#[cfg(os = "windows")]
+pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error> {
+    let existing = existing.as_path().as_str();
+    let new = new.as_path().as_str();
+    let source = wide_path(existing)?;
+    let destination = wide_path(new)?;
+    if unchecked { CreateHardLinkW(destination.as_ptr(), source.as_ptr(), null()) } == 0 {
+        return Err(last(new));
+    }
+    Ok(())
+}
+
+/// Make `link` a symbolic link to `target`. A relative `target` is taken from the
+/// directory the link is in, not from the current one.
+///
+/// Windows makes links to directories and to files differently, so the target is looked at
+/// when the link is made. Without Developer Mode only administrators can make links:
+/// `ErrorKind::PermissionDenied` otherwise.
+#[cfg(os = "windows")]
+pub fn symlink<P: AsPath, Q: AsPath>(target: P, link: Q) -> Result<(), Error> {
+    let target = target.as_path();
+    let link = link.as_path().as_str();
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        match Path::new(link).parent() {
+            Some(dir) => dir.join(target),
+            None => target.to_path_buf(),
+        }
+    };
+    let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if is_dir(resolved.as_path()) {
+        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    }
+    // a relative link with `/` in it does not resolve
+    let pointed = wide_path(target.as_str().replace("/", "\\").as_str())?;
+    let name = wide_path(link)?;
+    if unchecked { CreateSymbolicLinkW(name.as_ptr(), pointed.as_ptr(), flags) } == 0 {
+        return Err(last(link));
+    }
+    Ok(())
+}
+
+/// Where the symbolic link or junction at `path` points, as it was written.
+#[cfg(os = "windows")]
+pub fn read_link<P: AsPath>(path: P) -> Result<PathBuf, Error> {
+    let path = path.as_path().as_str();
+    let fd = open_handle(path, 0, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    let mut buffer: Vec<u8> = Vec::with_capacity(REPARSE_BUFFER_BYTES);
+    let mut got: u32 = 0;
+    if unchecked { DeviceIoControl(fd.handle(), FSCTL_GET_REPARSE_POINT, null(), 0, buffer.as_ptr(), REPARSE_BUFFER_BYTES as u32, &mut got as *u32, null()) } == 0 {
+        return Err(last(path));
+    }
+    let data = unchecked { slice_from_raw(buffer.as_ptr(), got as usize) };
+    if data.len() < 16 {
+        return Err(Error::new(ErrorKind::InvalidData, path));
+    }
+    let tag = field(data, 0, 4) as u32;
+    // REPARSE_DATA_BUFFER: a symbolic link has a word of flags before its names
+    let names = if tag == IO_REPARSE_TAG_SYMLINK {
+        20
+    } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
+        16
+    } else {
+        return Err(Error::new(ErrorKind::InvalidInput, format("{}: not a link", path).as_str()));
+    };
+    let substitute = (field(data, 8, 2) as usize, field(data, 10, 2) as usize);
+    let printed = (field(data, 12, 2) as usize, field(data, 14, 2) as usize);
+    let (offset, len) = if printed.1 > 0 { printed } else { substitute };
+    if names + offset + len > data.len() {
+        return Err(Error::new(ErrorKind::InvalidData, path));
+    }
+    let units = unchecked { slice_from_raw(data.ptr().add(names + offset) as *u16, len / 2) };
+    let text = os::from_wide(units);
+    if text.as_str().starts_with("\\??\\") {
+        return Ok(PathBuf::from(text.as_str().slice(4, text.len())));
+    }
+    Ok(PathBuf::from_string(text))
+}
+
+/// The absolute path of `path` with every link followed and every `.` and `..` worked
+/// out. The path has to exist. It is given as a drive path (`C:\..`) or a share
+/// (`\\server\share\..`) where it can be.
+#[cfg(os = "windows")]
+pub fn canonicalize<P: AsPath>(path: P) -> Result<PathBuf, Error> {
+    let path = path.as_path().as_str();
+    let fd = open_handle(path, 0, 0)?;
+    let mut size: u32 = 260;
+    loop {
+        let mut buffer: Vec<u16> = Vec::with_capacity(size as usize);
+        let got = unchecked { GetFinalPathNameByHandleW(fd.handle(), buffer.as_ptr(), size, 0) };
+        if got == 0 {
+            return Err(last(path));
+        }
+        if got < size {
+            let text = os::from_wide(unchecked { slice_from_raw(buffer.as_ptr(), got as usize) });
+            return Ok(PathBuf::from_string(plain_path(text)));
+        }
+        size = got + 1;
+    }
+}
+
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\server\share` as `\\server\share`.
+#[cfg(os = "windows")]
+fn plain_path(text: String) -> String {
+    let t = text.as_str();
+    if t.starts_with("\\\\?\\UNC\\") {
+        return format("\\\\{}", t.slice(8, t.len()));
+    }
+    if t.starts_with("\\\\?\\") {
+        let rest = t.slice(4, t.len());
+        let bytes = rest.bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return String::from(rest);
+        }
+    }
+    text
+}
+
+// Directories.
+
+/// Make a directory. Its parent has to exist; `create_dir_all` makes the parents too.
+#[cfg(os = "windows")]
+pub fn create_dir<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = wide_path(path)?;
+    if unchecked { CreateDirectoryW(name.as_ptr(), null()) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+/// Remove an empty directory.
+#[cfg(os = "windows")]
+pub fn remove_dir<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = wide_path(path)?;
+    if unchecked { RemoveDirectoryW(name.as_ptr()) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+/// Remove a directory and everything in it. A link inside is removed, not followed. A
+/// `path` that is a file or a link is removed as one. Read-only files are removed too.
+#[cfg(os = "windows")]
+pub fn remove_dir_all<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let found = symlink_metadata(path)?;
+    if !found.is_dir() {
+        let name = wide_path(path)?;
+        let attributes = unchecked { GetFileAttributesW(name.as_ptr()) };
+        return remove_one(path, attributes);
+    }
+    remove_tree(path)
+}
+
+/// Remove what is in the directory at `dir`, then the directory.
+#[cfg(os = "windows")]
+fn remove_tree(dir: str) -> Result<(), Error> {
+    let mut listed: Vec<(String, u32)> = Vec::new();
+    {
+        // read the names first, and close the listing before removing anything
+        let mut list = open_listing(Path::new(dir))?;
+        loop {
+            match list.next_raw() {
+                Some(Ok(entry)) => listed.push(entry),
+                Some(Err(e)) => return Err(e),
+                None => break,
+            }
+        }
+    }
+    for (name, attributes) in &listed {
+        let child = Path::new(dir).join(name.as_str());
+        if *attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && *attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            remove_tree(child.as_str())?;
+        } else {
+            remove_one(child.as_str(), *attributes)?;
+        }
+    }
+    remove_dir(dir)
+}
+
+/// Remove a file, or a link: a link to a directory is removed as a directory.
+#[cfg(os = "windows")]
+fn remove_one(path: str, attributes: u32) -> Result<(), Error> {
+    let name = wide_path(path)?;
+    if attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        if unchecked { RemoveDirectoryW(name.as_ptr()) } == 0 {
+            return Err(last(path));
+        }
+        return Ok(());
+    }
+    if attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        unchecked {
+            SetFileAttributesW(name.as_ptr(), with_readonly(attributes, false));
+        }
+    }
+    if unchecked { DeleteFileW(name.as_ptr()) } == 0 {
+        return Err(last(path));
+    }
+    Ok(())
+}
+
+/// The entries of the directory at `path`, without `.` and `..`, in the order the file
+/// system keeps them.
+#[cfg(os = "windows")]
+pub fn read_dir<P: AsPath>(path: P) -> Result<ReadDir, Error> {
+    open_listing(path.as_path())
+}
+
+#[cfg(os = "windows")]
+fn open_listing(path: Path) -> Result<ReadDir, Error> {
+    let text = path.as_str();
+    let pattern = if text.is_empty() {
+        String::from("*")
+    } else if text.ends_with("\\") || text.ends_with("/") {
+        format("{}*", text)
+    } else {
+        format("{}\\*", text)
+    };
+    let name = wide_path(pattern.as_str())?;
+    let mut data: Vec<u8> = Vec::with_capacity(FIND_DATA_BYTES);
+    // FindExInfoBasic, FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH
+    let handle = unchecked { FindFirstFileExW(name.as_ptr(), 1, data.as_ptr(), 0, null(), 2) };
+    if handle == -1 {
+        return Err(last(text));
+    }
+    Ok(ReadDir { handle, path: path.to_path_buf(), data, pending: true })
+}
+
+/// The entries of a directory, as `read_dir` hands them out. The listing is closed when
+/// this is dropped.
+#[cfg(os = "windows")]
+pub struct ReadDir {
+    handle: isize,
+    path: PathBuf,
+    /// A `WIN32_FIND_DATAW`.
+    data: Vec<u8>,
+    /// Whether `data` holds an entry not handed out yet: the first comes with the listing.
+    pending: bool,
+}
+
+#[cfg(os = "windows")]
+impl ReadDir {
+    /// The next entry other than `.` and `..`: its name and attributes.
+    fn next_raw(&mut self) -> Option<Result<(String, u32), Error>> {
+        if self.handle == -1 {
+            return None;
+        }
+        loop {
+            if !self.pending && unchecked { FindNextFileW(self.handle, self.data.as_ptr()) } == 0 {
+                let code = unchecked { GetLastError() };
+                if code == ERROR_NO_MORE_FILES {
+                    return None;
+                }
+                return Some(Err(Error::from_code(os::error_code(code), self.path.as_str())));
+            }
+            self.pending = false;
+            let name = unchecked { os::from_wide_ptr(self.data.as_ptr().add(FIND_DATA_NAME) as *u16) };
+            if name.as_str() == "." || name.as_str() == ".." {
+                continue;
+            }
+            let data = unchecked { slice_from_raw(self.data.as_ptr(), FIND_DATA_BYTES) };
+            let attributes = field(data, 0, 4) as u32;
+            let tag = field(data, FIND_DATA_TAG, 4) as u32;
+            // links say so in the attributes they are listed with; a directory symlink also
+            // has the directory bit, which `remove_tree` must not follow
+            let shown = if kind_of(attributes, tag).is_symlink() { attributes | FILE_ATTRIBUTE_REPARSE_POINT } else { attributes & !FILE_ATTRIBUTE_REPARSE_POINT };
+            return Some(Ok((name, shown)));
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+impl Iterator for ReadDir {
+    type Item = Result<DirEntry, Error>;
+
+    fn next(&mut self) -> Option<Result<DirEntry, Error>> {
+        match self.next_raw() {
+            Some(Ok((name, attributes))) => {
+                let hint = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    DT_LNK
+                } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    DT_DIR
+                } else {
+                    DT_REG
+                };
+                Some(Ok(DirEntry { path: self.path.join(name.as_str()), hint }))
+            }
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        }
+    }
+}
+
+#[cfg(os = "windows")]
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        if self.handle != -1 {
+            unchecked {
+                FindClose(self.handle);
+            }
+        }
+    }
+}
+
+// Temporary files: what `mkstemp` and `mkdtemp` do, with a random name.
+
+/// Fill the six `X`s before the NUL of `template` with letters and digits nobody can guess.
+#[cfg(os = "windows")]
+unchecked fn fill_template(template: *u8) -> usize {
+    let mut len = 0;
+    while template.add(len).read() != 0 {
+        len += 1;
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".bytes();
+    let mut random: [u8; 6] = [0; 6];
+    // with no random bytes the zeros still make a name, which creating the file checks
+    let _ = core::rand::fill_entropy(random.as_mut_slice());
+    let mut i = 0;
+    while i < 6 && i < len {
+        template.add(len - 6 + i).write(letters[(random[i] as usize) % letters.len()]);
+        i += 1;
+    }
+    len
+}
+
+/// Make a new file with a name from `template`, open for reading and writing. The result is
+/// its handle as 32 bits, or -1 with the error in `errno`.
+#[cfg(os = "windows")]
+unchecked fn mkstemp(template: *u8) -> i32 {
+    let mut tries = 0;
+    loop {
+        let len = fill_template(template);
+        let name = match os::wide(str_from_raw(template, len)) {
+            Some(name) => name,
+            None => {
+                os::set_errno(os::EINVAL);
+                return -1;
+            }
+        };
+        let handle = CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE | DELETE, SHARE_ALL, null(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+        if handle != -1 {
+            return handle as i32;
+        }
+        let code = GetLastError();
+        tries += 1;
+        if (code != ERROR_FILE_EXISTS && code != ERROR_ALREADY_EXISTS) || tries > 100 {
+            os::set_errno(os::error_code(code));
+            return -1;
+        }
+    }
+}
+
+/// Make a new directory with a name from `template`; null with the error in `errno` when
+/// that cannot be done.
+#[cfg(os = "windows")]
+unchecked fn mkdtemp(template: *u8) -> *u8 {
+    let mut tries = 0;
+    loop {
+        let len = fill_template(template);
+        let name = match os::wide(str_from_raw(template, len)) {
+            Some(name) => name,
+            None => {
+                os::set_errno(os::EINVAL);
+                return null();
+            }
+        };
+        if CreateDirectoryW(name.as_ptr(), null()) != 0 {
+            return template;
+        }
+        let code = GetLastError();
+        tries += 1;
+        if code != ERROR_ALREADY_EXISTS || tries > 100 {
+            os::set_errno(os::error_code(code));
+            return null();
+        }
+    }
+}

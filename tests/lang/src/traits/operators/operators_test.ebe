@@ -1,0 +1,256 @@
+//! Operators: arithmetic and indexing on types of their own, and in generic code.
+
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers that something happened, for a test to check when it did.
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(", ");
+    }
+    events.push_str(event);
+}
+
+/// What happened since the last call, in order.
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+#[copy]
+struct V { x: f64, y: f64 }
+
+impl Add<V> for V {
+    type Output = V;
+    fn add(self, rhs: V) -> V { V { x: self.x + rhs.x, y: self.y + rhs.y } }
+}
+
+impl Sub<V> for V {
+    type Output = V;
+    fn sub(self, rhs: V) -> V { V { x: self.x - rhs.x, y: self.y - rhs.y } }
+}
+
+impl Mul<f64> for V {
+    type Output = V;
+    fn mul(self, rhs: f64) -> V { V { x: self.x * rhs, y: self.y * rhs } }
+}
+
+// the dot product: the result is another type
+impl Mul<V> for V {
+    type Output = f64;
+    fn mul(self, rhs: V) -> f64 { self.x * rhs.x + self.y * rhs.y }
+}
+
+impl Div<f64> for V {
+    type Output = V;
+    fn div(self, rhs: f64) -> V { V { x: self.x / rhs, y: self.y / rhs } }
+}
+
+impl Rem<i32> for V {
+    type Output = i32;
+    fn rem(self, rhs: i32) -> i32 { (self.x as i32 + self.y as i32) % rhs }
+}
+
+impl Neg for V {
+    type Output = V;
+    fn neg(self) -> V { V { x: -self.x, y: -self.y } }
+}
+
+// text that is not copied: the operator takes its operands
+struct Text { s: String }
+
+impl Add<str> for Text {
+    type Output = Text;
+    fn add(mut self, rhs: str) -> Text {
+        self.s.push_str(rhs);
+        self
+    }
+}
+
+impl Add<Text> for Text {
+    type Output = Text;
+    fn add(mut self, rhs: Text) -> Text {
+        self.s.push_str(rhs.s.as_str());
+        self
+    }
+}
+
+fn text(s: str) -> Text { Text { s: String::from(s) } }
+
+#[test]
+fn operators_on_types_of_their_own() {
+    let a = V { x: 1.0, y: 2.0 };
+    let b = V { x: 3.0, y: 5.0 };
+    assert_eq(a + b, V { x: 4.0, y: 7.0 });
+    assert_eq(b - a, V { x: 2.0, y: 3.0 });
+    assert_eq(a * 2.0, V { x: 2.0, y: 4.0 });
+    assert_eq(a * b, 13.0);
+    assert_eq((a + b) * 0.5 - -a, V { x: 3.0, y: 5.5 });
+    assert_eq(b / 2.0, V { x: 1.5, y: 2.5 });
+    assert_eq(b % 5, 3);
+    assert_eq(-(a + a), V { x: -2.0, y: -4.0 });
+    let mut c = a;
+    c += b;
+    c -= V { x: 0.5, y: 0.5 };
+    c *= 2.0;
+    c /= 4.0;
+    assert_eq(c, V { x: 1.75, y: 3.25 });
+    let mut greeting = text("hello") + ", " + text("world");
+    greeting += "!";
+    greeting += text("!");
+    assert_eq(greeting.s, "hello, world!!");
+}
+
+#[copy]
+struct Money { cents: i64 }
+
+impl Add<Money> for Money {
+    type Output = Money;
+    fn add(self, rhs: Money) -> Money { Money { cents: self.cents + rhs.cents } }
+}
+
+impl Mul<i64> for Money {
+    type Output = Money;
+    fn mul(self, rhs: i64) -> Money { Money { cents: self.cents * rhs } }
+}
+
+fn sum<T: Add<T, Output = T>>(items: &Vec<T>, zero: T) -> T {
+    let mut total = zero;
+    for item in &items {
+        total += item.clone();
+    }
+    total
+}
+
+fn double<T: Add<T, Output = T> + Clone>(value: T) -> T { value.clone() + value }
+fn scaled<T: Mul<S>, S>(value: T, by: S) -> T::Output { value * by }
+fn negated<T: Neg<Output = T> + Sub<T, Output = T>>(a: T, b: T) -> T { -(a - b) }
+fn mean<T>(a: T, b: T, two: T) -> T where T: Add<T, Output = T> + Div<T, Output = T> { (a + b) / two }
+fn modulo<T: Rem<T, Output = T>>(a: T, b: T) -> T { a % b }
+
+#[test]
+fn arithmetic_in_generic_code() {
+    let mut ints = Vec::new();
+    ints.push(1);
+    ints.push(2);
+    ints.push(3);
+    let mut floats = Vec::new();
+    floats.push(0.5);
+    floats.push(0.25);
+    let mut prices = Vec::new();
+    prices.push(Money { cents: 199 });
+    prices.push(Money { cents: 250 });
+    assert_eq((sum(&ints, 0), sum(&floats, 0.0), sum(&prices, Money { cents: 0 }).cents), (6, 0.75, 449));
+    assert_eq((double(21), double(1.5), double(Money { cents: 5 }).cents), (42, 3.0, 10));
+    // printed, as `T::Output` of a number type is not yet seen to be that number type
+    assert_eq(format("{} {} {}", scaled(6, 7), scaled(1.5, 2.0), scaled(Money { cents: 3 }, 4).cents), "42 3.0 12");
+    assert_eq((negated(5, 8), mean(3.0, 4.0, 2.0), modulo(17u8, 5u8)), (3, 3.5, 2));
+    assert_eq(7.add(8), 15);
+    assert_eq(format("{}", Neg::neg(2.5)), "-2.5");
+}
+
+fn div<T: Div<T, Output = T>>(a: T, b: T) -> T { a / b }
+
+#[test(panics = "division by zero")]
+fn dividing_by_zero_panics_in_generic_code_as_elsewhere() {
+    println("{}", div(1, 0));
+}
+
+struct Grid { width: usize, cells: Vec<i32> }
+
+impl Index<(usize, usize)> for Grid {
+    type Output = i32;
+    fn index(&self, at: (usize, usize)) -> &i32 { &self.cells[at.1 * self.width + at.0] }
+}
+
+impl IndexMut<(usize, usize)> for Grid {
+    fn index_mut(&mut self, at: (usize, usize)) -> &mut i32 {
+        note(format("write {} {}", at.0, at.1).as_str());
+        &mut self.cells[at.1 * self.width + at.0]
+    }
+}
+
+// read-only, by name
+struct Scores { names: Vec<str>, points: Vec<i32> }
+
+impl Index<str> for Scores {
+    type Output = i32;
+    fn index(&self, name: str) -> &i32 {
+        for i in 0..self.names.len() {
+            if self.names[i] == name {
+                return &self.points[i];
+            }
+        }
+        panic("no score for {}", name)
+    }
+}
+
+struct Board { grid: Grid }
+
+fn corner<T: Index<(usize, usize), Output = i32>>(grid: &T) -> i32 { grid[(0, 0)] }
+
+fn next() -> usize {
+    note("next");
+    1
+}
+
+fn bump(grid: &mut Grid) {
+    grid[(0, 0)] += 100;
+}
+
+#[test]
+fn indexing_a_type_of_its_own() {
+    let mut cells = Vec::new();
+    for i in 0..6 {
+        cells.push(i);
+    }
+    let mut grid = Grid { width: 3, cells };
+    assert_eq((grid[(1, 0)], grid[(2, 1)]), (1, 5));
+    assert_eq(taken(), "");
+    grid[(1, 1)] = 40;
+    assert_eq(taken(), "write 1 1");
+    grid[(next(), 0)] += 7;
+    assert_eq(taken(), "next, write 1 0");
+    let cell = &mut grid[(0, 1)];
+    *cell = *cell * 2;
+    assert_eq(taken(), "write 0 1");
+    bump(&mut grid);
+    assert_eq(taken(), "write 0 0");
+    assert_eq(grid.cells.as_slice(), [100, 8, 2, 6, 40, 5].as_slice());
+    assert_eq(corner(&grid), 100);
+    let mut board = Board { grid };
+    board.grid[(2, 1)] = -1;
+    assert_eq(taken(), "write 2 1");
+    assert_eq(board.grid[(2, 1)], -1);
+
+    let mut names = Vec::new();
+    names.push("ann");
+    names.push("bo");
+    let mut points = Vec::new();
+    points.push(3);
+    points.push(9);
+    let scores = Scores { names, points };
+    assert_eq((scores["bo"], scores["ann"] + 1), (9, 4));
+    assert_eq(taken(), "");
+}
+
+fn add_all<T: Add<T>>(a: T, b: T) -> T::Output {
+    a + b
+}
+
+#[test]
+fn an_associated_type_of_a_literal_is_that_of_its_default_type() {
+    // `T` is the open type of the literals until the result is used: it becomes `i32`
+    let x = add_all(1, 2);
+    assert_eq(add_all(x, 10) * 2, 26);
+    let y = add_all::<i64>(3, 4);
+    assert_eq(y + 1, 8);
+    let f = add_all(1.5, 2.0);
+    assert_eq(f * 2.0, 7.0);
+    let z: i64 = add_all(5i64, 6);
+    assert_eq(z, 11);
+}

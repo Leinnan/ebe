@@ -1,0 +1,252 @@
+//! Closures: what they capture, how they are passed and stored, and what the library does
+//! with them.
+
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers that something happened, for a test to check when it did.
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(", ");
+    }
+    events.push_str(event);
+}
+
+/// What happened since the last call, in order.
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+fn apply(f: |i32| -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+fn twice(f: &|i32| -> i32, x: i32) -> i32 {
+    f(f(x))
+}
+
+fn make_adder(n: i32) -> |i32| -> i32 {
+    |x| x + n
+}
+
+fn make_greeter(greeting: String) -> |str| -> String {
+    |name| format("{}, {}!", greeting, name)
+}
+
+fn double(x: i32) -> i32 { x * 2 }
+
+struct Button { label: str, on_click: |i32| }
+
+#[test]
+fn closures_capture_by_value() {
+    let add_one = |x: i32| x + 1;
+    assert_eq((add_one(1), apply(|x| x * 10, 4)), (2, 40));
+
+    let offset = 100;
+    let add_offset = |x: i32| x + offset;
+    assert_eq((add_offset(1), twice(&add_offset, 1)), (101, 201));
+
+    let add_five = make_adder(5);
+    assert_eq((add_five(1), make_adder(-1)(1)), (6, 0));
+
+    let greet = make_greeter(String::from("Hello"));
+    assert_eq(greet("Ann"), "Hello, Ann!");
+    assert_eq(greet("Bob"), "Hello, Bob!");
+
+    // a named function where a closure is expected
+    assert_eq((apply(double, 21), twice(&make_adder(3), 0)), (42, 6));
+
+    // captured by value: the closure has its own copy
+    let mut count = 0;
+    let bump = || {
+        count += 1;
+        count
+    };
+    assert_eq((bump(), bump(), count), (1, 2, 0));
+
+    // to share a variable, capture a reference to it
+    let mut total = 0;
+    let slot = &mut total;
+    let add = |n: i32| {
+        *slot += n;
+    };
+    add(5);
+    add(6);
+    assert_eq(total, 11);
+
+    let with_block = |a: i32, b: i32| -> i32 {
+        if a > b {
+            return a;
+        }
+        b
+    };
+    let nothing = || {};
+    nothing();
+    assert_eq(with_block(3, 9), 9);
+
+    let mut said = String::new();
+    let log = &mut said;
+    let button = Button { label: "ok", on_click: |times| format_into(log, "clicked {} times", times) };
+    (button.on_click)(3);
+    assert_eq(said, "clicked 3 times");
+    assert_eq(button.label, "ok");
+    assert_eq(format("{}", add_one), "<closure>");
+
+    let mut handlers: Vec<|i32| -> i32> = Vec::new();
+    for k in 1..4 {
+        handlers.push(|x| x * k);
+    }
+    let mut results: Vec<i32> = Vec::new();
+    for h in &handlers {
+        results.push(h(10));
+    }
+    assert_eq(results.as_slice(), [10, 20, 30].as_slice());
+
+    let outer = 7;
+    let nest = |a: i32| {
+        let inner = |b: i32| a + b + outer;
+        inner(1)
+    };
+    assert_eq(nest(2), 10);
+}
+
+struct Noisy { name: str }
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        note(format("drop {}", self.name).as_str());
+    }
+}
+
+fn make() -> || -> str {
+    let kept = Noisy { name: "kept" };
+    let _gone = Noisy { name: "gone" };
+    note("making");
+    || kept.name
+}
+
+#[test]
+fn captured_values_are_owned_and_released() {
+    {
+        let f = make();
+        // what the closure did not capture is dropped when `make` returns
+        assert_eq(taken(), "making, drop gone");
+        assert_eq((f(), f()), ("kept", "kept"));
+        assert_eq(taken(), "");
+    }
+    // what it captured is dropped with it
+    assert_eq(taken(), "drop kept");
+    {
+        let items = Noisy { name: "moved" };
+        let take = || items.name.len();
+        assert_eq(take(), 5);
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "drop moved");
+}
+
+struct Item { name: String, price: i64, tags: Vec<str> }
+
+enum AppError { Parse(String), Missing }
+
+fn item(name: str, price: i64) -> Item {
+    Item { name: String::from(name), price, tags: Vec::new() }
+}
+
+fn parse(text: str) -> Result<i64, String> {
+    text.parse_int().map_err(|_e| format("`{}` is not a number", text))
+}
+
+#[test]
+fn the_library_takes_closures() {
+    let mut items: Vec<Item> = Vec::new();
+    items.push(item("pear", 40));
+    items.push(item("fig", 15));
+    items.push(item("apple", 25));
+
+    let limit = 20;
+    let names = items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+    let pricey = items.iter().filter(|i| i.price > limit).map(|i| i.price).collect::<Vec<_>>();
+    let total = items.iter().fold(0, |sum, i| sum + i.price);
+    assert_eq(format("{} {} {}", names, pricey, total), "[pear, fig, apple] [40, 25] 80");
+    let cheap = items.iter().filter(|i| i.price < 30).count();
+    assert(items.iter().any(|i| i.price > 30));
+    assert(!items.iter().all(|i| i.price > 30));
+    assert_eq(cheap, 2);
+    let found = items.iter().find(|i| i.price == 99).is_some();
+    assert_eq(items.iter().position(|i| i.name.starts_with("f")), Some(1));
+    assert(!found);
+
+    items.sort_by(|a, b| a.price.cmp(&b.price));
+    let mut order = String::new();
+    let out = &mut order;
+    items.iter().each(|i| format_into(out, "{} ", i.name));
+    assert_eq(order, "fig apple pear ");
+    let by_len = |a: &Item, b: &Item| a.name.len().cmp(&b.name.len());
+    items.sort_by(by_len);
+    assert_eq(format("{}", items.iter().map(|i| i.name.len()).collect::<Vec<_>>()), "[3, 4, 5]");
+    items.retain(|i| i.price != 25);
+    assert_eq(items.len(), 2);
+    assert_eq(format("{}", items.iter().map(|i| (i.name.clone(), i.tags.len())).collect::<Vec<_>>()), "[(fig, 0), (pear, 0)]");
+
+    assert_eq(Some(4).map(|x| x * 2), Some(8));
+    assert_eq(Some(4).and_then(|x| if x > 5 { Some(x) } else { None }), None);
+    let fallback = 7;
+    let none: Option<i32> = None;
+    assert_eq(none.unwrap_or_else(|| fallback * 6), 42);
+    assert(Some(3).is_some_and(|x| *x > 2));
+
+    let doubled = parse("21").map(|n| n * 2);
+    let wrapped = parse("x").map_err(AppError::Parse);
+    let chained = parse("4").and_then(|n| parse("5").map(|m| n + m));
+    assert_eq(doubled, Ok(42));
+    assert(wrapped.is_err());
+    assert_eq(chained, Ok(9));
+    assert_eq(parse("bad").unwrap_or_else(|e| e.len() as i64), 21);
+    match wrapped {
+        Err(AppError::Parse(message)) => assert_eq(message, "`x` is not a number"),
+        Err(AppError::Missing) => panic("missing"),
+        Ok(n) => panic("parsed {}", n),
+    }
+}
+
+fn repeater<T>(value: T) -> || -> T {
+    || value.clone()
+}
+
+fn compose<A, B, C>(first: |A| -> B, second: |B| -> C) -> |A| -> C {
+    |x| second(first(x))
+}
+
+fn pick<T>(items: &Vec<T>, better: |&T, &T| -> bool) -> Option<&T> {
+    let mut best: Option<&T> = None;
+    for item in &items {
+        best = match best {
+            Some(b) if !better(item, b) => Some(b),
+            _ => Some(item),
+        };
+    }
+    best
+}
+
+#[test]
+fn generic_code_can_make_closures() {
+    let again = repeater(String::from("echo"));
+    assert_eq(again(), "echo");
+    assert_eq(again(), "echo");
+    let numbers = repeater(7);
+    assert_eq(numbers() + numbers(), 14);
+    let length_plus_one = compose(|s: str| s.len(), |n: usize| n + 1);
+    assert_eq(length_plus_one("four"), 5);
+    let mut words: Vec<str> = Vec::new();
+    for w in "a ccc bb".split(" ") {
+        words.push(w);
+    }
+    let best = pick(&words, |a, b| a.len() > b.len());
+    assert_eq(*best.unwrap(), "ccc");
+}

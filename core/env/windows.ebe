@@ -1,0 +1,270 @@
+//! The process environment on Windows, through the system's wide functions, so that names
+//! and values are Unicode whatever the code page.
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::path::{AsPath, PathBuf};
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+    fn GetEnvironmentVariableW(name: *u16, buffer: *u16, size: u32) -> u32;
+    fn SetEnvironmentVariableW(name: *u16, value: *u16) -> i32;
+    fn GetEnvironmentStringsW() -> *u16;
+    fn FreeEnvironmentStringsW(block: *u16) -> i32;
+    fn GetCurrentDirectoryW(size: u32, buffer: *u16) -> u32;
+    fn SetCurrentDirectoryW(path: *u16) -> i32;
+    fn GetTempPathW(size: u32, buffer: *u16) -> u32;
+    fn GetModuleFileNameW(module: *u8, buffer: *u16, size: u32) -> u32;
+    fn GetComputerNameExW(kind: i32, buffer: *u16, size: *u32) -> i32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "advapi32")]
+extern "C" {
+    fn GetUserNameW(buffer: *u16, size: *u32) -> i32;
+}
+
+/// The operating system the program was built for: `"macos"`, `"linux"` or `"windows"`.
+#[cfg(os = "windows")]
+pub const OS: str = "windows";
+
+#[cfg(os = "windows")]
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+#[cfg(os = "windows")]
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// Call a wide function that writes up to `size` units into a buffer and returns how many it
+/// wrote, or how many it needs when that is more: the text, or the code of the error.
+#[cfg(os = "windows")]
+fn wide_text(call: |*u16, u32| -> u32) -> Result<String, u32> {
+    let mut size: u32 = 260;
+    loop {
+        let mut buffer: Vec<u16> = Vec::with_capacity(size as usize);
+        unchecked {
+            SetLastError(0);
+        }
+        let got = call(buffer.as_ptr(), size);
+        if got == 0 {
+            let code = unchecked { GetLastError() };
+            if code != 0 {
+                return Err(code);
+            }
+            return Ok(String::new());
+        }
+        if got < size {
+            return Ok(os::from_wide(unchecked { slice_from_raw(buffer.as_ptr(), got as usize) }));
+        }
+        // too small: `got` is the size needed, with or without the NUL
+        size = got + 1;
+    }
+}
+
+/// The value of an environment variable, when it is set.
+#[cfg(os = "windows")]
+pub fn var(name: str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    let key = os::wide(name)?;
+    let _held = ENVIRONMENT.read();
+    wide_text(|buffer, size| unchecked { GetEnvironmentVariableW(key.as_ptr(), buffer, size) }).ok()
+}
+
+/// Every environment variable, as name and value, in the order the system keeps them.
+/// Windows keeps a few whose names start with `=`, the working directory of each drive;
+/// they are left out.
+#[cfg(os = "windows")]
+pub fn vars() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let _held = ENVIRONMENT.read();
+    unchecked {
+        let block = GetEnvironmentStringsW();
+        if block.is_null() {
+            return out;
+        }
+        let mut entry = block;
+        while entry.read() != 0 {
+            let text = os::from_wide_ptr(entry);
+            let mut len = 0;
+            while entry.add(len).read() != 0 {
+                len += 1;
+            }
+            entry = entry.add(len + 1);
+            if text.as_str().starts_with("=") {
+                continue;
+            }
+            if let Some((name, value)) = text.as_str().split_once("=") {
+                out.push((String::from(name), String::from(value)));
+            }
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    out
+}
+
+/// Set an environment variable for this program and the programs it starts from now on.
+#[cfg(os = "windows")]
+pub unchecked fn set_var(name: str, value: str) -> Result<(), Error> {
+    if !valid_name(name) {
+        return Err(Error::new(ErrorKind::InvalidInput, name));
+    }
+    let key = match os::wide(name) {
+        Some(key) => key,
+        None => return Err(Error::new(ErrorKind::InvalidInput, name)),
+    };
+    let text = match os::wide(value) {
+        Some(text) => text,
+        None => return Err(Error::new(ErrorKind::InvalidInput, name)),
+    };
+    let _held = ENVIRONMENT.write();
+    if SetEnvironmentVariableW(key.as_ptr(), text.as_ptr()) == 0 {
+        return Err(Error::from_code(os::last_error(), name));
+    }
+    Ok(())
+}
+
+/// Take an environment variable away.
+#[cfg(os = "windows")]
+pub unchecked fn remove_var(name: str) -> Result<(), Error> {
+    if !valid_name(name) {
+        return Err(Error::new(ErrorKind::InvalidInput, name));
+    }
+    let key = match os::wide(name) {
+        Some(key) => key,
+        None => return Err(Error::new(ErrorKind::InvalidInput, name)),
+    };
+    let _held = ENVIRONMENT.write();
+    if SetEnvironmentVariableW(key.as_ptr(), null()) == 0 && GetLastError() != ERROR_ENVVAR_NOT_FOUND {
+        return Err(Error::from_code(os::last_error(), name));
+    }
+    Ok(())
+}
+
+/// The directory relative paths start from.
+#[cfg(os = "windows")]
+pub fn current_dir() -> Result<PathBuf, Error> {
+    match wide_text(|buffer, size| unchecked { GetCurrentDirectoryW(size, buffer) }) {
+        Ok(name) => Ok(PathBuf::from_string(name)),
+        Err(code) => Err(Error::from_code(os::error_code(code), ".")),
+    }
+}
+
+/// Make `path` the directory relative paths start from, for every thread of the program.
+#[cfg(os = "windows")]
+pub fn set_current_dir<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = match os::wide(path) {
+        Some(name) => name,
+        None => return Err(Error::new(ErrorKind::InvalidInput, path)),
+    };
+    if unchecked { SetCurrentDirectoryW(name.as_ptr()) } == 0 {
+        return Err(Error::from_code(os::last_error(), path));
+    }
+    Ok(())
+}
+
+/// The directory for temporary files, as Windows says: `TMP`, `TEMP` or the user's own.
+#[cfg(os = "windows")]
+pub fn temp_dir() -> PathBuf {
+    match wide_text(|buffer, size| unchecked { GetTempPathW(size, buffer) }) {
+        Ok(dir) => PathBuf::from_string(without_trailing_separator(dir)),
+        Err(_) => PathBuf::from("C:\\Windows\\Temp"),
+    }
+}
+
+/// `C:\Temp\` as `C:\Temp`, but `C:\` as it is.
+#[cfg(os = "windows")]
+fn without_trailing_separator(dir: String) -> String {
+    let text = dir.as_str();
+    if text.len() > 3 && (text.ends_with("\\") || text.ends_with("/")) {
+        return String::from(text[0..text.len() - 1]);
+    }
+    dir
+}
+
+/// The user's home directory: `USERPROFILE`, or `HOMEDRIVE` and `HOMEPATH`.
+#[cfg(os = "windows")]
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = var("USERPROFILE") {
+        if !home.is_empty() {
+            return Some(PathBuf::from_string(home));
+        }
+    }
+    let drive = var("HOMEDRIVE")?;
+    let path = var("HOMEPATH")?;
+    Some(PathBuf::from_string(format("{}{}", drive, path)))
+}
+
+/// The name the user is logged in as.
+#[cfg(os = "windows")]
+pub fn username() -> Option<String> {
+    let mut buffer: [u16; 257] = [0; 257];
+    let mut size: u32 = 257;
+    if unchecked { GetUserNameW(buffer.as_mut_slice().ptr(), &mut size as *u32) } != 0 && size > 0 {
+        // the size counts the NUL
+        return Some(os::from_wide(buffer.as_slice()[0..(size - 1) as usize]));
+    }
+    var("USERNAME")
+}
+
+/// Where programs keep the user's settings: the roaming application data directory.
+#[cfg(os = "windows")]
+pub fn config_dir() -> Option<PathBuf> {
+    known_dir("APPDATA")
+}
+
+/// Where programs keep files they can make again: the local application data directory.
+#[cfg(os = "windows")]
+pub fn cache_dir() -> Option<PathBuf> {
+    known_dir("LOCALAPPDATA")
+}
+
+/// Where programs keep the user's data: the roaming application data directory.
+#[cfg(os = "windows")]
+pub fn data_dir() -> Option<PathBuf> {
+    known_dir("APPDATA")
+}
+
+#[cfg(os = "windows")]
+fn known_dir(name: str) -> Option<PathBuf> {
+    let value = var(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from_string(value))
+}
+
+/// The absolute path of the program's executable.
+#[cfg(os = "windows")]
+pub fn current_exe() -> Result<PathBuf, Error> {
+    let mut size: u32 = 260;
+    loop {
+        let mut buffer: Vec<u16> = Vec::with_capacity(size as usize);
+        let got = unchecked { GetModuleFileNameW(null(), buffer.as_ptr(), size) };
+        if got == 0 {
+            return Err(Error::from_code(os::last_error(), "current executable"));
+        }
+        if got < size {
+            let name = os::from_wide(unchecked { slice_from_raw(buffer.as_ptr(), got as usize) });
+            return Ok(PathBuf::from_string(name));
+        }
+        if unchecked { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || size > 65536 {
+            return Err(Error::from_code(os::last_error(), "current executable"));
+        }
+        size *= 2;
+    }
+}
+
+/// The name of this machine, as the system knows it.
+#[cfg(os = "windows")]
+pub fn hostname() -> Result<String, Error> {
+    let mut buffer: [u16; 256] = [0; 256];
+    let mut size: u32 = 256;
+    // ComputerNameDnsHostname
+    if unchecked { GetComputerNameExW(1, buffer.as_mut_slice().ptr(), &mut size as *u32) } == 0 {
+        return Err(Error::from_code(os::last_error(), "hostname"));
+    }
+    Ok(os::from_wide(buffer.as_slice()[0..size as usize]))
+}

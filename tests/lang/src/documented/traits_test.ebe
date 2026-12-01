@@ -1,0 +1,256 @@
+//! docs/language/, "Traits": implementing them, bounds, default bodies and supertraits,
+//! type parameters and associated types, and the traits the language knows. The examples'
+//! names are changed where the files of this package would share them.
+
+trait Shape {
+    fn area(&self) -> f64;
+    fn unit() -> Self;
+}
+
+struct Circle {
+    r: f64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        3.0 * self.r * self.r
+    }
+
+    fn unit() -> Circle {
+        Circle { r: 1.0 }
+    }
+}
+
+impl Shape for f64 {
+    fn area(&self) -> f64 {
+        *self
+    }
+
+    fn unit() -> f64 {
+        1.0
+    }
+}
+
+#[test]
+fn documented_traits() {
+    let c = Circle::unit();
+    let side = 2.5;
+    assert_eq(c.area(), 3.0);
+    assert_eq(side.area(), 2.5);
+    assert_eq(Shape::area(&c), 3.0);
+    let d: Circle = Shape::unit();
+    assert_eq(d.r, 1.0);
+    assert_eq(7.5.area(), 7.5);
+}
+
+trait Named {
+    fn name(&self) -> str;
+}
+
+trait Figure: Named {
+    fn area(&self) -> f64;
+    fn describe(&self) -> String {
+        format("{} of {}", self.name(), self.area())
+    }
+}
+
+struct Ball {
+    r: f64,
+}
+
+impl Named for Ball {
+    fn name(&self) -> str {
+        "circle"
+    }
+}
+
+impl Figure for Ball {
+    fn area(&self) -> f64 {
+        3.0 * self.r * self.r
+    }
+}
+
+impl<T> Named for Vec<T> {
+    fn name(&self) -> str {
+        "list"
+    }
+}
+
+impl<T: Figure> Figure for Vec<T> {
+    fn area(&self) -> f64 {
+        let mut sum = 0.0;
+        for item in &self {
+            sum += item.area();
+        }
+        sum
+    }
+}
+
+fn largest<T: Figure>(a: T, b: T) -> T {
+    if a.area() > b.area() { a } else { b }
+}
+
+fn total<T: Figure>(items: &Vec<T>) -> f64 {
+    let mut sum = 0.0;
+    for item in &items {
+        sum += item.area();
+    }
+    sum
+}
+
+fn pair<A, B>(a: &A, b: &B) -> String where A: Figure + Named, B: Named {
+    format("{} {} {}", a.name(), a.area(), b.name())
+}
+
+#[test]
+fn documented_bounds_bodies_and_supertraits() {
+    let big = largest(Ball { r: 1.0 }, Ball { r: 2.0 });
+    assert_eq(big.describe(), "circle of 12.0");
+    let mut circles: Vec<Ball> = Vec::new();
+    circles.push(big);
+    assert_eq(total(&circles), 12.0);
+    assert_eq(circles.describe(), "list of 12.0");
+    assert_eq(pair(&circles, &circles[0]), "list 12.0 circle");
+}
+
+trait Scale<By> {
+    fn scale(self, by: By) -> Self;
+}
+
+#[copy]
+struct Size {
+    x: f64,
+    y: f64,
+}
+
+impl Scale<f64> for Size {
+    fn scale(self, by: f64) -> Size {
+        Size { x: self.x * by, y: self.y * by }
+    }
+}
+
+impl Scale<Size> for Size {
+    fn scale(self, by: Size) -> Size {
+        Size { x: self.x * by.x, y: self.y * by.y }
+    }
+}
+
+fn twice<T: Scale<f64>>(value: T) -> T {
+    value.scale(2.0)
+}
+
+trait Iter {
+    type Item;
+    fn next(&mut self) -> Option<Item>;
+}
+
+struct CountUp {
+    at: i32,
+    end: i32,
+}
+
+impl Iter for CountUp {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.at >= self.end {
+            return None;
+        }
+        self.at += 1;
+        Some(self.at)
+    }
+}
+
+struct Pairs<I> {
+    inner: I,
+}
+
+impl<I: Iter> Iter for Pairs<I> {
+    type Item = (I::Item, I::Item);
+    fn next(&mut self) -> Option<Self::Item> {
+        let a = self.inner.next()?;
+        let b = self.inner.next()?;
+        Some((a, b))
+    }
+}
+
+fn first<I: Iter>(mut it: I) -> Option<I::Item> {
+    it.next()
+}
+
+fn sum<I: Iter<Item = i32>>(mut it: I) -> i32 {
+    let mut total = 0;
+    while let Some(n) = it.next() {
+        total += n;
+    }
+    total
+}
+
+fn collect<I, T>(mut it: I) -> Vec<T> where I: Iter<Item = T> {
+    let mut out = Vec::new();
+    while let Some(item) = it.next() {
+        out.push(item);
+    }
+    out
+}
+
+#[test]
+fn documented_trait_parameters_and_associated_types() {
+    let v = Size { x: 1.0, y: 2.0 };
+    assert_eq(v.scale(2.0).x, 2.0);
+    assert_eq(v.scale(Size { x: 1.0, y: 0.5 }).y, 1.0);
+    assert_eq(twice(v).y, 4.0);
+    assert_eq(first(CountUp { at: 0, end: 3 }), Some(1));
+    assert_eq(sum(CountUp { at: 0, end: 3 }), 6);
+    assert_eq(format("{}", collect(Pairs { inner: CountUp { at: 0, end: 4 } })), "[(1, 2), (3, 4)]");
+}
+
+struct Name {
+    text: String,
+}
+
+impl Eq for Name {
+    fn eq(&self, other: &Name) -> bool {
+        self.text.to_lower() == other.text.to_lower()
+    }
+}
+
+impl Hash for Name {
+    fn hash(&self, state: u64) -> u64 {
+        hash_of(&self.text.to_lower(), state)
+    }
+}
+
+impl Fmt for Name {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "<{}>", self.text);
+    }
+}
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+impl<T> Fmt for Pair<T> {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "{}+{}", self.a, self.b);
+    }
+}
+
+fn smaller<T: Ord>(a: T, b: T) -> T {
+    if a.cmp(&b) != Ordering::Greater { a } else { b }
+}
+
+#[test]
+fn documented_language_traits() {
+    let a = Name { text: String::from("Ada") };
+    let b = Name { text: String::from("ADA") };
+    let mut seen: Map<Name, bool> = Map::new();
+    assert(a == b);
+    assert_eq(format("{}", a), "<Ada>");
+    assert_eq(format("{}", Pair { a: 1, b: 2 }), "1+2");
+    seen.insert(a, true);
+    assert(seen.contains_key(&b));
+    assert_eq("b".cmp(&"a"), Ordering::Greater);
+    assert_eq(smaller(3, 2), 2);
+}

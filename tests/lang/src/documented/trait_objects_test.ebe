@@ -1,0 +1,199 @@
+//! docs/language/, "Trait objects", "`Box`" and "`Deref`". The examples' names are changed
+//! where the files of this package would share them.
+
+trait Outline {
+    fn area(&self) -> f64;
+    fn name(&self) -> str;
+}
+
+struct Round {
+    r: f64,
+}
+
+struct Square {
+    side: f64,
+}
+
+impl Outline for Round {
+    fn area(&self) -> f64 {
+        3.0 * self.r * self.r
+    }
+
+    fn name(&self) -> str {
+        "circle"
+    }
+}
+
+impl Outline for Square {
+    fn area(&self) -> f64 {
+        self.side * self.side
+    }
+
+    fn name(&self) -> str {
+        "square"
+    }
+}
+
+fn describe(shape: &dyn Outline) -> String {
+    format("{} with area {}", shape.name(), shape.area())
+}
+
+#[test]
+fn documented_trait_objects() {
+    let circle = Round { r: 1.0 };
+    let square = Square { side: 2.0 };
+    assert_eq(describe(&circle), "circle with area 3.0");
+    let mut shapes: Vec<&dyn Outline> = Vec::new();
+    shapes.push(&circle);
+    shapes.push(&square);
+    let mut areas: Vec<f64> = Vec::new();
+    for shape in &shapes {
+        areas.push(shape.area());
+    }
+    assert_eq(areas.as_slice(), [3.0, 4.0].as_slice());
+    let round = false;
+    let shape: &dyn Outline = if round { &circle } else { &square };
+    assert_eq(shape.name(), "square");
+    assert_eq(format("{}", shape), "Square { side: 2.0 }");
+}
+
+enum List {
+    End,
+    Node(i32, Box<List>),
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn sum(&self) -> i32 {
+        self.x + self.y
+    }
+}
+
+trait Surface {
+    fn area(&self) -> f64;
+}
+
+struct Disc {
+    r: f64,
+}
+
+struct Tile {
+    side: f64,
+}
+
+impl Surface for Disc {
+    fn area(&self) -> f64 {
+        3.0 * self.r * self.r
+    }
+}
+
+impl Surface for Tile {
+    fn area(&self) -> f64 {
+        self.side * self.side
+    }
+}
+
+fn numbers(limit: i32) -> Vec<i32> {
+    let mut all = Vec::new();
+    for n in 0..limit {
+        all.push(n);
+    }
+    all
+}
+
+fn evens(limit: i32) -> Box<dyn Iterator<Item = i32>> {
+    Box::new(numbers(limit).into_iter().filter(|n| *n % 2 == 0))
+}
+
+fn show<T: ?Sized + Surface>(shape: &T) -> f64 {
+    shape.area()
+}
+
+#[test]
+fn documented_boxes() {
+    let mut point = Box::new(Point { x: 1, y: 2 });
+    point.x = 5;
+    assert_eq(point.sum(), 7);
+    assert_eq(format("{}", *point), "Point { x: 5, y: 2 }");
+    let back: Point = point.into_inner();
+    let list = List::Node(back.x, Box::new(List::End));
+    assert_eq(format("{}", list), "Node(5, End)");
+
+    let mut owned: Vec<Box<dyn Surface>> = Vec::new();
+    owned.push(Box::new(Disc { r: 3.0 }));
+    owned.push(Box::new(Tile { side: 1.0 }));
+    assert_eq(owned[0].area(), 27.0);
+    assert_eq(show(owned[1].as_ref()), 1.0);
+    assert_eq(format("{}", evens(7).collect::<Vec<_>>()), "[0, 2, 4, 6]");
+    assert_eq(show(&Disc { r: 1.0 }), 3.0);
+}
+
+trait Plane {
+    fn area(&self) -> f64;
+}
+
+struct Ring {
+    r: f64,
+}
+
+impl Plane for Ring {
+    fn area(&self) -> f64 {
+        self.r * self.r * 3.0
+    }
+}
+
+struct Config {
+    port: u16,
+}
+
+impl Config {
+    fn describe(&self) -> String {
+        format("port {}", self.port)
+    }
+}
+
+struct Checked {
+    value: Config,
+    reads: u32,
+}
+
+impl Deref for Checked {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        &self.value
+    }
+}
+
+struct AnyShape {
+    shape: Box<dyn Plane>,
+}
+
+impl Deref for AnyShape {
+    type Target = dyn Plane;
+    fn deref(&self) -> &dyn Plane {
+        self.shape.as_ref()
+    }
+}
+
+fn port<P: Deref<Target = Config>>(p: &P) -> u16 {
+    p.port
+}
+
+#[test]
+fn documented_deref() {
+    let c = Checked { value: Config { port: 80 }, reads: 0 };
+    assert_eq(c.port, 80);
+    assert_eq(c.describe(), "port 80");
+    assert_eq(c.reads, 0);
+    let config: &Config = &*c;
+    assert_eq(config.port, 80);
+    assert_eq(port(&c), 80);
+    let boxed = Box::new(Box::new(Config { port: 8080 }));
+    assert_eq(boxed.port, 8080);
+    let any = AnyShape { shape: Box::new(Ring { r: 2.0 }) };
+    assert_eq(any.area(), 12.0);
+}

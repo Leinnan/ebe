@@ -1,0 +1,123 @@
+// Tests of paths as text: their parts, joining, comparing and changing them.
+
+/// A path's parts, as one line.
+fn describe_path(path: str) -> String {
+    let p = Path::new(path);
+    let mut out = format("name={} stem={} ext={} parent={} parts=", p.file_name(), p.file_stem(), p.extension(), p.parent());
+    for part in p.components() {
+        format_into(&mut out, "[{}]", part);
+    }
+    format_into(&mut out, " normal={}", p.normalize());
+    out
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn the_parts_of_unix_paths() {
+    let cases = [
+        ("src/net/tcp.ebe", "name=Some(tcp.ebe) stem=Some(tcp) ext=Some(ebe) parent=Some(src/net) parts=[src][net][tcp.ebe] normal=src/net/tcp.ebe"),
+        ("/", "name=None stem=None ext=None parent=None parts=[/] normal=/"),
+        ("//", "name=None stem=None ext=None parent=None parts=[/] normal=/"),
+        ("", "name=None stem=None ext=None parent=None parts= normal=."),
+        (".", "name=None stem=None ext=None parent=Some() parts=[.] normal=."),
+        ("./a//b/./../c/", "name=Some(c) stem=Some(c) ext=None parent=Some(./a//b/./..) parts=[.][a][b][..][c] normal=a/c"),
+        ("/左/右//", "name=Some(右) stem=Some(右) ext=None parent=Some(/左) parts=[/][左][右] normal=/左/右"),
+        ("leaf", "name=Some(leaf) stem=Some(leaf) ext=None parent=Some() parts=[leaf] normal=leaf"),
+        ("/leaf", "name=Some(leaf) stem=Some(leaf) ext=None parent=Some(/) parts=[/][leaf] normal=/leaf"),
+        ("a/..", "name=None stem=None ext=None parent=Some(a) parts=[a][..] normal=."),
+        (".bashrc", "name=Some(.bashrc) stem=Some(.bashrc) ext=None parent=Some() parts=[.bashrc] normal=.bashrc"),
+        (
+            "archive.tar.gz",
+            "name=Some(archive.tar.gz) stem=Some(archive.tar) ext=Some(gz) parent=Some() parts=[archive.tar.gz] normal=archive.tar.gz",
+        ),
+        ("trailing.", "name=Some(trailing.) stem=Some(trailing) ext=Some() parent=Some() parts=[trailing.] normal=trailing."),
+        ("../../x", "name=Some(x) stem=Some(x) ext=None parent=Some(../..) parts=[..][..][x] normal=../../x"),
+        ("/../x", "name=Some(x) stem=Some(x) ext=None parent=Some(/..) parts=[/][..][x] normal=/x"),
+    ];
+    for (path, expected) in cases {
+        assert_eq(describe_path(path), expected, "{:?}", path);
+    }
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn joining_and_comparing_unix_paths() {
+    assert_eq(format("{} {}", Path::new("left/").join("右"), Path::new("left").join("/right")), "left/右 /right");
+    assert_eq(format("{} {}", Path::new("").join("x"), Path::new("a").join("")), "x a");
+    let usr = Path::new("/usr/lib/x");
+    assert_eq((usr.starts_with("/usr"), usr.starts_with("/us"), usr.starts_with("/")), (true, false, true));
+    assert_eq((usr.ends_with("lib/x"), usr.ends_with("b/x"), usr.ends_with("/usr/lib/x")), (true, false, true));
+    assert_eq(format("{} {} {}", usr.strip_prefix("/usr"), usr.strip_prefix("/opt"), usr.strip_prefix(usr)), "Some(lib/x) None Some()");
+    assert(Path::new("a//b/") == Path::new("a/./b"));
+    assert(!(Path::new("a/../b") == Path::new("b")));
+    assert(!(Path::new("/a") == Path::new("a")));
+    assert(Path::new("a/b") < Path::new("a/c"));
+    assert(Path::new("a/b") < Path::new("a-b"));
+    assert(hash_of(&Path::new("a//b"), 0) == hash_of(&Path::new("a/b"), 0));
+    assert(Path::new("x/y").is_relative());
+    assert_eq(format("{}", Path::new("a/b/c").ancestors()), "[a/b/c, a/b, a, ]");
+    assert(Path::new("abc/d").contains("c/d"));
+    let whole = Path::new("/a/b");
+    let parts: Vec<Component> = whole.components().collect();
+    assert_eq(parts.len(), 3);
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn changing_a_unix_path_buf() {
+    let mut log = PathBuf::from("/var/log");
+    log.push("app");
+    log.push("today.log");
+    assert_eq(format("{} {}", log, log.extension()), "/var/log/app/today.log Some(log)");
+    assert(log.set_extension("old"));
+    assert_eq(format("{}", log), "/var/log/app/today.old");
+    log.set_file_name("other.txt");
+    assert(log.pop());
+    assert_eq(format("{}", log), "/var/log/app");
+    let copy = log.clone();
+    log.push("changed");
+    assert_eq(format("{} {}", copy, copy.file_name()), "/var/log/app Some(app)");
+    let mut root = PathBuf::from("/");
+    assert(!root.pop());
+    assert_eq(format("{}", root), "/");
+    let mut list: Vec<PathBuf> = Vec::new();
+    list.push(Path::new("x.rs").with_extension("ebe"));
+    list.push(Path::new("x.tar.gz").with_extension(""));
+    list.push(Path::new("dir/old.txt").with_file_name("new.txt"));
+    assert_eq(format("{}", list), "[x.ebe, x.tar, dir/new.txt]");
+}
+
+/// Windows paths: drives, shares, verbatim paths, both separators.
+#[cfg(os = "windows")]
+#[test]
+fn windows_paths() {
+    let cases = [
+        (
+            "C:\\Users\\me\\file.txt",
+            "abs=true name=Some(file.txt) parent=Some(C:\\Users\\me) parts=[C:][\\][Users][me][file.txt] normal=C:\\Users\\me\\file.txt",
+        ),
+        ("C:rel\\x", "abs=false name=Some(x) parent=Some(C:rel) parts=[C:][rel][x] normal=C:rel\\x"),
+        (
+            "\\\\server\\share\\dir\\f",
+            "abs=true name=Some(f) parent=Some(\\\\server\\share\\dir) parts=[\\\\server\\share][\\][dir][f] normal=\\\\server\\share\\dir\\f",
+        ),
+        ("\\rooted", "abs=false name=Some(rooted) parent=Some(\\) parts=[\\][rooted] normal=\\rooted"),
+        ("mixed/sep\\x", "abs=false name=Some(x) parent=Some(mixed/sep) parts=[mixed][sep][x] normal=mixed\\sep\\x"),
+        ("\\\\?\\C:\\long", "abs=true name=Some(long) parent=Some(\\\\?\\C:\\) parts=[\\\\?\\C:][\\][long] normal=\\\\?\\C:\\long"),
+    ];
+    for (path, expected) in cases {
+        let p = Path::new(path);
+        let mut shown = format("abs={} name={} parent={} parts=", p.is_absolute(), p.file_name(), p.parent());
+        for part in p.components() {
+            format_into(&mut shown, "[{}]", part);
+        }
+        format_into(&mut shown, " normal={}", p.normalize());
+        assert_eq(shown, expected, "{:?}", path);
+    }
+    assert_eq(
+        format("{} {} {} {}", Path::new("C:\\a").join("\\b"), Path::new("C:").join("x"), Path::new("a").join("C:\\x"), Path::new("dir").join("f")),
+        "C:\\b C:x C:\\x dir\\f",
+    );
+    assert(Path::new("C:\\a\\b").starts_with("C:/a"));
+    assert_eq(format("{}", Path::new("C:\\a\\b").strip_prefix("C:\\a")), "Some(b)");
+}

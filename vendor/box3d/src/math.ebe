@@ -1,0 +1,478 @@
+//! Vectors, rotations and transforms as Box3D uses them: right-handed, y up by convention,
+//! angles in radians. Each type has the layout of Box3D's (`b3Vec3`, `b3Quat`, ...).
+
+use box3d::sys;
+
+// ---------------------------------------------------------------------------------------
+// Vec3
+
+/// A 3D vector, a position or a direction.
+#[copy]
+#[reflect]
+pub struct Vec3 {
+    /// The x component.
+    pub x: f32,
+    /// The y component.
+    pub y: f32,
+    /// The z component.
+    pub z: f32,
+}
+
+impl Vec3 {
+    /// A vector from its components.
+    pub fn new(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3 { x, y, z }
+    }
+
+    /// The vector (0, 0, 0).
+    pub fn zero() -> Vec3 {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+
+    /// The vector (1, 1, 1).
+    pub fn one() -> Vec3 {
+        Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    }
+
+    /// All three components set to `v`.
+    pub fn splat(v: f32) -> Vec3 {
+        Vec3 { x: v, y: v, z: v }
+    }
+
+    /// The unit vector along x.
+    pub fn x_axis() -> Vec3 {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    }
+
+    /// The unit vector along y, which is up by convention.
+    pub fn y_axis() -> Vec3 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+
+    /// The unit vector along z.
+    pub fn z_axis() -> Vec3 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+
+    /// The dot product.
+    pub fn dot(self, other: Vec3) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    /// The cross product, perpendicular to both vectors.
+    pub fn cross(self, other: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * other.z - self.z * other.y,
+            y: self.z * other.x - self.x * other.z,
+            z: self.x * other.y - self.y * other.x,
+        }
+    }
+
+    /// The length.
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// The length squared, which needs no square root.
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// The distance to another point.
+    pub fn distance(self, other: Vec3) -> f32 {
+        (other - self).length()
+    }
+
+    /// The vector scaled to length 1; the zero vector stays zero.
+    pub fn normalize(self) -> Vec3 {
+        let length = self.length();
+        if length < 1.0e-12 { Vec3::zero() } else { self * (1.0 / length) }
+    }
+
+    /// Where `t` of the way to `other` is: `self` at 0, `other` at 1.
+    pub fn lerp(self, other: Vec3, t: f32) -> Vec3 {
+        self + (other - self) * t
+    }
+
+    /// Each component made positive.
+    pub fn abs(self) -> Vec3 {
+        Vec3 { x: self.x.abs(), y: self.y.abs(), z: self.z.abs() }
+    }
+
+    /// The smaller of each pair of components.
+    pub fn min(self, other: Vec3) -> Vec3 {
+        Vec3 { x: self.x.min(other.x), y: self.y.min(other.y), z: self.z.min(other.z) }
+    }
+
+    /// The larger of each pair of components.
+    pub fn max(self, other: Vec3) -> Vec3 {
+        Vec3 { x: self.x.max(other.x), y: self.y.max(other.y), z: self.z.max(other.z) }
+    }
+
+    fn to_c(self) -> sys::b3Vec3 {
+        sys::b3Vec3 { x: self.x, y: self.y, z: self.z }
+    }
+
+    fn from_c(v: sys::b3Vec3) -> Vec3 {
+        Vec3 { x: v.x, y: v.y, z: v.z }
+    }
+}
+
+impl Add<Vec3> for Vec3 {
+    type Output = Vec3;
+    fn add(self, other: Vec3) -> Vec3 {
+        Vec3 { x: self.x + other.x, y: self.y + other.y, z: self.z + other.z }
+    }
+}
+
+impl Sub<Vec3> for Vec3 {
+    type Output = Vec3;
+    fn sub(self, other: Vec3) -> Vec3 {
+        Vec3 { x: self.x - other.x, y: self.y - other.y, z: self.z - other.z }
+    }
+}
+
+impl Mul<f32> for Vec3 {
+    type Output = Vec3;
+    fn mul(self, by: f32) -> Vec3 {
+        Vec3 { x: self.x * by, y: self.y * by, z: self.z * by }
+    }
+}
+
+impl Mul<Vec3> for Vec3 {
+    type Output = Vec3;
+    fn mul(self, other: Vec3) -> Vec3 {
+        Vec3 { x: self.x * other.x, y: self.y * other.y, z: self.z * other.z }
+    }
+}
+
+impl Div<f32> for Vec3 {
+    type Output = Vec3;
+    fn div(self, by: f32) -> Vec3 {
+        Vec3 { x: self.x / by, y: self.y / by, z: self.z / by }
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Vec3;
+    fn neg(self) -> Vec3 {
+        Vec3 { x: -self.x, y: -self.y, z: -self.z }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Quat
+
+/// A rotation, as a unit quaternion: `(x, y, z)` is the axis times the sine of half the
+/// angle, `w` the cosine of half the angle.
+#[copy]
+#[reflect]
+pub struct Quat {
+    /// The x component of the vector part.
+    pub x: f32,
+    /// The y component of the vector part.
+    pub y: f32,
+    /// The z component of the vector part.
+    pub z: f32,
+    /// The scalar part.
+    pub w: f32,
+}
+
+impl Quat {
+    /// No rotation.
+    pub fn identity() -> Quat {
+        Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+
+    /// The rotation by `radians` about `axis`, which must have length 1.
+    pub fn from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+        let (s, c) = (radians * 0.5).sin_cos();
+        Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+    }
+
+    /// The rotation that turns the direction `from` to the direction `to`, both of length 1.
+    pub fn from_to(from: Vec3, to: Vec3) -> Quat {
+        let c = from.dot(to);
+        if c < -0.999999 {
+            // opposite directions: half a turn about any perpendicular axis
+            let mut axis = Vec3::x_axis().cross(from);
+            if axis.length_squared() < 1.0e-6 {
+                axis = Vec3::y_axis().cross(from);
+            }
+            return Quat::from_axis_angle(axis.normalize(), 3.14159265);
+        }
+        let v = from.cross(to);
+        Quat { x: v.x, y: v.y, z: v.z, w: 1.0 + c }.normalize()
+    }
+
+    /// The vector part.
+    pub fn vector(self) -> Vec3 {
+        Vec3 { x: self.x, y: self.y, z: self.z }
+    }
+
+    /// The rotation scaled back to length 1.
+    pub fn normalize(self) -> Quat {
+        let length = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
+        if length < 1.0e-12 {
+            return Quat::identity();
+        }
+        let s = 1.0 / length;
+        Quat { x: self.x * s, y: self.y * s, z: self.z * s, w: self.w * s }
+    }
+
+    /// The opposite rotation.
+    pub fn conjugate(self) -> Quat {
+        Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w }
+    }
+
+    /// `v` rotated.
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let q = self.vector();
+        let t = q.cross(v) * 2.0;
+        v + t * self.w + q.cross(t)
+    }
+
+    /// `v` rotated the opposite way.
+    pub fn inv_rotate(self, v: Vec3) -> Vec3 {
+        self.conjugate().rotate(v)
+    }
+
+    /// The rotation as a matrix, whose columns are the rotated axes.
+    pub fn to_matrix(self) -> Matrix3 {
+        Matrix3 {
+            cx: self.rotate(Vec3::x_axis()),
+            cy: self.rotate(Vec3::y_axis()),
+            cz: self.rotate(Vec3::z_axis()),
+        }
+    }
+
+    /// The rotation `t` of the way to `other`, interpolated linearly and normalized.
+    pub fn nlerp(self, other: Quat, t: f32) -> Quat {
+        // the shorter way round
+        let d = self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w;
+        let o = if d < 0.0 { Quat { x: -other.x, y: -other.y, z: -other.z, w: -other.w } } else { other };
+        let s = 1.0 - t;
+        Quat { x: s * self.x + t * o.x, y: s * self.y + t * o.y, z: s * self.z + t * o.z, w: s * self.w + t * o.w }
+        .normalize()
+    }
+
+    fn to_c(self) -> sys::b3Quat {
+        sys::b3Quat { v: sys::b3Vec3 { x: self.x, y: self.y, z: self.z }, s: self.w }
+    }
+
+    fn from_c(q: sys::b3Quat) -> Quat {
+        Quat { x: q.v.x, y: q.v.y, z: q.v.z, w: q.s }
+    }
+}
+
+impl Mul<Quat> for Quat {
+    type Output = Quat;
+    /// `self` after `other`: the rotation that rotates by `other`, then by `self`.
+    fn mul(self, other: Quat) -> Quat {
+        let a = self.vector();
+        let b = other.vector();
+        let v = a.cross(b) + b * self.w + a * other.w;
+        Quat { x: v.x, y: v.y, z: v.z, w: self.w * other.w - a.dot(b) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transform
+
+/// A rigid transform: a rotation, then a translation.
+#[copy]
+#[reflect]
+pub struct Transform {
+    /// The translation.
+    pub p: Vec3,
+    /// The rotation.
+    pub q: Quat,
+}
+
+impl Transform {
+    /// The transform that changes nothing.
+    pub fn identity() -> Transform {
+        Transform { p: Vec3::zero(), q: Quat::identity() }
+    }
+
+    /// A transform from its translation and rotation.
+    pub fn new(p: Vec3, q: Quat) -> Transform {
+        Transform { p, q }
+    }
+
+    /// A translation without rotation.
+    pub fn from_position(p: Vec3) -> Transform {
+        Transform { p, q: Quat::identity() }
+    }
+
+    /// The point `v` transformed: rotated, then moved.
+    pub fn apply(self, v: Vec3) -> Vec3 {
+        self.q.rotate(v) + self.p
+    }
+
+    /// The point `v` taken back through the transform.
+    pub fn inv_apply(self, v: Vec3) -> Vec3 {
+        self.q.inv_rotate(v - self.p)
+    }
+
+    /// The opposite transform.
+    pub fn inverse(self) -> Transform {
+        let q = self.q.conjugate();
+        Transform { p: q.rotate(-self.p), q }
+    }
+
+    /// `self.inverse() * other`, computed directly: `other` relative to `self`.
+    pub fn inv_mul(self, other: Transform) -> Transform {
+        Transform { p: self.q.inv_rotate(other.p - self.p), q: self.q.conjugate() * other.q }
+    }
+
+    fn to_c(self) -> sys::b3Transform {
+        sys::b3Transform { p: self.p.to_c(), q: self.q.to_c() }
+    }
+
+    fn from_c(t: sys::b3Transform) -> Transform {
+        Transform { p: Vec3::from_c(t.p), q: Quat::from_c(t.q) }
+    }
+}
+
+impl Mul<Transform> for Transform {
+    type Output = Transform;
+    /// `self` after `other`.
+    fn mul(self, other: Transform) -> Transform {
+        Transform { p: self.q.rotate(other.p) + self.p, q: self.q * other.q }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Matrix3
+
+/// A 3x3 matrix by columns, as Box3D keeps an inertia tensor or a rotation.
+#[copy]
+#[reflect]
+pub struct Matrix3 {
+    /// The first column.
+    pub cx: Vec3,
+    /// The second column.
+    pub cy: Vec3,
+    /// The third column.
+    pub cz: Vec3,
+}
+
+impl Matrix3 {
+    /// The identity matrix.
+    pub fn identity() -> Matrix3 {
+        Matrix3 { cx: Vec3::x_axis(), cy: Vec3::y_axis(), cz: Vec3::z_axis() }
+    }
+
+    /// The matrix with `d` on the diagonal and zeros elsewhere.
+    pub fn diagonal(d: Vec3) -> Matrix3 {
+        Matrix3 { cx: Vec3::new(d.x, 0.0, 0.0), cy: Vec3::new(0.0, d.y, 0.0), cz: Vec3::new(0.0, 0.0, d.z) }
+    }
+
+    /// The matrix times the column vector `v`.
+    pub fn mul_vec(self, v: Vec3) -> Vec3 {
+        self.cx * v.x + self.cy * v.y + self.cz * v.z
+    }
+
+    /// The matrix with rows and columns swapped.
+    pub fn transpose(self) -> Matrix3 {
+        Matrix3 {
+            cx: Vec3::new(self.cx.x, self.cy.x, self.cz.x),
+            cy: Vec3::new(self.cx.y, self.cy.y, self.cz.y),
+            cz: Vec3::new(self.cx.z, self.cy.z, self.cz.z),
+        }
+    }
+
+    fn to_c(self) -> sys::b3Matrix3 {
+        sys::b3Matrix3 { cx: self.cx.to_c(), cy: self.cy.to_c(), cz: self.cz.to_c() }
+    }
+
+    fn from_c(m: sys::b3Matrix3) -> Matrix3 {
+        Matrix3 { cx: Vec3::from_c(m.cx), cy: Vec3::from_c(m.cy), cz: Vec3::from_c(m.cz) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// AABB and Plane
+
+/// An axis-aligned bounding box.
+#[copy]
+#[reflect]
+pub struct AABB {
+    /// The corner with the smallest coordinates.
+    pub lower: Vec3,
+    /// The corner with the largest coordinates.
+    pub upper: Vec3,
+}
+
+impl AABB {
+    /// The box between two corners.
+    pub fn new(lower: Vec3, upper: Vec3) -> AABB {
+        AABB { lower, upper }
+    }
+
+    /// The box of half-size `extents` around `center`.
+    pub fn around(center: Vec3, extents: Vec3) -> AABB {
+        AABB { lower: center - extents, upper: center + extents }
+    }
+
+    /// The middle of the box.
+    pub fn center(self) -> Vec3 {
+        (self.lower + self.upper) * 0.5
+    }
+
+    /// Half the size of the box along each axis.
+    pub fn extents(self) -> Vec3 {
+        (self.upper - self.lower) * 0.5
+    }
+
+    /// Whether the point is inside or on the box.
+    pub fn contains(self, p: Vec3) -> bool {
+        p.x >= self.lower.x && p.y >= self.lower.y && p.z >= self.lower.z && p.x <= self.upper.x
+            && p.y <= self.upper.y && p.z <= self.upper.z
+    }
+
+    /// Whether the two boxes overlap.
+    pub fn overlaps(self, other: AABB) -> bool {
+        !(other.lower.x > self.upper.x || other.lower.y > self.upper.y || other.lower.z > self.upper.z
+                || self.lower.x > other.upper.x || self.lower.y > other.upper.y || self.lower.z > other.upper.z)
+    }
+
+    /// The smallest box around both.
+    pub fn union(self, other: AABB) -> AABB {
+        AABB { lower: self.lower.min(other.lower), upper: self.upper.max(other.upper) }
+    }
+
+    fn to_c(self) -> sys::b3AABB {
+        sys::b3AABB { lowerBound: self.lower.to_c(), upperBound: self.upper.to_c() }
+    }
+
+    fn from_c(b: sys::b3AABB) -> AABB {
+        AABB { lower: Vec3::from_c(b.lowerBound), upper: Vec3::from_c(b.upperBound) }
+    }
+}
+
+/// A plane: the points `p` with `normal.dot(p) == offset`.
+#[copy]
+#[reflect]
+pub struct Plane {
+    /// The unit normal.
+    pub normal: Vec3,
+    /// The distance of the plane from the origin, along the normal.
+    pub offset: f32,
+}
+
+impl Plane {
+    /// How far `p` is in front of the plane (behind it when negative).
+    pub fn separation(self, p: Vec3) -> f32 {
+        self.normal.dot(p) - self.offset
+    }
+
+    fn to_c(self) -> sys::b3Plane {
+        sys::b3Plane { normal: self.normal.to_c(), offset: self.offset }
+    }
+
+    fn from_c(p: sys::b3Plane) -> Plane {
+        Plane { normal: Vec3::from_c(p.normal), offset: p.offset }
+    }
+}

@@ -1,0 +1,75 @@
+// Tests of `Arc` on one thread; `core/thread/arc_test.ebe` shares one between threads.
+
+static ARC_DROPS: Mutex<Vec<str>> = Mutex::new(Vec::new());
+
+/// What was dropped so far, in order.
+fn arc_drops() -> String {
+    format("{}", ARC_DROPS.lock())
+}
+
+fn arc_release<T>(_value: T) {}
+
+struct ArcNoisy {
+    name: str,
+}
+
+impl Drop for ArcNoisy {
+    fn drop(&mut self) {
+        ARC_DROPS.lock().push(self.name);
+    }
+}
+
+#[test]
+fn the_last_owner_of_an_arc_drops_the_value() {
+    let first = Arc::new(ArcNoisy { name: "shared" });
+    let second = first.clone();
+    let third = second.share();
+    assert_eq(first.strong_count(), 3);
+    assert(first.ptr_eq(&third));
+    arc_release(first);
+    arc_release(second);
+    assert_eq(third.strong_count(), 1);
+    assert_eq(arc_drops(), "[]");
+    arc_release(third);
+    assert_eq(arc_drops(), "[shared]");
+}
+
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+struct Circle {
+    r: f64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        self.r * self.r * 3.0
+    }
+}
+
+impl Drop for Circle {
+    fn drop(&mut self) {
+        ARC_DROPS.lock().push("circle");
+    }
+}
+
+#[test]
+fn an_arc_holds_a_trait_object() {
+    {
+        let shape: Arc<dyn Shape> = Arc::new(Circle { r: 2.0 });
+        let mut shapes: Vec<Arc<dyn Shape>> = Vec::new();
+        shapes.push(shape.clone());
+        shapes.push(shape);
+        assert_eq(shapes[0].area(), 12.0);
+        assert_eq(shapes[1].strong_count(), 2);
+        assert_eq(arc_drops(), "[]");
+    }
+    assert_eq(arc_drops(), "[circle]");
+}
+
+#[test]
+fn an_arc_compares_and_prints_as_what_it_holds() {
+    assert(Arc::new(5) == Arc::new(5));
+    assert_eq(format("{}", Arc::new(String::from("printed as what it holds"))), "printed as what it holds");
+}

@@ -1,0 +1,336 @@
+//! A control the program draws itself and that reports the mouse and the keyboard.
+
+use core::alloc;
+
+/// Keys held with a click or a key press; add the ones you test for together.
+pub const MODIFIER_CTRL: u32 = 1;
+/// Alt, Option on macOS.
+pub const MODIFIER_ALT: u32 = 2;
+/// Shift.
+pub const MODIFIER_SHIFT: u32 = 4;
+/// Command on macOS, the Windows key on Windows, Super on Linux.
+pub const MODIFIER_SUPER: u32 = 8;
+
+/// Keys that produce no character: `AreaKeyEvent.ext_key`.
+pub const EXT_KEY_ESCAPE: u32 = 1;
+/// Insert (Help on Apple keyboards).
+pub const EXT_KEY_INSERT: u32 = 2;
+/// Delete, which deletes forwards. Backspace comes as the character 8 in `key`.
+pub const EXT_KEY_DELETE: u32 = 3;
+/// Home.
+pub const EXT_KEY_HOME: u32 = 4;
+/// End.
+pub const EXT_KEY_END: u32 = 5;
+/// Page Up.
+pub const EXT_KEY_PAGE_UP: u32 = 6;
+/// Page Down.
+pub const EXT_KEY_PAGE_DOWN: u32 = 7;
+/// The up arrow.
+pub const EXT_KEY_UP: u32 = 8;
+/// The down arrow.
+pub const EXT_KEY_DOWN: u32 = 9;
+/// The left arrow.
+pub const EXT_KEY_LEFT: u32 = 10;
+/// The right arrow.
+pub const EXT_KEY_RIGHT: u32 = 11;
+/// F1.
+pub const EXT_KEY_F1: u32 = 12;
+/// F2.
+pub const EXT_KEY_F2: u32 = 13;
+/// F3.
+pub const EXT_KEY_F3: u32 = 14;
+/// F4.
+pub const EXT_KEY_F4: u32 = 15;
+/// F5.
+pub const EXT_KEY_F5: u32 = 16;
+/// F6.
+pub const EXT_KEY_F6: u32 = 17;
+/// F7.
+pub const EXT_KEY_F7: u32 = 18;
+/// F8.
+pub const EXT_KEY_F8: u32 = 19;
+/// F9.
+pub const EXT_KEY_F9: u32 = 20;
+/// F10.
+pub const EXT_KEY_F10: u32 = 21;
+/// F11.
+pub const EXT_KEY_F11: u32 = 22;
+/// F12.
+pub const EXT_KEY_F12: u32 = 23;
+/// The keys of the numeric pad.
+pub const EXT_KEY_N0: u32 = 24;
+/// 1 on the numeric pad.
+pub const EXT_KEY_N1: u32 = 25;
+/// 2 on the numeric pad.
+pub const EXT_KEY_N2: u32 = 26;
+/// 3 on the numeric pad.
+pub const EXT_KEY_N3: u32 = 27;
+/// 4 on the numeric pad.
+pub const EXT_KEY_N4: u32 = 28;
+/// 5 on the numeric pad.
+pub const EXT_KEY_N5: u32 = 29;
+/// 6 on the numeric pad.
+pub const EXT_KEY_N6: u32 = 30;
+/// 7 on the numeric pad.
+pub const EXT_KEY_N7: u32 = 31;
+/// 8 on the numeric pad.
+pub const EXT_KEY_N8: u32 = 32;
+/// 9 on the numeric pad.
+pub const EXT_KEY_N9: u32 = 33;
+/// The decimal point on the numeric pad.
+pub const EXT_KEY_N_DOT: u32 = 34;
+/// Enter on the numeric pad.
+pub const EXT_KEY_N_ENTER: u32 = 35;
+/// `+` on the numeric pad.
+pub const EXT_KEY_N_ADD: u32 = 36;
+/// `-` on the numeric pad.
+pub const EXT_KEY_N_SUBTRACT: u32 = 37;
+/// `*` on the numeric pad.
+pub const EXT_KEY_N_MULTIPLY: u32 = 38;
+/// `/` on the numeric pad.
+pub const EXT_KEY_N_DIVIDE: u32 = 39;
+
+/// The edge or corner of a window a resize starts from: `Area::begin_user_window_resize`.
+pub const RESIZE_EDGE_LEFT: u32 = 0;
+/// The top edge.
+pub const RESIZE_EDGE_TOP: u32 = 1;
+/// The right edge.
+pub const RESIZE_EDGE_RIGHT: u32 = 2;
+/// The bottom edge.
+pub const RESIZE_EDGE_BOTTOM: u32 = 3;
+/// The top left corner.
+pub const RESIZE_EDGE_TOP_LEFT: u32 = 4;
+/// The top right corner.
+pub const RESIZE_EDGE_TOP_RIGHT: u32 = 5;
+/// The bottom left corner.
+pub const RESIZE_EDGE_BOTTOM_LEFT: u32 = 6;
+/// The bottom right corner.
+pub const RESIZE_EDGE_BOTTOM_RIGHT: u32 = 7;
+
+/// What a draw handler receives. The context is valid only during the call.
+#[copy]
+pub struct AreaDrawParams {
+    /// What to draw with: [DrawContext::fill], [DrawContext::stroke] and the rest.
+    pub context: DrawContext,
+    /// Size of the area. Zero for a scrolling area, which has the size it was given.
+    pub area_width: f64,
+    /// The height of the area; see `area_width`.
+    pub area_height: f64,
+    /// The part that needs drawing.
+    pub clip_x: f64,
+    /// The top of the part that needs drawing.
+    pub clip_y: f64,
+    /// The width of the part that needs drawing.
+    pub clip_width: f64,
+    /// The height of the part that needs drawing.
+    pub clip_height: f64,
+}
+
+/// A mouse move, press or release over an area.
+#[copy]
+pub struct AreaMouseEvent {
+    /// Where the mouse is, from the area's left edge.
+    pub x: f64,
+    /// Where the mouse is, from the area's top edge.
+    pub y: f64,
+    /// The width of the area; zero for a scrolling area.
+    pub area_width: f64,
+    /// The height of the area; zero for a scrolling area.
+    pub area_height: f64,
+    /// The button that went down (1 is the left one), or 0.
+    pub down: i32,
+    /// The button that came up, or 0.
+    pub up: i32,
+    /// 1 for a click, 2 for a double click and so on.
+    pub count: i32,
+    /// The `MODIFIER_` keys held.
+    pub modifiers: u32,
+    /// The buttons held, one bit each, the left button being bit 0.
+    pub held: u64,
+}
+
+/// A key going down or coming up while an area has the keyboard.
+#[copy]
+pub struct AreaKeyEvent {
+    /// The character of the key as ASCII, or 0.
+    pub key: u8,
+    /// One of the `EXT_KEY_` constants when the key has no character, or 0.
+    pub ext_key: u32,
+    /// The `MODIFIER_` key itself, when that is the key.
+    pub modifier: u32,
+    /// The `MODIFIER_` keys held.
+    pub modifiers: u32,
+    /// Non-zero when the key came up.
+    pub up: i32,
+}
+
+/// `uiAreaHandler`: the functions libui calls for an area. They get no user data, only the
+/// address of this table, so the table is the first field of an `AreaContext`.
+struct RawAreaHandler {
+    draw: fn(*RawAreaHandler, *u8, *AreaDrawParams),
+    mouse_event: fn(*RawAreaHandler, *u8, *AreaMouseEvent),
+    mouse_crossed: fn(*RawAreaHandler, *u8, i32),
+    drag_broken: fn(*RawAreaHandler, *u8),
+    key_event: fn(*RawAreaHandler, *u8, *AreaKeyEvent) -> i32,
+}
+
+struct AreaContext {
+    raw: RawAreaHandler,
+    handler: AreaHandler,
+}
+
+/// What an area does: how it draws itself and how it answers the mouse and the keyboard.
+pub struct AreaHandler {
+    draw: |Area, AreaDrawParams|,
+    mouse_event: |Area, AreaMouseEvent|,
+    mouse_crossed: |Area, bool|,
+    drag_broken: |Area|,
+    key_event: |Area, AreaKeyEvent| -> bool,
+}
+
+impl AreaHandler {
+    /// A handler that draws with `draw` and ignores input.
+    pub fn new(draw: |Area, AreaDrawParams|) -> AreaHandler {
+        AreaHandler {
+            draw: draw,
+            mouse_event: |_area, _event| {},
+            mouse_crossed: |_area, _left| {},
+            drag_broken: |_area| {},
+            key_event: |_area, _event| false,
+        }
+    }
+
+    /// Call `f` when the mouse moves or a button changes over the area.
+    pub fn on_mouse_event(self, f: |Area, AreaMouseEvent|) -> AreaHandler {
+        let mut handler = self;
+        handler.mouse_event = f;
+        handler
+    }
+
+    /// Call `f` when the mouse enters the area (false) or leaves it (true).
+    pub fn on_mouse_crossed(self, f: |Area, bool|) -> AreaHandler {
+        let mut handler = self;
+        handler.mouse_crossed = f;
+        handler
+    }
+
+    /// Call `f` when the system takes over a drag that started in the area.
+    pub fn on_drag_broken(self, f: |Area|) -> AreaHandler {
+        let mut handler = self;
+        handler.drag_broken = f;
+        handler
+    }
+
+    /// Call `f` for a key event. Return true when the key was used.
+    pub fn on_key_event(self, f: |Area, AreaKeyEvent| -> bool) -> AreaHandler {
+        let mut handler = self;
+        handler.key_event = f;
+        handler
+    }
+}
+
+fn area_draw(handler: *RawAreaHandler, area: *u8, params: *AreaDrawParams) {
+    unchecked {
+        ((*(handler as *AreaContext)).handler.draw)(Area { raw: area }, *params);
+    }
+}
+
+fn area_mouse_event(handler: *RawAreaHandler, area: *u8, event: *AreaMouseEvent) {
+    unchecked {
+        ((*(handler as *AreaContext)).handler.mouse_event)(Area { raw: area }, *event);
+    }
+}
+
+fn area_mouse_crossed(handler: *RawAreaHandler, area: *u8, left: i32) {
+    unchecked {
+        ((*(handler as *AreaContext)).handler.mouse_crossed)(Area { raw: area }, left != 0);
+    }
+}
+
+fn area_drag_broken(handler: *RawAreaHandler, area: *u8) {
+    unchecked {
+        ((*(handler as *AreaContext)).handler.drag_broken)(Area { raw: area });
+    }
+}
+
+fn area_key_event(handler: *RawAreaHandler, area: *u8, event: *AreaKeyEvent) -> i32 {
+    c_bool(unchecked { ((*(handler as *AreaContext)).handler.key_event)(Area { raw: area }, *event) })
+}
+
+/// Move a handler to the heap behind the table libui calls through. libui keeps the address
+/// for as long as the area lives, so it is never released.
+fn area_context(handler: AreaHandler) -> *RawAreaHandler {
+    unchecked {
+        let context = alloc::<AreaContext>(1);
+        context.write(AreaContext {
+                raw: RawAreaHandler {
+                    draw: area_draw,
+                    mouse_event: area_mouse_event,
+                    mouse_crossed: area_mouse_crossed,
+                    drag_broken: area_drag_broken,
+                    key_event: area_key_event,
+                },
+                handler: handler,
+            });
+        context as *RawAreaHandler
+    }
+}
+
+/// A control drawn by its handler.
+#[copy]
+pub struct Area {
+    raw: *u8,
+}
+
+impl Area {
+    /// An area that takes the size its container gives it.
+    pub fn new(handler: AreaHandler) -> Area {
+        Area { raw: unchecked { uiNewArea(area_context(handler)) } }
+    }
+
+    /// An area of a fixed size shown through scroll bars.
+    pub fn scrolling(handler: AreaHandler, width: i32, height: i32) -> Area {
+        Area { raw: unchecked { uiNewScrollingArea(area_context(handler), width, height) } }
+    }
+
+    /// The general view of the area, which containers take.
+    pub fn control(self) -> Control {
+        Control { raw: self.raw }
+    }
+
+    /// Change the size of a scrolling area.
+    pub fn set_size(self, width: i32, height: i32) {
+        unchecked {
+            uiAreaSetSize(self.raw, width, height);
+        }
+    }
+
+    /// Ask for the area to be drawn again.
+    pub fn queue_redraw_all(self) {
+        unchecked {
+            uiAreaQueueRedrawAll(self.raw);
+        }
+    }
+
+    /// Scroll a scrolling area so that a rectangle is visible.
+    pub fn scroll_to(self, x: f64, y: f64, width: f64, height: f64) {
+        unchecked {
+            uiAreaScrollTo(self.raw, x, y, width, height);
+        }
+    }
+
+    /// Let the user drag the window by the area. Call it from a mouse handler.
+    pub fn begin_user_window_move(self) {
+        unchecked {
+            uiAreaBeginUserWindowMove(self.raw);
+        }
+    }
+
+    /// Let the user resize the window from `edge` (one of the `RESIZE_EDGE_` constants). Call
+    /// it from a mouse handler.
+    pub fn begin_user_window_resize(self, edge: u32) {
+        unchecked {
+            uiAreaBeginUserWindowResize(self.raw, edge);
+        }
+    }
+}

@@ -1,0 +1,226 @@
+//! `Deref` and `DerefMut`: a value that stands for another one it gives access to.
+
+use core::{alloc, dealloc};
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers that something happened, for a test to check when it did.
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(" ");
+    }
+    events.push_str(event);
+}
+
+/// What happened since the last call, in order.
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+struct Point { x: i32, y: i32 }
+
+impl Point {
+    fn sum(&self) -> i32 { self.x + self.y }
+    fn shift(&mut self, by: i32) {
+        self.x += by;
+        self.y += by;
+    }
+    fn bump(&mut self) {
+        self.x += 1;
+    }
+}
+
+/// A value on the heap that says when it is looked at.
+struct Loud<T> { ptr: *T, name: str }
+
+impl<T> Loud<T> {
+    fn new(value: T) -> Loud<T> {
+        unchecked {
+            let ptr = alloc::<T>(1);
+            ptr.write(value);
+            Loud { ptr, name: "loud" }
+        }
+    }
+    /// A method of its own, which wins over one of what it holds.
+    fn sum(&self) -> i32 { -1 }
+}
+
+impl<T> Deref for Loud<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        note("read");
+        unchecked { &*self.ptr }
+    }
+}
+
+impl<T> DerefMut for Loud<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        note("write");
+        unchecked { &mut *self.ptr }
+    }
+}
+
+impl<T> Drop for Loud<T> {
+    fn drop(&mut self) {
+        unchecked {
+            drop_in_place(self.ptr);
+            dealloc(self.ptr);
+        }
+    }
+}
+
+fn read(p: &Loud<Point>) -> i32 { p.x }
+fn write(p: &mut Loud<Point>) {
+    p.y = 40;
+}
+
+#[test]
+fn a_type_of_your_own_gives_access_to_what_it_holds() {
+    let mut p = Loud::new(Point { x: 1, y: 2 });
+    assert_eq(p.x, 1);
+    assert_eq(taken(), "read");
+    // what the type has of its own is not looked for in what it holds
+    assert_eq(p.name, "loud");
+    assert_eq(p.sum(), -1);
+    assert_eq(taken(), "");
+    assert_eq((*p).sum(), 3);
+    assert_eq(taken(), "read");
+    p.x = 10;
+    assert_eq(taken(), "write");
+    p.shift(5);
+    assert_eq(taken(), "write");
+    p.y += 1;
+    assert_eq(taken(), "write");
+    assert_eq(read(&p), 15);
+    assert_eq(taken(), "read");
+    write(&mut p);
+    assert_eq(taken(), "write");
+    let copy = (*p).x;
+    assert_eq((copy, p.y), (15, 40));
+    assert_eq(taken(), "read read");
+    let r = &mut *p;
+    r.x = 0;
+    assert_eq(taken(), "write");
+    assert_eq(p.x, 0);
+    assert_eq(taken(), "read");
+}
+
+fn grow(b: &mut Box<Point>) {
+    b.y = 9;
+    b.bump();
+}
+
+#[test]
+fn boxes_change_through_a_box_that_can_change() {
+    let mut b = Box::new(Point { x: 1, y: 2 });
+    b.x = 5;
+    b.bump();
+    *b = Point { x: b.x + 1, y: b.y };
+    grow(&mut b);
+    let mut nested = Box::new(Box::new(Point { x: 0, y: 0 }));
+    nested.x = 3;
+    nested.bump();
+    let mut list: Vec<Box<Point>> = Vec::new();
+    list.push(b);
+    list[0].x += 100;
+    assert_eq((list[0].x, list[0].y, nested.x, (**nested).y), (108, 9, 4, 0));
+    let mut numbers: Box<Vec<i32>> = Box::new(Vec::new());
+    numbers.push(1);
+    numbers.push(2);
+    numbers[0] = 7;
+    let text = Box::new(String::from("boxed text"));
+    assert_eq(numbers[0] + numbers[1], 9);
+    assert_eq(numbers[0..1], [7].as_slice());
+    assert_eq(text[0..5], "boxed");
+}
+
+struct Wrap { inner: Point }
+
+impl Deref for Wrap {
+    type Target = Point;
+    fn deref(&self) -> &Point { &self.inner }
+}
+
+impl DerefMut for Wrap {
+    fn deref_mut(&mut self) -> &mut Point { &mut self.inner }
+}
+
+fn total<P: Deref<Target = Point>>(p: &P) -> i32 { p.x + p.sum() + (*p).y }
+fn reset<P: Deref<Target = Point> + DerefMut>(p: &mut P) {
+    p.x = 0;
+}
+fn held<P: Deref>(p: &P) -> &P::Target { p.deref() }
+
+#[test]
+fn generic_code_asks_with_a_bound() {
+    let mut w = Wrap { inner: Point { x: 1, y: 2 } };
+    let b = Box::new(Point { x: 10, y: 20 });
+    assert_eq((total(&w), total(&b)), (6, 60));
+    reset(&mut w);
+    assert_eq((w.x, held(&b).y), (0, 20));
+}
+
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+struct Circle { r: f64 }
+struct Square { side: f64 }
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { self.r * self.r * 3.0 }
+}
+impl Shape for Square {
+    fn area(&self) -> f64 { self.side * self.side }
+}
+impl Drop for Circle {
+    fn drop(&mut self) {
+        note("circle gone");
+    }
+}
+
+struct Own<T: ?Sized> { ptr: *T }
+
+fn own<T>(value: T) -> Own<T> {
+    unchecked {
+        let ptr = alloc::<T>(1);
+        ptr.write(value);
+        Own { ptr }
+    }
+}
+
+impl<T: ?Sized> Deref for Own<T> {
+    type Target = T;
+    fn deref(&self) -> &T { unchecked { &*self.ptr } }
+}
+
+impl<T: ?Sized> Drop for Own<T> {
+    fn drop(&mut self) {
+        unchecked {
+            drop_in_place(self.ptr);
+            dealloc(self.ptr as *u8);
+        }
+    }
+}
+
+#[test]
+fn a_pointer_of_your_own_holds_a_dyn_value() {
+    {
+        let mut shapes: Vec<Own<dyn Shape>> = Vec::new();
+        shapes.push(own(Circle { r: 1.0 }));
+        shapes.push(own(Square { side: 2.0 }));
+        let mut total = 0.0;
+        for s in shapes.iter() {
+            total += s.area();
+        }
+        assert_eq(total, 7.0);
+        assert_eq(taken(), "");
+    }
+    // dropping the pointer drops the value it points at, whatever its type
+    assert_eq(taken(), "circle gone");
+}

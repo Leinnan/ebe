@@ -1,0 +1,108 @@
+//! The clipboard, message boxes, URLs, paths, displays and the machine.
+
+use sdl3::sys;
+
+/// The text on the clipboard; empty if there is none.
+pub fn clipboard_text() -> String {
+    take_c(unchecked { sys::SDL_GetClipboardText() })
+}
+
+/// Put text on the clipboard.
+pub fn set_clipboard_text(text: str) -> Result<(), String> {
+    check(unchecked { sys::SDL_SetClipboardText(cstr(text)) })
+}
+
+/// Whether the clipboard holds text, other than an empty string.
+pub fn has_clipboard_text() -> bool {
+    unchecked { sys::SDL_HasClipboardText() }
+}
+
+/// Show a message and wait for the user to dismiss it. `flags` is
+/// `MESSAGEBOX_ERROR`, `MESSAGEBOX_WARNING` or `MESSAGEBOX_INFORMATION`; `parent` keeps it in
+/// front of a window. Works before `init`.
+pub fn show_simple_message_box(flags: u32, title: str, message: str, parent: Option<Window>) -> Result<(), String> {
+    let (title, message) = cstr2(title, message);
+    let window = match parent {
+        Some(w) => w.raw,
+        None => null::<sys::SDL_Window>(),
+    };
+    check(unchecked { sys::SDL_ShowSimpleMessageBox(flags, title, message, window) })
+}
+
+/// Open a URL (or a file with `file:///`) in the system's browser or the program for it.
+pub fn open_url(url: str) -> Result<(), String> {
+    check(unchecked { sys::SDL_OpenURL(cstr(url)) })
+}
+
+/// The directory the program was started from: where its files are (the `Resources` of a
+/// macOS bundle). Ends with the path separator.
+pub fn base_path() -> String {
+    from_c(unchecked { sys::SDL_GetBasePath() })
+}
+
+/// A directory the user can write to, for settings and saved games of the application `app`
+/// of `org`. Made if it is not there. Ends with the path separator.
+pub fn pref_path(org: str, app: str) -> Result<String, String> {
+    let (org, app) = cstr2(org, app);
+    let path = unchecked { sys::SDL_GetPrefPath(org, app) };
+    if unchecked { path.is_null() } { Err(error()) } else { Ok(take_c(path)) }
+}
+
+/// The connected displays.
+pub fn displays() -> Vec<u32> {
+    let mut count = 0;
+    let mut out = Vec::new();
+    unchecked {
+        let ids = sys::SDL_GetDisplays(&mut count as *i32);
+        if ids.is_null() {
+            return out;
+        }
+        let mut i = 0;
+        while i < count {
+            out.push(ids.add(i as usize).read());
+            i += 1;
+        }
+        sys::SDL_free(ids as *u8);
+    }
+    out
+}
+
+/// The display the desktop starts on.
+pub fn primary_display() -> u32 {
+    unchecked { sys::SDL_GetPrimaryDisplay() }
+}
+
+/// The name of a display from `displays`, such as the monitor's model; empty if it has none.
+pub fn display_name(display: u32) -> String {
+    from_c(unchecked { sys::SDL_GetDisplayName(display) })
+}
+
+/// Where a display is on the desktop, in its coordinates.
+pub fn display_bounds(display: u32) -> Option<Rect> {
+    let mut r = Rect::new(0, 0, 0, 0);
+    if unchecked { sys::SDL_GetDisplayBounds(display, &mut r as *Rect as *sys::SDL_Rect) } { Some(r) } else { None }
+}
+
+/// The size of the display's desktop in pixels, and its refresh rate in Hz (0.0 when unknown).
+pub fn display_mode(display: u32) -> Option<(i32, i32, f32)> {
+    let mode = unchecked { sys::SDL_GetDesktopDisplayMode(display) };
+    if unchecked { mode.is_null() } {
+        return None;
+    }
+    unchecked { Some(((*mode).w, (*mode).h, (*mode).refresh_rate)) }
+}
+
+/// The scale of the display's content, such as 2.0 for a high-density screen.
+pub fn display_content_scale(display: u32) -> f32 {
+    unchecked { sys::SDL_GetDisplayContentScale(display) }
+}
+
+/// Logical processor cores.
+pub fn cpu_count() -> i32 {
+    unchecked { sys::SDL_GetNumLogicalCPUCores() }
+}
+
+/// Memory of the machine, in MiB.
+pub fn system_ram() -> i32 {
+    unchecked { sys::SDL_GetSystemRAM() }
+}

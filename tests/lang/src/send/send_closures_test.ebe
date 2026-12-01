@@ -1,0 +1,86 @@
+//! `send` and `sync` closures: closures that may cross between threads.
+
+use core::sync::Atomic;
+
+struct Task { name: String, work: send || -> i32 }
+
+fn run_now(f: send || -> i32) -> i32 { f() }
+fn hand_over<T: Send>(value: T) -> T { value }
+fn plain(f: || -> i32) -> i32 { f() }
+fn twice(f: &send |i32| -> i32, x: i32) -> i32 { f(f(x)) }
+fn double(x: i32) -> i32 { x * 2 }
+
+#[test]
+fn a_closure_is_send_where_it_is_asked_to_be() {
+    let base = 10;
+    let name = String::from("add");
+    assert_eq(run_now(|| base + 1), 11);
+    let mut count = 0;
+    let counter: send || -> i32 = || {
+        count += 1;
+        count
+    };
+    assert_eq((counter(), counter(), count), (1, 2, 0));
+    let counter = hand_over(counter);
+    assert_eq(counter(), 3);
+    assert_eq(plain(counter), 4);
+    let job = Task { name, work: || base * 3 };
+    let job = hand_over(job);
+    assert_eq(job.name, "add");
+    assert_eq((job.work)(), 30);
+    let mut queue: Vec<send || -> i32> = Vec::new();
+    queue.push(|| 1);
+    queue.push(|| base);
+    let queue = hand_over(queue);
+    let mut total = 0;
+    for f in queue.iter() {
+        total += f();
+    }
+    assert_eq(total, 11);
+    let add: send |i32| -> i32 = |x| x + base;
+    assert_eq(twice(&add, 1), 21);
+    let named: send |i32| -> i32 = double;
+    assert_eq(named(21), 42);
+    assert_eq(format("{}", add), "<closure>");
+}
+
+fn call_twice(f: &sync |i32| -> i32) -> i32 { f(1) + f(2) }
+fn as_send(f: send |i32| -> i32) -> i32 { f(5) }
+fn as_plain(f: |i32| -> i32) -> i32 { f(6) }
+fn shared<T: Sync + Send>(value: T) -> T { value }
+
+#[test]
+fn a_sync_closure_only_reads_what_it_captured() {
+    let factor = 10;
+    let names = Vec::<String>::new();
+    let hits: Atomic<i32> = Atomic::new(0);
+    let scale: sync |i32| -> i32 = |x| {
+        hits.fetch_add(1);
+        x * factor + names.len() as i32
+    };
+    assert_eq(call_twice(&scale), 30);
+    let scale = shared(scale);
+    assert_eq(as_send(scale), 50);
+    let other: sync |i32| -> i32 = |x| x + factor;
+    assert_eq(as_plain(other), 16);
+}
+
+struct Channel { sent: Vec<i32> }
+
+impl Channel {
+    fn send(&mut self, value: i32) {
+        self.sent.push(value);
+    }
+    fn sync(&self) -> usize { self.sent.len() }
+}
+
+fn send(sync: i32) -> i32 { sync + 1 }
+
+#[test]
+fn send_and_sync_are_still_names() {
+    let mut c = Channel { sent: Vec::new() };
+    c.send(send(1));
+    let sync = c.sync();
+    let send = 4 | 1;
+    assert_eq((c.sent[0], sync, send), (2, 1, 5));
+}

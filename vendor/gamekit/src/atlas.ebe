@@ -1,0 +1,182 @@
+//! Sprite atlases: a texture cut into a grid of equally sized tiles, counted from the top-left
+//! along the rows.
+
+use raylib::Rectangle;
+
+/// A grid of `columns` by `rows` tiles of `tile_width` by `tile_height` pixels, with an
+/// optional gap between tiles and margin around them.
+#[copy]
+#[reflect]
+pub struct Atlas {
+    /// The width of a tile, in pixels.
+    pub tile_width: i32,
+    /// The height of a tile, in pixels.
+    pub tile_height: i32,
+    /// Tiles across the grid.
+    pub columns: i32,
+    /// Tiles down the grid.
+    pub rows: i32,
+    /// Pixels between neighbouring tiles.
+    pub padding: i32,
+    /// Pixels from the texture's top-left corner to the first tile.
+    pub offset: i32,
+    /// The size of the whole texture, for texture coordinates.
+    pub texture_width: i32,
+    /// The height of the whole texture, in pixels.
+    pub texture_height: i32,
+}
+
+impl Atlas {
+    /// A grid with no gaps, filling a texture of exactly its size.
+    pub fn grid(tile_width: i32, tile_height: i32, columns: i32, rows: i32) -> Atlas {
+        Atlas {
+            tile_width,
+            tile_height,
+            columns,
+            rows,
+            padding: 0,
+            offset: 0,
+            texture_width: tile_width * columns,
+            texture_height: tile_height * rows,
+        }
+    }
+
+    /// The number of tiles, `columns * rows`.
+    pub fn len(&self) -> i32 {
+        self.columns * self.rows
+    }
+
+    /// The tile `index` in pixels, for `draw_texture_rec` and the like.
+    pub fn source(&self, index: i32) -> Rectangle {
+        let i = index.rem_euclid(self.len());
+        let col = i % self.columns;
+        let row = i / self.columns;
+        Rectangle {
+            x: (self.offset + col * (self.tile_width + self.padding)) as f32,
+            y: (self.offset + row * (self.tile_height + self.padding)) as f32,
+            width: self.tile_width as f32,
+            height: self.tile_height as f32,
+        }
+    }
+
+    /// The tile `index` in texture coordinates (0 to 1), for meshes. The rectangle is pulled in
+    /// by a small fraction of a pixel so neighbouring tiles do not bleed in.
+    pub fn uv(&self, index: i32) -> Rectangle {
+        let r = self.source(index);
+        let w = self.texture_width as f32;
+        let h = self.texture_height as f32;
+        let inset = 0.01;
+        Rectangle {
+            x: (r.x + inset) / w,
+            y: (r.y + inset) / h,
+            width: (r.width - inset * 2.0) / w,
+            height: (r.height - inset * 2.0) / h,
+        }
+    }
+}
+
+/// Frames of an animation: `first`, `first + 1`, ... `first + count - 1` of an atlas, one
+/// step at a time.
+#[copy]
+#[reflect]
+pub struct Animation {
+    /// The atlas index of the first frame.
+    pub first: i32,
+    /// How many frames there are.
+    pub count: i32,
+    /// The step shown now, from 0 to `count - 1`.
+    pub index: i32,
+}
+
+impl Animation {
+    /// An animation of `count` frames from `first`, at its first frame.
+    pub fn new(first: i32, count: i32) -> Animation {
+        Animation { first, count, index: 0 }
+    }
+
+    /// Starting at step `index` of the animation.
+    pub fn starting_at(first: i32, count: i32, index: i32) -> Animation {
+        Animation { first, count, index }
+    }
+
+    /// Move on one frame, back to the first after the last.
+    pub fn step(&mut self) {
+        self.index = (self.index + 1).rem_euclid(self.count);
+    }
+
+    /// The atlas index of the frame shown now.
+    pub fn frame(&self) -> i32 {
+        self.first + self.index.rem_euclid(self.count)
+    }
+}
+
+/// Frames of an animation played over time: `first` to `first + count - 1` of an atlas at
+/// `fps` frames a second, over and over or once (then it stays on the last frame).
+#[copy]
+#[reflect]
+pub struct Clip {
+    /// The atlas index of the first frame.
+    pub first: i32,
+    /// How many frames there are.
+    pub count: i32,
+    /// Frames a second.
+    pub fps: f32,
+    /// Whether it starts over after the last frame, rather than staying on it.
+    pub looping: bool,
+    /// Seconds since it started.
+    pub time: f32,
+}
+
+impl Clip {
+    /// Played over and over.
+    pub fn looping(first: i32, count: i32, fps: f32) -> Clip {
+        Clip { first, count, fps, looping: true, time: 0.0 }
+    }
+
+    /// Played once, stopping on its last frame.
+    pub fn once(first: i32, count: i32, fps: f32) -> Clip {
+        Clip { first, count, fps, looping: false, time: 0.0 }
+    }
+
+    /// The same clip, `frames` frames in: to start looping clips out of step with each other.
+    pub fn starting_at(self, frames: i32) -> Clip {
+        let time = if self.fps > 0.0 { frames as f32 / self.fps } else { 0.0 };
+        Clip { first: self.first, count: self.count, fps: self.fps, looping: self.looping, time }
+    }
+
+    /// Move on by `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        self.time += dt;
+        if self.looping && self.fps > 0.0 && self.count > 0 {
+            // keep the time small so it stays exact over a long run
+            let length = self.count as f32 / self.fps;
+            while self.time >= length {
+                self.time -= length;
+            }
+        }
+    }
+
+    /// Which step of the clip is shown now, from 0 to `count - 1`.
+    pub fn step(&self) -> i32 {
+        if self.count <= 0 {
+            return 0;
+        }
+        let n = (self.time * self.fps) as i32;
+        if self.looping { n.rem_euclid(self.count) } else { n.min(self.count - 1) }
+    }
+
+    /// The atlas index of the frame shown now.
+    pub fn frame(&self) -> i32 {
+        self.first + self.step()
+    }
+
+    /// Whether a clip played once has reached its end; never for a looping one.
+    pub fn is_done(&self) -> bool {
+        !self.looping && self.time * self.fps >= self.count as f32
+    }
+
+    /// Go back to the first frame, as when it has just started.
+    pub fn restart(&mut self) {
+        self.time = 0.0;
+    }
+}

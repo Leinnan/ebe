@@ -1,0 +1,218 @@
+// Run named commands from a file, one after another, in the manner of make or just:
+//
+//     ebe run -- --list
+//     ebe run -- hello count
+//     ebe run -- --timeout 1 slow
+//     ebe run -- --keep-going fail hello
+//
+// Each task is a line `name: command` in `tasks.txt`. A task runs in a process group of its
+// own, with this program's terminal; Ctrl-C stops it (and what it started) and the run.
+// At the end a table says how each task went.
+
+use core::cli;
+use core::fs;
+use core::io;
+use core::process;
+use core::process::{Child, Command, ExitCode};
+use core::signal::{Signal, Signals};
+use core::term;
+use core::term::{Color, Style};
+use core::time;
+use core::time::{Duration, Instant};
+
+/// Run tasks named in a file.
+#[reflect]
+#[version("0.1.0")]
+struct Args {
+    /// The file the tasks are in
+    #[short("f")]
+    #[default("tasks.txt")]
+    file: String,
+    /// Stop a task that runs longer than this many seconds
+    #[short("t")]
+    timeout: Option<u64>,
+    /// Go on with the other tasks after one fails
+    #[short("k")]
+    keep_going: bool,
+    /// List the tasks and what they run
+    #[short("l")]
+    list: bool,
+    /// The tasks to run, in order; all of them when there are none
+    #[positional]
+    tasks: Vec<String>,
+}
+
+struct Task {
+    name: String,
+    line: String,
+}
+
+/// How a task went.
+enum Outcome {
+    Passed,
+    Failed(String),
+    TimedOut,
+    Interrupted,
+    Skipped,
+}
+
+fn read_tasks(path: str) -> Result<Vec<Task>, io::Error> {
+    let mut tasks: Vec<Task> = Vec::new();
+    for line in fs::read_to_string(path)?.as_str().lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("#") {
+            continue;
+        }
+        match line.split_once(":") {
+            Some((name, command)) => tasks.push(Task { name: String::from(name.trim()), line: String::from(command.trim()) }),
+            None => return Err(io::Error::new(io::ErrorKind::InvalidData, format("{}: `{}` is not `name: command`", path, line).as_str())),
+        }
+    }
+    Ok(tasks)
+}
+
+fn stamp() -> String {
+    time::now_local().format("%H:%M:%S")
+}
+
+/// Stop the task and everything it started: `SIGTERM` to its process group, then `SIGKILL`.
+fn stop(child: &mut Child) {
+    let _ = process::kill(0 - child.id(), Signal::Term);
+    match child.wait_timeout(Duration::from_secs(2)) {
+        Ok(Some(_)) => {}
+        _ => {
+            let _ = process::kill(0 - child.id(), Signal::Kill);
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_task(task: &Task, limit: Option<Duration>, signals: &mut Signals) -> Result<Outcome, io::Error> {
+    let command = Command::from_line(task.line.as_str())?.process_group(0);
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.wait_timeout(Duration::from_millis(50))? {
+            if status.success() {
+                return Ok(Outcome::Passed);
+            }
+            return Ok(Outcome::Failed(format("{}", status)));
+        }
+        if signals.try_next().is_some() {
+            stop(&mut child);
+            return Ok(Outcome::Interrupted);
+        }
+        if let Some(limit) = limit {
+            if started.elapsed() > limit {
+                stop(&mut child);
+                return Ok(Outcome::TimedOut);
+            }
+        }
+    }
+}
+
+fn run(args: Args) -> Result<ExitCode, io::Error> {
+    let tasks = read_tasks(args.file.as_str())?;
+    let bold = Style::new().bold();
+    if args.list {
+        let mut width = 0;
+        for task in &tasks {
+            if task.name.len() > width {
+                width = task.name.len();
+            }
+        }
+        for task in &tasks {
+            println("{}  {}", bold.paint(term::pad(task.name.as_str(), width).as_str()), task.line);
+        }
+        return Ok(ExitCode::success());
+    }
+    // the tasks to run, by name, in the order asked for
+    let mut chosen: Vec<usize> = Vec::new();
+    if args.tasks.is_empty() {
+        let mut i = 0;
+        while i < tasks.len() {
+            chosen.push(i);
+            i += 1;
+        }
+    }
+    for name in &args.tasks {
+        let mut found = false;
+        let mut i = 0;
+        while i < tasks.len() {
+            if tasks[i].name == *name {
+                chosen.push(i);
+                found = true;
+            }
+            i += 1;
+        }
+        if !found {
+            eprintln("tasks: no task `{}` in {}", name, args.file);
+            return Ok(ExitCode::new(2));
+        }
+    }
+    let limit = match args.timeout {
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+        None => None,
+    };
+    // Ctrl-C reaches this program, which passes it on to the task's own group
+    let mut signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
+    let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
+    let mut stopped = false;
+    for index in &chosen {
+        let task = &tasks[*index];
+        if stopped {
+            results.push((task.name.clone(), Outcome::Skipped, Duration::zero()));
+            continue;
+        }
+        println("{} {} {}", Style::new().dim().paint(stamp().as_str()), bold.paint(task.name.as_str()), Style::new().dim().paint(task.line.as_str()));
+        let started = Instant::now();
+        let outcome = match run_task(task, limit, &mut signals) {
+            Ok(outcome) => outcome,
+            Err(e) => Outcome::Failed(format("{}", e)),
+        };
+        let took = started.elapsed();
+        stopped = match &outcome {
+            Outcome::Passed => false,
+            Outcome::Interrupted => true,
+            _ => !args.keep_going,
+        };
+        results.push((task.name.clone(), outcome, took));
+    }
+
+    println("");
+    let mut width = 0;
+    for (name, _, _) in &results {
+        if name.len() > width {
+            width = name.len();
+        }
+    }
+    let mut failures = 0;
+    for (name, outcome, took) in &results {
+        let (mark, what) = match outcome {
+            Outcome::Passed => (Color::Green.paint("ok  "), String::new()),
+            Outcome::Failed(why) => (Color::Red.paint("FAIL"), why.clone()),
+            Outcome::TimedOut => (Color::Red.paint("TIME"), format("stopped after {}", took)),
+            Outcome::Interrupted => (Color::Yellow.paint("STOP"), String::from("interrupted")),
+            Outcome::Skipped => (Style::new().dim().paint("skip"), String::new()),
+        };
+        match outcome {
+            Outcome::Passed => {}
+            Outcome::Skipped => {}
+            _ => failures += 1,
+        }
+        let row = format("{} {}  {}  {}", mark, term::pad(name.as_str(), width), term::pad(format("{}", took).as_str(), 10), what);
+        println("{}", row.trim_end());
+    }
+    Ok(if failures == 0 { ExitCode::success() } else { ExitCode::failure() })
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let args: Args = cli::parse_or_exit(args.as_slice());
+    match run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln("tasks: {}", e);
+            ExitCode::new(2)
+        }
+    }
+}

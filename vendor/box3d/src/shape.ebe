@@ -1,0 +1,552 @@
+//! Shapes and their geometry: spheres, capsules and boxes, convex hulls, triangle meshes,
+//! height fields and compounds.
+//!
+//! A shape copies a sphere, a capsule or a hull when it is made, so a [Hull] may be dropped
+//! afterwards. A mesh, a height field or a compound stays shared with the shapes made of it:
+//! [Mesh], [HeightField] and [Compound] are reference-counted, and the world keeps each one
+//! it is used in until [World::destroy].
+
+use core::sync::Arc;
+use box3d::sys;
+
+/// How a shape is made. [ShapeDef::new] gives Box3D's defaults; change the fields, then hand
+/// it to one of the `add_..` methods of [Body].
+pub struct ShapeDef {
+    /// The surface: friction, restitution and so on.
+    pub material: SurfaceMaterial,
+    /// The density, usually in kilograms per cubic meter, which gives the body its mass.
+    pub density: f32,
+    /// Which other shapes it collides with.
+    pub filter: Filter,
+    /// Whether [World::set_custom_filter]'s function decides about the shape's contacts.
+    pub enable_custom_filtering: bool,
+    /// Whether the shape is a sensor: it detects overlaps (sensor events) and does not
+    /// collide.
+    pub is_sensor: bool,
+    /// Whether the shape is seen by sensors.
+    pub enable_sensor_events: bool,
+    /// Whether the shape's contacts give begin and end touch events.
+    pub enable_contact_events: bool,
+    /// Whether the shape's contacts give hit events, above the world's hit speed.
+    pub enable_hit_events: bool,
+    /// Whether [World::set_pre_solve]'s function sees the shape's contacts.
+    pub enable_pre_solve_events: bool,
+    /// Whether contacts with shapes that already overlap are made when the shape is added.
+    pub invoke_contact_creation: bool,
+    /// Whether adding the shape recomputes the body's mass.
+    pub update_body_mass: bool,
+    /// A name to find the shape by in debug output; empty for none.
+    pub name: str,
+    /// A number of your own for the shape.
+    pub user_data: usize,
+}
+
+impl ShapeDef {
+    /// Box3D's defaults: the density of water (1000 kilograms per cubic meter), the default
+    /// material and filter.
+    pub fn new() -> ShapeDef {
+        let c = unchecked { sys::b3DefaultShapeDef() };
+        ShapeDef {
+            material: SurfaceMaterial::from_c(c.baseMaterial),
+            density: c.density,
+            filter: Filter::from_c(c.filter),
+            enable_custom_filtering: c.enableCustomFiltering,
+            is_sensor: c.isSensor,
+            enable_sensor_events: c.enableSensorEvents,
+            enable_contact_events: c.enableContactEvents,
+            enable_hit_events: c.enableHitEvents,
+            enable_pre_solve_events: c.enablePreSolveEvents,
+            invoke_contact_creation: c.invokeContactCreation,
+            update_body_mass: c.updateBodyMass,
+            name: "",
+            user_data: 0,
+        }
+    }
+
+    fn to_c(&self) -> sys::b3ShapeDef {
+        let mut c = unchecked { sys::b3DefaultShapeDef() };
+        c.baseMaterial = self.material.to_c();
+        c.density = self.density;
+        c.filter = self.filter.to_c();
+        c.enableCustomFiltering = self.enable_custom_filtering;
+        c.isSensor = self.is_sensor;
+        c.enableSensorEvents = self.enable_sensor_events;
+        c.enableContactEvents = self.enable_contact_events;
+        c.enableHitEvents = self.enable_hit_events;
+        c.enablePreSolveEvents = self.enable_pre_solve_events;
+        c.invokeContactCreation = self.invoke_contact_creation;
+        c.updateBodyMass = self.update_body_mass;
+        c.userData = self.user_data as *u8;
+        if self.name.len() > 0 {
+            // copied by Box3D
+            c.name = cstr(self.name);
+        }
+        c
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Hulls
+
+/// A convex hull, which a shape copies when it is made from it. Box3D frees it when it is
+/// dropped.
+pub struct Hull {
+    raw: *sys::b3HullData,
+}
+
+impl Drop for Hull {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyHull(self.raw);
+        }
+    }
+}
+
+impl Hull {
+    fn made(raw: *sys::b3HullData) -> Result<Hull, String> {
+        if unchecked { raw.is_null() } { Err("Box3D could not make a hull of these points".to_string()) } else { Ok(Hull { raw }) }
+    }
+
+    /// The convex hull of `points`, with at most [MAX_HULL_VERTICES] corners. Fails when the
+    /// points are too few, or all on a plane.
+    pub fn new(points: [Vec3]) -> Result<Hull, String> {
+        Hull::made(unchecked { sys::b3CreateHull(points.ptr() as *sys::b3Vec3, points.len() as i32, MAX_HULL_VERTICES as i32) })
+    }
+
+    /// A cylinder of `height` along y and `radius`, with `sides` faces around, its base
+    /// `y_offset` above the origin.
+    pub fn cylinder(height: f32, radius: f32, y_offset: f32, sides: i32) -> Result<Hull, String> {
+        Hull::made(unchecked { sys::b3CreateCylinder(height, radius, y_offset, sides) })
+    }
+
+    /// A cone, or a truncated one, of `height` along y, from `radius1` at the bottom to
+    /// `radius2` at the top, with `slices` faces around.
+    pub fn cone(height: f32, radius1: f32, radius2: f32, slices: i32) -> Result<Hull, String> {
+        Hull::made(unchecked { sys::b3CreateCone(height, radius1, radius2, slices) })
+    }
+
+    /// A rock-like hull of about `radius`.
+    pub fn rock(radius: f32) -> Result<Hull, String> {
+        Hull::made(unchecked { sys::b3CreateRock(radius) })
+    }
+
+    /// The hull's volume.
+    pub fn volume(&self) -> f32 {
+        unchecked { (*self.raw).volume }
+    }
+
+    /// The hull's centroid.
+    pub fn center(&self) -> Vec3 {
+        Vec3::from_c(unchecked { (*self.raw).center })
+    }
+
+    /// The box around the hull.
+    pub fn bounds(&self) -> AABB {
+        AABB::from_c(unchecked { (*self.raw).aabb })
+    }
+
+    /// The hull in `box3d::sys`, valid while the hull is.
+    pub fn raw(&self) -> *sys::b3HullData {
+        self.raw
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Meshes, height fields and compounds
+
+struct MeshData {
+    raw: *sys::b3MeshData,
+}
+
+impl Drop for MeshData {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyMesh(self.raw);
+        }
+    }
+}
+
+/// A triangle mesh, for static level geometry: mesh shapes only collide with other bodies'
+/// shapes when their own body is static. A copy shares the mesh; Box3D frees it when the last
+/// copy is dropped and no world uses it.
+pub struct Mesh {
+    data: Arc<MeshData>,
+}
+
+impl Mesh {
+    fn made(raw: *sys::b3MeshData) -> Result<Mesh, String> {
+        if unchecked { raw.is_null() } {
+            return Err("Box3D could not make a mesh of these triangles".to_string());
+        }
+        Ok(Mesh { data: Arc::new(MeshData { raw }) })
+    }
+
+    /// The mesh of `indices.len() / 3` triangles whose corners are `indices` into
+    /// `vertices`, counterclockwise seen from the front.
+    pub fn new(vertices: [Vec3], indices: [i32]) -> Result<Mesh, String> {
+        if vertices.len() < 3 || indices.len() < 3 || indices.len() % 3 != 0 {
+            return Err("a mesh needs 3 vertices or more and 3 indices per triangle".to_string());
+        }
+        let def = sys::b3MeshDef {
+            vertices: vertices.ptr() as *sys::b3Vec3,
+            stride: 0,
+            indices: indices.ptr(),
+            materialIndices: null::<u8>(),
+            weldTolerance: 0.0,
+            vertexCount: vertices.len() as i32,
+            triangleCount: (indices.len() / 3) as i32,
+            weldVertices: false,
+            useMedianSplit: false,
+            identifyEdges: true,
+            clockWiseWinding: false,
+        };
+        Mesh::made(unchecked { sys::b3CreateMesh(&def as *sys::b3MeshDef, null::<i32>(), 0) })
+    }
+
+    /// A flat grid of `x_count` by `z_count` square cells of `cell_width`, centered on the
+    /// origin, facing up.
+    pub fn grid(x_count: i32, z_count: i32, cell_width: f32) -> Result<Mesh, String> {
+        Mesh::made(unchecked { sys::b3CreateGridMesh(x_count, z_count, cell_width, 0, true) })
+    }
+
+    /// The faces of a box around `center`, of half-size `extent`, facing out.
+    pub fn box_of(center: Vec3, extent: Vec3) -> Result<Mesh, String> {
+        Mesh::made(unchecked { sys::b3CreateBoxMesh(center.to_c(), extent.to_c(), true) })
+    }
+
+    /// How many triangles the mesh has.
+    pub fn triangle_count(&self) -> i32 {
+        unchecked { (*self.data.raw).triangleCount }
+    }
+
+    /// The box around the mesh.
+    pub fn bounds(&self) -> AABB {
+        AABB::from_c(unchecked { (*self.data.raw).bounds })
+    }
+
+    /// The mesh in `box3d::sys`, valid while the mesh is.
+    pub fn raw(&self) -> *sys::b3MeshData {
+        self.data.raw
+    }
+}
+
+struct HeightFieldData {
+    raw: *sys::b3HeightFieldData,
+}
+
+impl Drop for HeightFieldData {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyHeightField(self.raw);
+        }
+    }
+}
+
+/// Terrain: heights on a grid in the x-z plane, for static bodies. A copy shares it; Box3D
+/// frees it when the last copy is dropped and no world uses it.
+pub struct HeightField {
+    data: Arc<HeightFieldData>,
+}
+
+impl HeightField {
+    fn made(raw: *sys::b3HeightFieldData) -> Result<HeightField, String> {
+        if unchecked { raw.is_null() } {
+            return Err("Box3D could not make a height field of these heights".to_string());
+        }
+        Ok(HeightField { data: Arc::new(HeightFieldData { raw }) })
+    }
+
+    /// The height field of `count_x` by `count_z` grid points, `heights` row after row along
+    /// x, scaled by `scale` (all positive).
+    pub fn new(heights: [f32], count_x: i32, count_z: i32, scale: Vec3) -> Result<HeightField, String> {
+        if count_x < 2 || count_z < 2 || heights.len() != (count_x * count_z) as usize {
+            return Err(format("a height field of {} by {} points needs {} heights, not {}", count_x, count_z, count_x * count_z, heights.len()));
+        }
+        let mut low = heights[0];
+        let mut high = heights[0];
+        for h in heights.iter() {
+            low = low.min(*h);
+            high = high.max(*h);
+        }
+        let def = sys::b3HeightFieldDef {
+            heights: heights.ptr(),
+            materialIndices: null::<u8>(),
+            scale: scale.to_c(),
+            countX: count_x,
+            countZ: count_z,
+            globalMinimumHeight: low,
+            globalMaximumHeight: high,
+            clockwiseWinding: false,
+        };
+        HeightField::made(unchecked { sys::b3CreateHeightField(&def as *sys::b3HeightFieldDef) })
+    }
+
+    /// A flat grid of `rows` by `columns`, scaled by `scale`, with holes in it when
+    /// `make_holes`.
+    pub fn grid(rows: i32, columns: i32, scale: Vec3, make_holes: bool) -> Result<HeightField, String> {
+        HeightField::made(unchecked { sys::b3CreateGrid(rows, columns, scale.to_c(), make_holes) })
+    }
+
+    /// Rolling waves, `row_frequency` and `column_frequency` across the grid.
+    pub fn wave(rows: i32, columns: i32, scale: Vec3, row_frequency: f32, column_frequency: f32) -> Result<HeightField, String> {
+        HeightField::made(unchecked { sys::b3CreateWave(rows, columns, scale.to_c(), row_frequency, column_frequency, false) })
+    }
+
+    /// The height field in `box3d::sys`, valid while it is.
+    pub fn raw(&self) -> *sys::b3HeightFieldData {
+        self.data.raw
+    }
+}
+
+/// The parts of a compound, collected before [Compound::new] bakes them into one.
+pub struct CompoundDef {
+    spheres: Vec<sys::b3CompoundSphereDef>,
+    capsules: Vec<sys::b3CompoundCapsuleDef>,
+    hulls: Vec<sys::b3CompoundHullDef>,
+}
+
+impl CompoundDef {
+    /// No parts yet.
+    pub fn new() -> CompoundDef {
+        CompoundDef { spheres: Vec::new(), capsules: Vec::new(), hulls: Vec::new() }
+    }
+
+    /// Add a sphere.
+    pub fn add_sphere(&mut self, sphere: Sphere, material: SurfaceMaterial) {
+        self.spheres.push(sys::b3CompoundSphereDef { sphere: sphere.to_c(), material: material.to_c() });
+    }
+
+    /// Add a capsule.
+    pub fn add_capsule(&mut self, capsule: Capsule, material: SurfaceMaterial) {
+        self.capsules.push(sys::b3CompoundCapsuleDef { capsule: capsule.to_c(), material: material.to_c() });
+    }
+
+    /// Add a hull, placed by `transform`. The hull must live until [Compound::new], which
+    /// copies it.
+    pub fn add_hull(&mut self, hull: &Hull, transform: Transform, material: SurfaceMaterial) {
+        self.hulls.push(sys::b3CompoundHullDef { hull: hull.raw, transform: transform.to_c(), material: material.to_c() });
+    }
+}
+
+struct CompoundData {
+    raw: *sys::b3CompoundData,
+}
+
+impl Drop for CompoundData {
+    fn drop(&mut self) {
+        unchecked {
+            sys::b3DestroyCompound(self.raw);
+        }
+    }
+}
+
+/// Many spheres, capsules and hulls baked into one shape, for static bodies with many parts.
+/// A copy shares it.
+pub struct Compound {
+    data: Arc<CompoundData>,
+}
+
+impl Compound {
+    /// Bake the parts of `def`, which are copied.
+    pub fn new(def: &CompoundDef) -> Result<Compound, String> {
+        let c = sys::b3CompoundDef {
+            capsules: def.capsules.as_ptr(),
+            capsuleCount: def.capsules.len() as i32,
+            hulls: def.hulls.as_ptr(),
+            hullCount: def.hulls.len() as i32,
+            meshes: null::<sys::b3CompoundMeshDef>(),
+            meshCount: 0,
+            spheres: def.spheres.as_ptr(),
+            sphereCount: def.spheres.len() as i32,
+        };
+        let raw = unchecked { sys::b3CreateCompound(&c as *sys::b3CompoundDef) };
+        if unchecked { raw.is_null() } {
+            return Err("Box3D could not make a compound of these parts".to_string());
+        }
+        Ok(Compound { data: Arc::new(CompoundData { raw }) })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Adding shapes to bodies
+
+impl Body {
+    /// Add a sphere.
+    pub fn add_sphere(self, def: &ShapeDef, sphere: Sphere) -> Shape {
+        let c = def.to_c();
+        let s = sphere.to_c();
+        Shape { id: unchecked { sys::b3CreateSphereShape(self.id, &c as *sys::b3ShapeDef, &s as *sys::b3Sphere) } }
+    }
+
+    /// Add a capsule.
+    pub fn add_capsule(self, def: &ShapeDef, capsule: Capsule) -> Shape {
+        let c = def.to_c();
+        let s = capsule.to_c();
+        Shape { id: unchecked { sys::b3CreateCapsuleShape(self.id, &c as *sys::b3ShapeDef, &s as *sys::b3Capsule) } }
+    }
+
+    /// Add a box of half-size `half_extents`, centered on the body's origin.
+    pub fn add_box(self, def: &ShapeDef, half_extents: Vec3) -> Shape {
+        let c = def.to_c();
+        let hull = unchecked { sys::b3MakeBoxHull(half_extents.x, half_extents.y, half_extents.z) };
+        Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, &hull.base as *sys::b3HullData) } }
+    }
+
+    /// Add a box of half-size `half_extents`, placed by `transform` in the body's frame.
+    pub fn add_box_at(self, def: &ShapeDef, half_extents: Vec3, transform: Transform) -> Shape {
+        let c = def.to_c();
+        let hull = unchecked { sys::b3MakeTransformedBoxHull(half_extents.x, half_extents.y, half_extents.z, transform.to_c()) };
+        Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, &hull.base as *sys::b3HullData) } }
+    }
+
+    /// Add a convex hull, which the shape copies.
+    pub fn add_hull(self, def: &ShapeDef, hull: &Hull) -> Shape {
+        let c = def.to_c();
+        Shape { id: unchecked { sys::b3CreateHullShape(self.id, &c as *sys::b3ShapeDef, hull.raw) } }
+    }
+
+    /// Add a convex hull placed by `transform` and scaled by `scale`, which the shape copies.
+    pub fn add_hull_at(self, def: &ShapeDef, hull: &Hull, transform: Transform, scale: Vec3) -> Shape {
+        let c = def.to_c();
+        Shape { id: unchecked { sys::b3CreateTransformedHullShape(self.id, &c as *sys::b3ShapeDef, hull.raw, transform.to_c(), scale.to_c()) } }
+    }
+
+    /// Add a triangle mesh, scaled by `scale`. Mesh shapes only make contacts when the body
+    /// is static.
+    pub fn add_mesh(self, def: &ShapeDef, mesh: &Mesh, scale: Vec3) -> Shape {
+        let c = def.to_c();
+        self.world().keep_mesh(mesh);
+        Shape { id: unchecked { sys::b3CreateMeshShape(self.id, &c as *sys::b3ShapeDef, mesh.data.raw, scale.to_c()) } }
+    }
+
+    /// Add a height field. The body must be static.
+    pub fn add_height_field(self, def: &ShapeDef, field: &HeightField) -> Shape {
+        let c = def.to_c();
+        self.world().keep_height_field(field);
+        Shape { id: unchecked { sys::b3CreateHeightFieldShape(self.id, &c as *sys::b3ShapeDef, field.data.raw) } }
+    }
+
+    /// Add a baked compound. The body must be static.
+    pub fn add_compound(self, def: &ShapeDef, compound: &Compound) -> Shape {
+        let mut c = def.to_c();
+        self.world().keep_compound(compound);
+        Shape { id: unchecked { sys::b3CreateBakedCompoundShape(self.id, &mut c as *sys::b3ShapeDef, compound.data.raw) } }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Shapes
+
+impl Shape {
+    /// Remove the shape from its body; with `update_body_mass`, the body's mass is computed
+    /// again from the shapes left.
+    pub fn destroy(self, update_body_mass: bool) {
+        unchecked {
+            sys::b3DestroyShape(self.id, update_body_mass);
+        }
+    }
+
+    /// The body the shape is on.
+    pub fn body(self) -> Body {
+        Body { id: unchecked { sys::b3Shape_GetBody(self.id) } }
+    }
+
+    /// The world the shape is in.
+    pub fn world(self) -> World {
+        World { id: unchecked { sys::b3Shape_GetWorld(self.id) } }
+    }
+
+    /// The shape's name; empty when it has none.
+    pub fn name(self) -> String {
+        from_c_str(unchecked { sys::b3Shape_GetName(self.id) })
+    }
+
+    /// Give the shape a name.
+    pub fn set_name(self, name: str) {
+        unchecked {
+            sys::b3Shape_SetName(self.id, cstr(name));
+        }
+    }
+
+    /// The shape's number of your own.
+    pub fn user_data(self) -> usize {
+        unchecked { sys::b3Shape_GetUserData(self.id) as usize }
+    }
+
+    /// Set the shape's number of your own.
+    pub fn set_user_data(self, value: usize) {
+        unchecked {
+            sys::b3Shape_SetUserData(self.id, value as *u8);
+        }
+    }
+
+    /// Cast a ray against this shape alone, from `origin` along `translation`.
+    pub fn ray_cast(self, origin: Vec3, translation: Vec3) -> Option<RayHit> {
+        let out = unchecked { sys::b3Shape_RayCast(self.id, origin.to_c(), translation.to_c()) };
+        if !out.hit {
+            return None;
+        }
+        Some(RayHit {
+                shape: self,
+                point: Vec3::from_c(out.point),
+                normal: Vec3::from_c(out.normal),
+                fraction: out.fraction,
+                triangle_index: out.triangleIndex,
+                child_index: out.childIndex,
+                user_material_id: 0,
+            })
+    }
+
+    /// Make the shape this sphere. The body's mass is not updated.
+    pub fn set_sphere(self, sphere: Sphere) {
+        let s = sphere.to_c();
+        unchecked {
+            sys::b3Shape_SetSphere(self.id, &s as *sys::b3Sphere);
+        }
+    }
+
+    /// Make the shape this capsule. The body's mass is not updated.
+    pub fn set_capsule(self, capsule: Capsule) {
+        let c = capsule.to_c();
+        unchecked {
+            sys::b3Shape_SetCapsule(self.id, &c as *sys::b3Capsule);
+        }
+    }
+
+    /// Make the shape this hull, which it copies. The body's mass is not updated.
+    pub fn set_hull(self, hull: &Hull) {
+        unchecked {
+            sys::b3Shape_SetHull(self.id, hull.raw);
+        }
+    }
+
+    /// The contacts of the shape that touch, with their points.
+    pub fn contacts(self) -> Vec<ContactData> {
+        let capacity = unchecked { sys::b3Shape_GetContactCapacity(self.id) };
+        let mut raw: Vec<sys::b3ContactData> = Vec::with_capacity(capacity as usize);
+        unchecked {
+            let found = sys::b3Shape_GetContactData(self.id, raw.as_ptr(), capacity);
+            raw.set_len(found as usize);
+        }
+        let mut out = Vec::new();
+        for c in raw.iter() {
+            out.push(ContactData::from_c(c));
+        }
+        out
+    }
+
+    /// The shapes a sensor shape overlaps, as of the last step.
+    pub fn sensor_overlaps(self) -> Vec<Shape> {
+        let capacity = unchecked { sys::b3Shape_GetSensorCapacity(self.id) };
+        let mut ids: Vec<sys::b3ShapeId> = Vec::with_capacity(capacity as usize);
+        unchecked {
+            let found = sys::b3Shape_GetSensorData(self.id, ids.as_ptr(), capacity);
+            ids.set_len(found as usize);
+        }
+        let mut out = Vec::new();
+        for id in ids.iter() {
+            out.push(Shape { id: *id });
+        }
+        out
+    }
+}

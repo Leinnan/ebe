@@ -1,0 +1,147 @@
+// Tests of a `Client` talking to a `Server` on this machine.
+
+use core::io::Read;
+use core::net::TcpListener;
+use core::thread;
+use core::time::Duration;
+
+fn client_route(request: &Request) -> Response {
+    let path = request.path();
+    if path == "/hello" {
+        return Response::text(200, format("hello {}", request.url.query_value("name").unwrap_or(String::from("you"))).as_str());
+    }
+    if path == "/echo" {
+        let kind = request.headers.get("Content-Type").unwrap_or("none");
+        return Response::bytes(200, kind, request.body.as_slice()).header("X-Method", request.method.as_str());
+    }
+    if path == "/go" {
+        return Response::redirect(302, "/hello?name=redirected");
+    }
+    if path == "/loop" {
+        return Response::redirect(307, "/loop");
+    }
+    if path == "/big" {
+        return Response::text(200, "x".repeat(5000).as_str());
+    }
+    if path == "/close" {
+        return Response::text(200, "bye").header("Connection", "close");
+    }
+    Response::text(404, "nothing here")
+}
+
+/// Start a server that answers with `client_route` on threads of its own, and give back its
+/// URL.
+fn start_client_server() -> String {
+    let server = Server::bind("127.0.0.1", 0).unwrap().limits(Limits { head_bytes: 4096, headers: 20, body_bytes: 1000 });
+    let port = server.port();
+    thread::spawn_with(server, |server| {
+            let _ = server.serve(4, |request| client_route(request));
+        }).detach();
+    format("http://127.0.0.1:{}", port)
+}
+
+fn waiting_client() -> Client {
+    Client::new().timeout(Some(Duration::from_secs(10)))
+}
+
+#[test]
+fn a_client_and_a_server_talk() -> Result<(), Error> {
+    let base = start_client_server();
+    let at = |path: str| -> String { format("{}{}", base, path) };
+    let client = waiting_client();
+
+    let r = client.get(at("/hello?name=ebe").as_str())?;
+    assert_eq(r.status, 200);
+    assert_eq(r.reason, "OK");
+    assert_eq(r.headers.get("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq(r.headers.get("content-length"), Some("9"));
+    assert_eq(r.text_body()?, "hello ebe");
+    assert(r.headers.get("Date").unwrap().ends_with(" GMT"));
+
+    let r = client.send(Request::post(at("/echo").as_str())?.header("Content-Type", "text/plain").body_str("posted"))?;
+    assert_eq(r.text_body()?, "posted");
+    assert_eq(r.headers.get("X-Method"), Some("POST"));
+    assert_eq(r.headers.get("Content-Type"), Some("text/plain"));
+    let r = client.send(Request::post(at("/echo").as_str())?.form([("a", "1 2"), ("b", "&")].as_slice()))?;
+    assert_eq(r.text_body()?, "a=1+2&b=%26");
+    let r = client.send(Request::put(at("/echo").as_str())?)?;
+    assert_eq(r.headers.get("X-Method"), Some("PUT"));
+    assert_eq(r.text_body()?, "");
+    let r = client.send(Request::head(at("/hello").as_str())?)?;
+    assert_eq(r.status, 200);
+    assert_eq(r.headers.get("Content-Length"), Some("9"));
+    assert_eq(r.body.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn redirects_are_followed_up_to_a_limit() -> Result<(), Error> {
+    let base = start_client_server();
+    let client = waiting_client();
+    // a 302 turns a POST into a GET
+    let r = client.send(Request::post(format("{}/go", base).as_str())?.body_str("dropped"))?;
+    assert_eq(r.status, 200);
+    assert_eq(r.text_body()?, "hello redirected");
+    assert_eq(format("{}", client.get(format("{}/loop", base).as_str()).err().unwrap()), "more than 6 redirects");
+    let r = Client::new().max_redirects(0).get(format("{}/go", base).as_str())?;
+    assert_eq(r.status, 302);
+    assert_eq(r.headers.get("Location"), Some("/hello?name=redirected"));
+    Ok(())
+}
+
+#[test]
+fn a_server_answers_what_it_does_not_have_or_take() -> Result<(), Error> {
+    let base = start_client_server();
+    let client = waiting_client();
+    let r = client.get(format("{}/missing", base).as_str())?;
+    assert_eq(r.status, 404);
+    assert_eq(r.text_body()?, "nothing here");
+    let r = client.send(Request::post(format("{}/echo", base).as_str())?.body_str("y".repeat(2000).as_str()))?;
+    assert_eq(r.status, 413);
+    assert_eq(r.text_body()?.trim(), "too large: a body of more than 1000 bytes");
+    let r = client.get(format("{}/close", base).as_str())?;
+    assert_eq(r.text_body()?, "bye");
+    Ok(())
+}
+
+#[test]
+fn a_client_takes_no_larger_body_than_its_limit() {
+    let base = start_client_server();
+    let small = Client::new().limits(Limits { head_bytes: 4096, headers: 20, body_bytes: 100 });
+    let failed = small.get(format("{}/big", base).as_str()).err().unwrap();
+    assert_eq(format("{}", failed), "too large: a body of more than 100 bytes");
+}
+
+#[test]
+fn a_body_is_read_as_it_arrives() -> Result<(), Error> {
+    let base = start_client_server();
+    let mut streaming = waiting_client().open(Request::get(format("{}/big", base).as_str())?)?;
+    let mut room: [u8; 1000] = [0; 1000];
+    let mut total = 0;
+    loop {
+        let n = streaming.read(room.as_mut_slice()).unwrap();
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    assert_eq(streaming.status, 200);
+    assert_eq(total, 5000);
+    assert_eq(streaming.url.path(), "/big");
+    Ok(())
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1", 0).unwrap();
+    listener.port()
+}
+
+#[test]
+fn what_a_client_cannot_reach_is_an_error() {
+    assert_eq(format("{}", get("https://example.com/").err().unwrap()), "not supported: https needs a connector that speaks TLS, such as `tls::https()` of vendor/tls");
+    assert_eq(format("{}", get("not a url").err().unwrap()), "invalid URL: `not a url` has no scheme such as `https:`");
+    match get(format("http://127.0.0.1:{}/", free_port()).as_str()) {
+        Err(Error::Io(e)) => assert_eq(e.kind.describe(), "connection refused"),
+        _ => panic("connected"),
+    }
+}

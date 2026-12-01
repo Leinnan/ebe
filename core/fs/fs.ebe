@@ -1,0 +1,1188 @@
+//! The file system: files, directories, links, and what the system knows about each.
+//!
+//! A [File] is an open file, read and written through [core::io::Read], [core::io::Write]
+//! and [core::io::Seek]; reads and writes go straight to the system, so wrap it in a
+//! [core::io::BufReader] or [core::io::BufWriter] for many small ones. [OpenOptions]
+//! chooses how a file is opened. Whole files are read and written at once with [read],
+//! [read_to_string], [write], [write_str], [append] and [write_atomic]. [metadata] says
+//! what a path is ([FileType]), how big it is, who may use it ([Permissions]) and when it
+//! changed, as a [Metadata].
+//!
+//! Directories are listed with [read_dir] and [list_dir], and whole trees walked with
+//! [walk]. Files and directories are made and removed with [create_dir_all],
+//! [remove_file], [remove_dir_all], [rename], [copy] and the like, and [TempDir] and
+//! [TempFile] are removed again when they are dropped.
+//!
+//! Every function that takes a path takes anything with [core::path::AsPath]: a `str`, a
+//! `String`, a [core::path::Path] or a [core::path::PathBuf]. Working out paths from text
+//! is [core::path], which never touches the disk; this package always does. Failures are a
+//! [core::io::Error] whose detail is the path, with a kind such as `NotFound`,
+//! `PermissionDenied` or `AlreadyExists`.
+//!
+//! On Windows the system's wide functions are used, so names are Unicode, and files are
+//! opened so that others may read, write, rename and delete them while they are open, as on
+//! Unix. Permissions there are only whether a file is read-only, and owners are not kept.
+
+use core::io;
+use core::io::{AsFd, Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use core::os;
+use core::os::{Fd, c_bytes, errno};
+use core::path::{AsPath, Path, PathBuf};
+use core::time::SystemTime;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn open(path: *u8, flags: i32, ...) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn ftruncate(fd: i32, len: i64) -> i32;
+    fn fsync(fd: i32) -> i32;
+    fn fchmod(fd: i32, mode: u32) -> i32;
+    fn chmod(path: *u8, mode: u32) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn access(path: *u8, mode: i32) -> i32;
+    fn unlink(path: *u8) -> i32;
+    #[link_name("rename")]
+    fn rename_path(from: *u8, to: *u8) -> i32;
+    #[link_name("link")]
+    fn link_path(existing: *u8, new: *u8) -> i32;
+    #[link_name("symlink")]
+    fn symlink_path(target: *u8, link: *u8) -> i32;
+    fn readlink(path: *u8, buffer: *u8, size: usize) -> isize;
+    fn realpath(path: *u8, resolved: *u8) -> *u8;
+    fn free(memory: *u8);
+    fn utimensat(dirfd: i32, path: *u8, times: *i64, flags: i32) -> i32;
+    fn mkstemp(template: *u8) -> i32;
+}
+
+#[cfg(os = "macos", arch = "x86_64")]
+extern "C" {
+    #[link_name("fstatat$INODE64")]
+    fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
+    #[link_name("fstat$INODE64")]
+    fn fstat(fd: i32, buffer: *u8) -> i32;
+}
+
+#[cfg(os = "macos", arch = "aarch64")]
+extern "C" {
+    fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
+    fn fstat(fd: i32, buffer: *u8) -> i32;
+}
+
+#[cfg(os = "linux")]
+extern "C" {
+    fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
+    fn fstat(fd: i32, buffer: *u8) -> i32;
+}
+
+const O_RDONLY: i32 = 0;
+const O_WRONLY: i32 = 1;
+const O_RDWR: i32 = 2;
+
+#[cfg(os = "macos")]
+const O_APPEND: i32 = 8;
+#[cfg(os = "linux")]
+const O_APPEND: i32 = 1024;
+
+#[cfg(os = "macos")]
+const O_CREAT: i32 = 512;
+#[cfg(os = "linux")]
+const O_CREAT: i32 = 64;
+
+#[cfg(os = "macos")]
+const O_TRUNC: i32 = 1024;
+#[cfg(os = "linux")]
+const O_TRUNC: i32 = 512;
+
+#[cfg(os = "macos")]
+const O_EXCL: i32 = 2048;
+#[cfg(os = "linux")]
+const O_EXCL: i32 = 128;
+
+#[cfg(os = "macos")]
+const O_CLOEXEC: i32 = 16777216;
+#[cfg(os = "linux")]
+const O_CLOEXEC: i32 = 524288;
+
+#[cfg(os = "macos")]
+const O_NOFOLLOW: i32 = 256;
+#[cfg(os = "linux", arch = "x86_64")]
+const O_NOFOLLOW: i32 = 131072;
+#[cfg(os = "linux", arch = "aarch64")]
+const O_NOFOLLOW: i32 = 32768;
+#[cfg(os = "linux", arch = "wasm32")]
+const O_NOFOLLOW: i32 = 131072;
+
+#[cfg(os = "macos")]
+const O_DIRECTORY: i32 = 1048576;
+#[cfg(os = "linux", arch = "x86_64")]
+const O_DIRECTORY: i32 = 65536;
+#[cfg(os = "linux", arch = "aarch64")]
+const O_DIRECTORY: i32 = 16384;
+#[cfg(os = "linux", arch = "wasm32")]
+const O_DIRECTORY: i32 = 65536;
+
+#[cfg(os = "macos")]
+const AT_FDCWD: i32 = -2;
+#[cfg(os = "linux")]
+const AT_FDCWD: i32 = -100;
+
+#[cfg(os = "macos")]
+const AT_SYMLINK_NOFOLLOW: i32 = 32;
+#[cfg(os = "linux")]
+const AT_SYMLINK_NOFOLLOW: i32 = 256;
+
+#[cfg(os = "macos")]
+const UTIME_OMIT: i64 = -2;
+#[cfg(os = "linux")]
+const UTIME_OMIT: i64 = 1073741822;
+
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
+
+const LOCK_SH: i32 = 1;
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
+
+/// Read and write for everyone, less what the process's umask takes away.
+const NEW_FILE_MODE: u32 = 438;
+
+/// Everything for everyone, less the umask: what a new directory gets.
+const NEW_DIR_MODE: u32 = 511;
+
+/// `path` with a NUL after it, or `ErrorKind::InvalidInput` when it has one inside.
+fn c_path(path: str) -> Result<String, Error> {
+    match os::cstring(path) {
+        Some(name) => Ok(name),
+        None => Err(Error::new(ErrorKind::InvalidInput, path)),
+    }
+}
+
+// Files.
+
+/// An open file. Reads and writes go straight to the system: wrap it in a `BufReader` or
+/// `BufWriter` for many small ones. It is closed when it is dropped; `close` reports an
+/// error that closing finds.
+///
+/// ```
+/// let mut log = File::append("app.log")?;
+/// log.write_str("started\n")?;
+/// let mut config = BufReader::new(File::open("app.conf")?);
+/// while let Some(line) = config.read_line()? { ... }
+/// ```
+pub struct File {
+    fd: Fd,
+    path: String,
+}
+
+impl File {
+    /// Open an existing file for reading.
+    pub fn open<P: AsPath>(path: P) -> Result<File, Error> {
+        OpenOptions::new().read(true).open(path.as_path())
+    }
+
+    /// Create a file for writing, replacing what was there.
+    pub fn create<P: AsPath>(path: P) -> Result<File, Error> {
+        OpenOptions::new().write(true).create(true).truncate(true).open(path.as_path())
+    }
+
+    /// Create a file for writing that must not exist yet: `ErrorKind::AlreadyExists` when
+    /// it does. Two programs that both try get one success between them.
+    pub fn create_new<P: AsPath>(path: P) -> Result<File, Error> {
+        OpenOptions::new().write(true).create_new(true).open(path.as_path())
+    }
+
+    /// Open a file for writing at its end, creating it when it does not exist.
+    pub fn append<P: AsPath>(path: P) -> Result<File, Error> {
+        OpenOptions::new().append(true).create(true).open(path.as_path())
+    }
+
+    /// Ways of opening a file, to choose from: `File::options().read(true).write(true)`.
+    pub fn options() -> OpenOptions {
+        OpenOptions::new()
+    }
+
+    /// A file for a descriptor the program already has, such as one end of a pipe. `name`
+    /// is what errors call it.
+    pub fn from_fd(fd: Fd, name: str) -> File {
+        File { fd, path: String::from(name) }
+    }
+
+    /// The path the file was opened with.
+    pub fn path(&self) -> str {
+        self.path.as_str()
+    }
+
+    /// What the system knows about the file.
+    #[cfg(family = "unix")]
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        let mut buffer: [u8; STAT_SIZE] = [0; STAT_SIZE];
+        if unchecked { fstat(self.fd.raw(), buffer.as_mut_slice().ptr()) } != 0 {
+            return Err(Error::last(self.path.as_str()));
+        }
+        Ok(metadata_from(buffer.as_slice()))
+    }
+
+    /// Make the file `len` bytes long, cutting off the end or adding zeros.
+    #[cfg(family = "unix")]
+    pub fn set_len(&self, len: u64) -> Result<(), Error> {
+        if unchecked { ftruncate(self.fd.raw(), len as i64) } != 0 {
+            return Err(Error::last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Make sure what was written is on the disk, not only with the system.
+    #[cfg(family = "unix")]
+    pub fn sync_all(&self) -> Result<(), Error> {
+        if unchecked { fsync(self.fd.raw()) } != 0 {
+            return Err(Error::last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Give the file `permissions`, as `chmod` does. On Windows only `readonly` counts.
+    #[cfg(family = "unix")]
+    pub fn set_permissions(&self, permissions: Permissions) -> Result<(), Error> {
+        if unchecked { fchmod(self.fd.raw(), permissions.mode) } != 0 {
+            return Err(Error::last(self.path.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Wait until no other program holds a lock on the file, and take one that keeps every
+    /// other lock out. It goes when `unlock` is called or the file is closed.
+    ///
+    /// The lock is advisory: it keeps out programs that ask for a lock, not those that only
+    /// read or write.
+    pub fn lock(&self) -> Result<(), Error> {
+        self.flock(LOCK_EX)
+    }
+
+    /// Wait for and take a lock that other shared locks may hold at the same time, but not
+    /// a `lock()`.
+    pub fn lock_shared(&self) -> Result<(), Error> {
+        self.flock(LOCK_SH)
+    }
+
+    /// Take the lock of `lock()` if no one holds one; `false` when someone does.
+    pub fn try_lock(&self) -> Result<bool, Error> {
+        self.try_flock(LOCK_EX)
+    }
+
+    /// Take the lock of `lock_shared()` if that can be done right away.
+    pub fn try_lock_shared(&self) -> Result<bool, Error> {
+        self.try_flock(LOCK_SH)
+    }
+
+    /// Give up the lock this file holds, shared or not.
+    pub fn unlock(&self) -> Result<(), Error> {
+        self.flock(LOCK_UN)
+    }
+
+    #[cfg(family = "unix")]
+    fn flock(&self, operation: i32) -> Result<(), Error> {
+        loop {
+            if unchecked { flock(self.fd.raw(), operation) } == 0 {
+                return Ok(());
+            }
+            if errno() != os::EINTR {
+                return Err(Error::last(self.path.as_str()));
+            }
+        }
+    }
+
+    #[cfg(family = "unix")]
+    fn try_flock(&self, operation: i32) -> Result<bool, Error> {
+        match self.flock(operation | LOCK_NB) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                if e.kind == ErrorKind::WouldBlock {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// A second `File` for the same open file: they share the place reads and writes are
+    /// at, and its locks.
+    pub fn try_clone(&self) -> Result<File, Error> {
+        match self.fd.try_clone() {
+            Ok(fd) => Ok(File { fd, path: self.path.clone() }),
+            Err(code) => Err(Error::from_code(code, self.path.as_str())),
+        }
+    }
+
+    /// Close the file and report an error that closing finds.
+    pub fn close(self) -> Result<(), Error> {
+        let path = self.path.clone();
+        let fd = Fd::from_raw(self.into_raw());
+        fd.close().map_err(|code| Error::from_code(code, path.as_str()))
+    }
+
+    /// Give up the descriptor, which the caller then closes.
+    pub fn into_raw(self) -> i32 {
+        let mut file = self;
+        let fd = core::replace(&mut file.fd, Fd::from_raw(-1));
+        fd.into_raw()
+    }
+
+    /// Give up the descriptor as an `Fd`, which closes it when it is dropped.
+    pub fn into_fd(self) -> Fd {
+        Fd::from_raw(self.into_raw())
+    }
+}
+
+impl Read for File {
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, self.path.as_str())),
+        }
+    }
+}
+
+impl Write for File {
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.fd.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, self.path.as_str())),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[cfg(family = "unix")]
+impl Seek for File {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        let (offset, whence) = match to {
+            SeekFrom::Start(offset) => (offset as i64, SEEK_SET),
+            SeekFrom::End(offset) => (offset, SEEK_END),
+            SeekFrom::Current(offset) => (offset, SEEK_CUR),
+        };
+        let at = unchecked { lseek(self.fd.raw(), offset, whence) };
+        if at < 0 {
+            return Err(Error::last(self.path.as_str()));
+        }
+        Ok(at as u64)
+    }
+}
+
+impl AsFd for File {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}
+
+// An open file can be handed to another thread. Two threads using one `File` at once
+// would mix up what they read and write, so it is not `Sync`.
+
+impl !Sync for File {}
+
+/// The ways a file can be opened, chosen one at a time:
+///
+/// ```
+/// let file = OpenOptions::new().read(true).write(true).create(true).open("data.bin")?;
+/// let private = OpenOptions::new().write(true).create_new(true).mode(0o600).open("key")?;
+/// ```
+#[copy]
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+    create_new: bool,
+    mode: u32,
+}
+
+impl OpenOptions {
+    /// Nothing chosen yet: at least one of `read`, `write` and `append` has to be.
+    pub fn new() -> OpenOptions {
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            mode: NEW_FILE_MODE,
+        }
+    }
+
+    /// Open the file for reading.
+    pub fn read(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.read = on;
+        out
+    }
+
+    /// Open the file for writing, from its start unless `append` says otherwise.
+    pub fn write(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.write = on;
+        out
+    }
+
+    /// Write at the end of the file, wherever other writers have got to.
+    pub fn append(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.append = on;
+        out
+    }
+
+    /// Empty the file when it is opened for writing.
+    pub fn truncate(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.truncate = on;
+        out
+    }
+
+    /// Create the file when it does not exist.
+    pub fn create(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.create = on;
+        out
+    }
+
+    /// Create the file, and fail with `ErrorKind::AlreadyExists` when it exists.
+    pub fn create_new(self, on: bool) -> OpenOptions {
+        let mut out = self;
+        out.create_new = on;
+        out
+    }
+
+    /// The permission bits a created file gets, less the process's umask: `0o644`, `0o600`.
+    pub fn mode(self, mode: u32) -> OpenOptions {
+        let mut out = self;
+        out.mode = mode;
+        out
+    }
+
+    /// Open the file at `path` the ways chosen. Choosing none of `read`, `write` and
+    /// `append` is `ErrorKind::InvalidInput`; a file that is not there and is not to be
+    /// created is `ErrorKind::NotFound`.
+    #[cfg(family = "unix")]
+    pub fn open<P: AsPath>(&self, path: P) -> Result<File, Error> {
+        let path = path.as_path().as_str();
+        let writes = self.write || self.append;
+        let mut flags = if self.read && writes {
+            O_RDWR
+        } else if writes {
+            O_WRONLY
+        } else if self.read {
+            O_RDONLY
+        } else {
+            return Err(Error::new(ErrorKind::InvalidInput, format("{}: open for neither reading nor writing", path).as_str()));
+        };
+        if self.append {
+            flags |= O_APPEND;
+        }
+        if self.truncate && writes {
+            flags |= O_TRUNC;
+        }
+        if self.create_new {
+            flags |= O_CREAT | O_EXCL;
+        } else if self.create {
+            flags |= O_CREAT;
+        }
+        let name = c_path(path)?;
+        loop {
+            let raw = unchecked { open(name.as_str().ptr(), flags | O_CLOEXEC, self.mode) };
+            if raw >= 0 {
+                return Ok(File { fd: Fd::from_raw(raw), path: String::from(path) });
+            }
+            if errno() != os::EINTR {
+                return Err(Error::last(path));
+            }
+        }
+    }
+}
+
+// Whole files at once.
+
+/// Everything in a file, as bytes.
+pub fn read<P: AsPath>(path: P) -> Result<Vec<u8>, Error> {
+    let mut file = File::open(path.as_path())?;
+    let mut bytes: Vec<u8> = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Everything in a file, as UTF-8 text: `ErrorKind::InvalidData` when it is not.
+pub fn read_to_string<P: AsPath>(path: P) -> Result<String, Error> {
+    let path = path.as_path();
+    let bytes = read(path)?;
+    match String::from_utf8(bytes.as_slice()) {
+        Ok(text) => Ok(text),
+        Err(e) => Err(Error::new(ErrorKind::InvalidData, format("{}: not UTF-8 at byte {}", path, e.offset).as_str())),
+    }
+}
+
+/// Create or replace a file with `bytes`.
+pub fn write<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
+    let mut file = File::create(path.as_path())?;
+    file.write_all(bytes)?;
+    file.close()
+}
+
+/// Create or replace a file with `text`.
+pub fn write_str<P: AsPath>(path: P, text: str) -> Result<(), Error> {
+    write(path.as_path(), text.bytes())
+}
+
+/// Add `bytes` at the end of a file, creating it when it does not exist.
+pub fn append<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
+    let mut file = File::append(path.as_path())?;
+    file.write_all(bytes)?;
+    file.close()
+}
+
+/// Replace a file so that a reader sees either the old contents or the new, never part of
+/// either: `bytes` go to a temporary file next to it, which is renamed over it. The new
+/// file has the permissions of a new file.
+pub fn write_atomic<P: AsPath>(path: P, bytes: [u8]) -> Result<(), Error> {
+    let target = path.as_path();
+    let directory = match target.parent() {
+        Some(parent) => {
+            if parent.is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            }
+        }
+        None => Path::new("."),
+    };
+    // Keep the target out of the temporary name space, even for a hidden target.
+    let name = target.file_name().unwrap_or("");
+    let prefix = if name.starts_with(".ebe-write-") { ".ebe-save-" } else { ".ebe-write-" };
+    let mut temporary = TempFile::with_prefix(directory, prefix)?;
+    temporary.write_all(bytes)?;
+    temporary.persist(target)?.close()
+}
+
+// What the system knows about a file.
+
+/// What a path is.
+#[copy]
+pub enum FileType {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link.
+    Symlink,
+    /// A named pipe.
+    Fifo,
+    /// A Unix socket.
+    Socket,
+    /// A device read and written in blocks, such as a disk.
+    BlockDevice,
+    /// A device read and written a byte at a time, such as a terminal or `/dev/null`.
+    CharDevice,
+}
+
+impl FileType {
+    /// Whether it is a regular file.
+    pub fn is_file(&self) -> bool {
+        match self {
+            FileType::File => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a directory.
+    pub fn is_dir(&self) -> bool {
+        match self {
+            FileType::Dir => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a symbolic link.
+    pub fn is_symlink(&self) -> bool {
+        match self {
+            FileType::Symlink => true,
+            _ => false,
+        }
+    }
+
+    fn from_mode(mode: u32) -> FileType {
+        let kind = mode & 61440;
+        if kind == 16384 {
+            FileType::Dir
+        } else if kind == 40960 {
+            FileType::Symlink
+        } else if kind == 4096 {
+            FileType::Fifo
+        } else if kind == 49152 {
+            FileType::Socket
+        } else if kind == 24576 {
+            FileType::BlockDevice
+        } else if kind == 8192 {
+            FileType::CharDevice
+        } else {
+            FileType::File
+        }
+    }
+}
+
+/// Who may read, write and run a file: the bits of `chmod`, such as `0o644`.
+#[copy]
+pub struct Permissions {
+    mode: u32,
+}
+
+impl Permissions {
+    /// The permissions of the bits `mode`, such as `0o644`; bits above `0o7777` are left
+    /// out.
+    pub fn from_mode(mode: u32) -> Permissions {
+        Permissions { mode: mode & 4095 }
+    }
+
+    /// The permission bits, including set-user-id, set-group-id and sticky.
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    /// Replace the permission bits with `mode`; bits above `0o7777` are left out.
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode & 4095;
+    }
+
+    /// Whether no one may write the file.
+    pub fn readonly(&self) -> bool {
+        self.mode & 146 == 0
+    }
+
+    /// Take away every write permission, or give the owner one.
+    pub fn set_readonly(&mut self, on: bool) {
+        if on {
+            self.mode = self.mode & !146;
+        } else {
+            self.mode = self.mode | 128;
+        }
+    }
+}
+
+impl Fmt for Permissions {
+    /// As `ls -l` shows them: `rw-r--r--`.
+    fn fmt(&self, out: &mut String) {
+        let letters = "rwxrwxrwx";
+        let mut bit: u32 = 256;
+        let mut i = 0;
+        while i < 9 {
+            if self.mode & bit != 0 {
+                out.push_byte(letters.bytes()[i]);
+            } else {
+                out.push_str("-");
+            }
+            bit = bit >> 1;
+            i += 1;
+        }
+    }
+}
+
+/// What the system knows about a file: what it is, its size, who owns it, who may use it,
+/// and when it was used and changed.
+pub struct Metadata {
+    kind: FileType,
+    len: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+    inode: u64,
+    device: u64,
+    blocks: u64,
+    accessed: SystemTime,
+    modified: SystemTime,
+    changed: SystemTime,
+    created: Option<SystemTime>,
+}
+
+impl Metadata {
+    /// What the file is. From `metadata` never a link, since that follows links.
+    pub fn file_type(&self) -> FileType {
+        self.kind
+    }
+
+    /// Whether it is a regular file.
+    pub fn is_file(&self) -> bool {
+        self.kind.is_file()
+    }
+
+    /// Whether it is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.kind.is_dir()
+    }
+
+    /// Whether the path is a link itself: only `symlink_metadata` looks at links rather
+    /// than through them.
+    pub fn is_symlink(&self) -> bool {
+        self.kind.is_symlink()
+    }
+
+    /// The size in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Who may read, write and run the file.
+    pub fn permissions(&self) -> Permissions {
+        Permissions::from_mode(self.mode)
+    }
+
+    /// When the contents last changed.
+    pub fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
+    /// When the contents were last read, as far as the system keeps track.
+    pub fn accessed(&self) -> SystemTime {
+        self.accessed
+    }
+
+    /// When the contents, the permissions or the owner last changed.
+    pub fn changed(&self) -> SystemTime {
+        self.changed
+    }
+
+    /// When the file was created, on systems that record it (macOS does, Linux's `stat`
+    /// does not).
+    pub fn created(&self) -> Option<SystemTime> {
+        self.created
+    }
+
+    /// The owner's user id.
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// The owning group's id. Always 0 on Windows, as `uid` is.
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
+
+    /// How many names (hard links) the file has.
+    pub fn links(&self) -> u64 {
+        self.links
+    }
+
+    /// The number of the file on its device: two paths with the same `device` and `inode`
+    /// are the same file.
+    pub fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    /// The number of the device the file is on. On Windows it is the volume's serial
+    /// number, or 0 for a file that could not be opened to ask.
+    pub fn device(&self) -> u64 {
+        self.device
+    }
+
+    /// The disk space the file takes, in blocks of 512 bytes.
+    pub fn blocks(&self) -> u64 {
+        self.blocks
+    }
+}
+
+// Where the fields of C's `struct stat` are. Its layout differs between systems and
+// processors; the macOS one is the 64-bit-inode layout.
+
+#[cfg(os = "macos")]
+const STAT_SIZE: usize = 144;
+#[cfg(os = "macos")]
+const ST_DEV: usize = 0;
+#[cfg(os = "macos")]
+const ST_DEV_LEN: usize = 4;
+#[cfg(os = "macos")]
+const ST_MODE: usize = 4;
+#[cfg(os = "macos")]
+const ST_MODE_LEN: usize = 2;
+#[cfg(os = "macos")]
+const ST_NLINK: usize = 6;
+#[cfg(os = "macos")]
+const ST_NLINK_LEN: usize = 2;
+#[cfg(os = "macos")]
+const ST_INO: usize = 8;
+#[cfg(os = "macos")]
+const ST_UID: usize = 16;
+#[cfg(os = "macos")]
+const ST_GID: usize = 20;
+#[cfg(os = "macos")]
+const ST_ATIME: usize = 32;
+#[cfg(os = "macos")]
+const ST_MTIME: usize = 48;
+#[cfg(os = "macos")]
+const ST_CTIME: usize = 64;
+#[cfg(os = "macos")]
+const ST_BIRTHTIME: usize = 80;
+#[cfg(os = "macos")]
+const ST_SIZE: usize = 96;
+#[cfg(os = "macos")]
+const ST_BLOCKS: usize = 104;
+
+#[cfg(os = "linux", arch = "x86_64")]
+const STAT_SIZE: usize = 144;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_DEV: usize = 0;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_DEV_LEN: usize = 8;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_INO: usize = 8;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_NLINK: usize = 16;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_NLINK_LEN: usize = 8;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_MODE: usize = 24;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_MODE_LEN: usize = 4;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_UID: usize = 28;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_GID: usize = 32;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_SIZE: usize = 48;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_BLOCKS: usize = 64;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_ATIME: usize = 72;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_MTIME: usize = 88;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_CTIME: usize = 104;
+#[cfg(os = "linux", arch = "x86_64")]
+const ST_BIRTHTIME: usize = 0;
+
+#[cfg(os = "linux", arch = "aarch64")]
+const STAT_SIZE: usize = 128;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_DEV: usize = 0;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_DEV_LEN: usize = 8;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_INO: usize = 8;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_MODE: usize = 16;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_MODE_LEN: usize = 4;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_NLINK: usize = 20;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_NLINK_LEN: usize = 4;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_UID: usize = 24;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_GID: usize = 28;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_SIZE: usize = 48;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_BLOCKS: usize = 64;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_ATIME: usize = 72;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_MTIME: usize = 88;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_CTIME: usize = 104;
+#[cfg(os = "linux", arch = "aarch64")]
+const ST_BIRTHTIME: usize = 0;
+
+// Emscripten's `struct stat` in WebAssembly: 32-bit device and block counts, a 64-bit inode
+// at the end, and `timespec`s of a 64-bit `time_t` and a 32-bit `long` (padded).
+#[cfg(os = "linux", arch = "wasm32")]
+const STAT_SIZE: usize = 96;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_DEV: usize = 0;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_DEV_LEN: usize = 4;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_INO: usize = 88;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_MODE: usize = 4;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_MODE_LEN: usize = 4;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_NLINK: usize = 8;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_NLINK_LEN: usize = 4;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_UID: usize = 12;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_GID: usize = 16;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_SIZE: usize = 24;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_BLOCKS: usize = 36;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_ATIME: usize = 40;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_MTIME: usize = 56;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_CTIME: usize = 72;
+#[cfg(os = "linux", arch = "wasm32")]
+const ST_BIRTHTIME: usize = 0;
+
+/// An unsigned number of `len` bytes at `at`, as the processor (little-endian on every
+/// system Ebe runs on) stores it.
+fn field(buffer: [u8], at: usize, len: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        value = (value << 8) | buffer[at + i] as u64;
+    }
+    value
+}
+
+fn time_field(buffer: [u8], at: usize) -> SystemTime {
+    SystemTime::from_unix(field(buffer, at, 8) as i64, field(buffer, at + 8, 8) as u32)
+}
+
+#[cfg(family = "unix")]
+fn metadata_from(buffer: [u8]) -> Metadata {
+    let mode = field(buffer, ST_MODE, ST_MODE_LEN) as u32;
+    Metadata {
+        kind: FileType::from_mode(mode),
+        len: field(buffer, ST_SIZE, 8),
+        mode,
+        uid: field(buffer, ST_UID, 4) as u32,
+        gid: field(buffer, ST_GID, 4) as u32,
+        links: field(buffer, ST_NLINK, ST_NLINK_LEN),
+        inode: field(buffer, ST_INO, 8),
+        device: field(buffer, ST_DEV, ST_DEV_LEN),
+        blocks: field(buffer, ST_BLOCKS, 8),
+        accessed: time_field(buffer, ST_ATIME),
+        modified: time_field(buffer, ST_MTIME),
+        changed: time_field(buffer, ST_CTIME),
+        created: if ST_BIRTHTIME > 0 { Some(time_field(buffer, ST_BIRTHTIME)) } else { None },
+    }
+}
+
+#[cfg(family = "unix")]
+fn stat_at(dirfd: i32, path: str, flags: i32) -> Result<Metadata, Error> {
+    let name = c_path(path)?;
+    let mut buffer: [u8; STAT_SIZE] = [0; STAT_SIZE];
+    if unchecked { fstatat(dirfd, name.as_str().ptr(), buffer.as_mut_slice().ptr(), flags) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(metadata_from(buffer.as_slice()))
+}
+
+/// What the system knows about the file at `path`, following links to what they point at.
+#[cfg(family = "unix")]
+pub fn metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
+    stat_at(AT_FDCWD, path.as_path().as_str(), 0)
+}
+
+/// What the system knows about `path` itself: for a link, the link and not what it points
+/// at.
+#[cfg(family = "unix")]
+pub fn symlink_metadata<P: AsPath>(path: P) -> Result<Metadata, Error> {
+    stat_at(AT_FDCWD, path.as_path().as_str(), AT_SYMLINK_NOFOLLOW)
+}
+
+/// Whether something is at `path`, following links. A path that cannot be looked at, for
+/// lack of permission or because it is not valid, does not exist as far as this says; use
+/// `try_exists` to tell those apart.
+#[cfg(family = "unix")]
+pub fn exists<P: AsPath>(path: P) -> bool {
+    match c_path(path.as_path().as_str()) {
+        Ok(name) => unchecked { access(name.as_str().ptr(), 0) == 0 },
+        Err(_) => false,
+    }
+}
+
+/// Whether something is at `path`: `Ok(false)` when nothing is, an error when the system
+/// cannot tell.
+pub fn try_exists<P: AsPath>(path: P) -> Result<bool, Error> {
+    match metadata(path.as_path()) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if e.kind == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Whether `path` is a file, following links.
+pub fn is_file<P: AsPath>(path: P) -> bool {
+    match metadata(path.as_path()) {
+        Ok(found) => found.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// Whether `path` is a directory, following links.
+pub fn is_dir<P: AsPath>(path: P) -> bool {
+    match metadata(path.as_path()) {
+        Ok(found) => found.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// Give the file at `path` `permissions`, as `chmod` does, following links. On Windows
+/// only `readonly` counts.
+#[cfg(family = "unix")]
+pub fn set_permissions<P: AsPath>(path: P, permissions: Permissions) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    if unchecked { chmod(name.as_str().ptr(), permissions.mode) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(())
+}
+
+/// Set when the file was last read and last changed. `None` leaves that time as it is.
+#[cfg(family = "unix")]
+pub fn set_times<P: AsPath>(path: P, accessed: Option<SystemTime>, modified: Option<SystemTime>) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    let mut times: [i64; 4] = [0, UTIME_OMIT, 0, UTIME_OMIT];
+    if let Some(time) = accessed {
+        times[0] = time.unix_seconds();
+        times[1] = time.subsec_nanos() as i64;
+    }
+    if let Some(time) = modified {
+        times[2] = time.unix_seconds();
+        times[3] = time.subsec_nanos() as i64;
+    }
+    if unchecked { utimensat(AT_FDCWD, name.as_str().ptr(), times.as_mut_slice().ptr(), 0) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(())
+}
+
+/// Set when the file was last changed.
+pub fn set_modified<P: AsPath>(path: P, time: SystemTime) -> Result<(), Error> {
+    set_times(path.as_path(), None, Some(time))
+}
+
+// Names of files.
+
+/// Remove the file at `path`, or the link itself when it is a link. A program that has the
+/// file open can go on using it until it closes it. A directory is an error: remove one
+/// with `remove_dir` or `remove_dir_all`.
+#[cfg(family = "unix")]
+pub fn remove_file<P: AsPath>(path: P) -> Result<(), Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    if unchecked { unlink(name.as_str().ptr()) } != 0 {
+        return Err(Error::last(path));
+    }
+    Ok(())
+}
+
+/// Give a file or directory another name. A file at `to` is replaced in one step, when both
+/// are on the same file system.
+#[cfg(family = "unix")]
+pub fn rename<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<(), Error> {
+    let from = from.as_path().as_str();
+    let to = to.as_path().as_str();
+    let source = c_path(from)?;
+    let destination = c_path(to)?;
+    if unchecked { rename_path(source.as_str().ptr(), destination.as_str().ptr()) } != 0 {
+        return Err(Error::last(format("renaming {} to {}", from, to).as_str()));
+    }
+    Ok(())
+}
+
+/// Copy the contents of the file `from` to `to`, replacing what is there, and give `to`
+/// the permissions of `from`. The result is the number of bytes copied.
+pub fn copy<P: AsPath, Q: AsPath>(from: P, to: Q) -> Result<u64, Error> {
+    let mut source = File::open(from.as_path())?;
+    let found = source.metadata()?;
+    if found.is_dir() {
+        return Err(Error::new(ErrorKind::IsADirectory, source.path()));
+    }
+    let mut destination = OpenOptions::new().write(true).create(true).truncate(true).mode(found.mode & 4095).open(to.as_path())?;
+    let copied = io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(found.permissions())?;
+    destination.close()?;
+    Ok(copied)
+}
+
+/// Give the file `existing` a second name, `new`: both are then the same file.
+#[cfg(family = "unix")]
+pub fn hard_link<P: AsPath, Q: AsPath>(existing: P, new: Q) -> Result<(), Error> {
+    let existing = existing.as_path().as_str();
+    let new = new.as_path().as_str();
+    let source = c_path(existing)?;
+    let destination = c_path(new)?;
+    if unchecked { link_path(source.as_str().ptr(), destination.as_str().ptr()) } != 0 {
+        return Err(Error::last(new));
+    }
+    Ok(())
+}
+
+/// Make `link` a symbolic link to `target`. A relative `target` is taken from the
+/// directory the link is in, not from the current one.
+#[cfg(family = "unix")]
+pub fn symlink<P: AsPath, Q: AsPath>(target: P, link: Q) -> Result<(), Error> {
+    let target = target.as_path().as_str();
+    let link = link.as_path().as_str();
+    let pointed = c_path(target)?;
+    let name = c_path(link)?;
+    if unchecked { symlink_path(pointed.as_str().ptr(), name.as_str().ptr()) } != 0 {
+        return Err(Error::last(link));
+    }
+    Ok(())
+}
+
+/// Where the symbolic link at `path` points, as it was written.
+#[cfg(family = "unix")]
+pub fn read_link<P: AsPath>(path: P) -> Result<PathBuf, Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    let mut capacity: usize = 256;
+    loop {
+        let mut buffer: Vec<u8> = Vec::with_capacity(capacity);
+        let mut i = 0;
+        while i < capacity {
+            buffer.push(0);
+            i += 1;
+        }
+        let count = unchecked { readlink(name.as_str().ptr(), buffer.as_mut_slice().ptr(), capacity) };
+        if count < 0 {
+            return Err(Error::last(path));
+        }
+        if (count as usize) < capacity {
+            return match String::from_utf8(buffer.as_slice()[0..count as usize]) {
+                Ok(text) => Ok(PathBuf::from_string(text)),
+                Err(e) => Err(Error::new(ErrorKind::InvalidData, format("{}: a link that is not UTF-8 at byte {}", path, e.offset).as_str())),
+            };
+        }
+        capacity *= 2;
+    }
+}
+
+/// The absolute path of `path` with every link followed and every `.` and `..` worked
+/// out. The path has to exist.
+#[cfg(family = "unix")]
+pub fn canonicalize<P: AsPath>(path: P) -> Result<PathBuf, Error> {
+    let path = path.as_path().as_str();
+    let name = c_path(path)?;
+    let resolved = unchecked { realpath(name.as_str().ptr(), null::<u8>()) };
+    if resolved.is_null() {
+        return Err(Error::last(path));
+    }
+    let bytes = unchecked { c_bytes(resolved) };
+    let text = String::from_utf8(bytes);
+    unchecked {
+        free(resolved);
+    }
+    match text {
+        Ok(text) => Ok(PathBuf::from_string(text)),
+        Err(e) => Err(Error::new(ErrorKind::InvalidData, format("{}: a path that is not UTF-8 at byte {}", path, e.offset).as_str())),
+    }
+}

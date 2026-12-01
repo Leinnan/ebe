@@ -1,0 +1,227 @@
+// Pick a line from a list by typing part of it, in the manner of fzf:
+//
+//     ls | ebe run
+//     git branch | ebe run | xargs git checkout
+//
+// The list comes from standard input and the chosen line goes to standard output, so the
+// picker draws on the terminal itself (`/dev/tty`), in raw mode on a screen of its own.
+// Type to narrow the list, Up/Down (or Ctrl-P/Ctrl-N) to move, Enter to choose, Esc or
+// Ctrl-C to give up. Resizing the window redraws it.
+
+use core::fs::{File, OpenOptions};
+use core::io;
+use core::io::{AsFd, Write};
+use core::process::ExitCode;
+use core::signal::{Signal, Signals};
+use core::term;
+use core::term::{Color, Key, Keys, RawMode, Style};
+use core::time::Duration;
+
+struct Picker {
+    items: Vec<String>,
+    query: String,
+    /// Indices of the items that match the query, best first.
+    matches: Vec<usize>,
+    selected: usize,
+}
+
+impl Picker {
+    fn new(items: Vec<String>) -> Picker {
+        let mut picker = Picker { items, query: String::new(), matches: Vec::new(), selected: 0 };
+        picker.filter();
+        picker
+    }
+
+    fn filter(&mut self) {
+        let mut scored: Vec<(i64, usize)> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if let Some(score) = fuzzy_score(self.items[i].as_str(), self.query.as_str()) {
+                scored.push((score, i));
+            }
+            i += 1;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.matches.clear();
+        for (_, index) in &scored {
+            self.matches.push(*index);
+        }
+        self.selected = 0;
+    }
+
+    fn handle(&mut self, key: Key) -> Option<Result<str, ()>> {
+        match key {
+            Key::Enter => {
+                if self.matches.is_empty() {
+                    return Some(Err(()));
+                }
+                return Some(Ok(self.items[self.matches[self.selected]].as_str()));
+            }
+            Key::Esc | Key::Ctrl('c') | Key::Ctrl('g') => return Some(Err(())),
+            Key::Up | Key::Ctrl('p') => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                }
+            }
+            Key::Down | Key::Ctrl('n') => {
+                if self.selected + 1 < self.matches.len() {
+                    self.selected += 1;
+                }
+            }
+            Key::Backspace => {
+                if let Some(last) = self.query.chars().last() {
+                    let len = self.query.len() - format("{}", last).len();
+                    self.query.truncate(len);
+                    self.filter();
+                }
+            }
+            Key::Ctrl('u') => {
+                self.query.clear();
+                self.filter();
+            }
+            Key::Char(c) => {
+                self.query.push_char(c);
+                self.filter();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The whole screen, as one piece of text to write.
+    fn draw(&self) -> String {
+        let size = match term::size_of_fd(0) {
+            Some(size) => size,
+            None => term::Size { cols: 80, rows: 24 },
+        };
+        let width = size.cols as usize;
+        let rows = if size.rows > 2 { size.rows as usize - 2 } else { 1 };
+        let mut out = String::new();
+        out.push_str(term::move_to(0, 0).as_str());
+        out.push_str(term::CLEAR_SCREEN);
+        let prompt = Style::new().bold().fg(Color::Cyan);
+        out.push_str(format("{}{} {}\r\n", prompt.prefix(), ">", term::RESET).as_str());
+        out.push_str(format("{}/{}\r\n", self.matches.len(), self.items.len()).as_str());
+        // keep the selected line in view
+        let first = if self.selected >= rows { self.selected + 1 - rows } else { 0 };
+        let mut row = 0;
+        while row < rows && first + row < self.matches.len() {
+            let index = first + row;
+            let text = clip(self.items[self.matches[index]].as_str(), width - 2);
+            if index == self.selected {
+                let chosen = Style::new().reverse();
+                out.push_str(format("{}> {}{}\r\n", chosen.prefix(), term::pad(text.as_str(), width - 2), term::RESET).as_str());
+            } else {
+                out.push_str(format("  {}\r\n", text).as_str());
+            }
+            row += 1;
+        }
+        // the cursor goes back to the end of the query
+        out.push_str(term::move_to(0, 2).as_str());
+        out.push_str(self.query.as_str());
+        out
+    }
+}
+
+/// Whether every character of `query` appears in `text` in order, ignoring case, and how
+/// well: runs of adjacent characters and an early start score higher.
+fn fuzzy_score(text: str, query: str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let haystack = text.to_lower().chars().collect::<Vec<_>>();
+    let needle = query.to_lower().chars().collect::<Vec<_>>();
+    let mut score: i64 = 0;
+    let mut at = 0;
+    let mut previous: Option<usize> = None;
+    for c in &needle {
+        let mut found = false;
+        while at < haystack.len() {
+            if haystack[at] == *c {
+                found = true;
+                score += 1;
+                if let Some(p) = previous {
+                    if p + 1 == at {
+                        score += 5;
+                    }
+                } else {
+                    score -= at as i64 / 4;
+                }
+                previous = Some(at);
+                at += 1;
+                break;
+            }
+            at += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(score)
+}
+
+/// `text` cut to `width` columns.
+fn clip(text: str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = term::char_width(c);
+        if used + w > width {
+            break;
+        }
+        out.push_char(c);
+        used += w;
+    }
+    out
+}
+
+fn run(items: Vec<String>) -> Result<Option<String>, io::Error> {
+    let mut tty: File = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let _raw = RawMode::enable_fd(tty.fd())?;
+    let mut keys = Keys::from_fd(tty.fd());
+    let mut resized = Signals::new([Signal::Winch].as_slice())?;
+    let mut picker = Picker::new(items);
+    tty.write_str(term::ENTER_ALT_SCREEN)?;
+    let mut result: Option<String> = None;
+    loop {
+        tty.write_str(picker.draw().as_str())?;
+        // look at the window's size now and then while waiting for a key
+        let mut pressed: Option<Key> = None;
+        while pressed.is_none() {
+            if resized.try_next().is_some() {
+                tty.write_str(picker.draw().as_str())?;
+            }
+            pressed = keys.next_timeout(Duration::from_millis(100))?;
+        }
+        match picker.handle(pressed.unwrap()) {
+            Some(Ok(chosen)) => {
+                result = Some(String::from(chosen));
+                break;
+            }
+            Some(Err(_)) => break,
+            None => {}
+        }
+    }
+    tty.write_str(term::LEAVE_ALT_SCREEN)?;
+    Ok(result)
+}
+
+fn main() -> Result<ExitCode, io::Error> {
+    if term::stdin_is_terminal() {
+        eprintln("usage: some-command | pick");
+        return Ok(ExitCode::new(2));
+    }
+    let mut items: Vec<String> = Vec::new();
+    while let Some(line) = io::read_line()? {
+        if !line.is_empty() {
+            items.push(line);
+        }
+    }
+    match run(items)? {
+        Some(chosen) => {
+            println("{}", chosen);
+            Ok(ExitCode::success())
+        }
+        None => Ok(ExitCode::new(130)),
+    }
+}

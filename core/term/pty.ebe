@@ -1,0 +1,145 @@
+//! Pseudo-terminals: a terminal made by a program, to run another program on as if a person
+//! sat at it. Unix only for now: [Pty::open] fails with `ErrorKind::Unsupported` on
+//! Windows.
+
+use core::fs::{File, OpenOptions};
+use core::io::{AsFd, Error, ErrorKind, Read, Write};
+use core::os::{Fd, c_bytes};
+use core::sync::Mutex;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn posix_openpt(flags: i32) -> i32;
+    fn grantpt(fd: i32) -> i32;
+    fn unlockpt(fd: i32) -> i32;
+    fn ptsname(fd: i32) -> *u8;
+}
+
+const O_RDWR: i32 = 2;
+#[cfg(os = "macos")]
+const O_NOCTTY: i32 = 131072;
+#[cfg(os = "linux")]
+const O_NOCTTY: i32 = 256;
+
+/// `ptsname` keeps its answer in one place for the whole program.
+static NAMING: Mutex<i32> = Mutex::new(0);
+
+/// A pseudo-terminal: the program holds one side and reads what is shown on the terminal and
+/// writes what is typed, while a program started with `open_terminal()` as its streams sees
+/// a terminal, with raw mode, a size and all.
+///
+/// ```
+/// let mut pty = Pty::open()?;
+/// pty.set_size(Size { cols: 100, rows: 30 })?;
+/// let tty = pty.open_terminal()?;
+/// let mut child = Command::new("vi").stdin(Stdio::File(tty.try_clone()?))
+///     .stdout(Stdio::File(tty.try_clone()?)).stderr(Stdio::File(tty)).spawn()?;
+/// pty.write_str(":q\r")?;
+/// ```
+pub struct Pty {
+    fd: Fd,
+    name: String,
+    /// The terminal side, held open until `open_terminal` hands it out: macOS forgets the
+    /// size and settings of a terminal that no one has open.
+    terminal: Option<File>,
+}
+
+impl Pty {
+    /// A new pseudo-terminal, with its terminal side open and held until `open_terminal`.
+    /// Its size starts as the system's default; set it with `set_size`.
+    #[cfg(family = "unix")]
+    pub fn open() -> Result<Pty, Error> {
+        let raw = unchecked { posix_openpt(O_RDWR | O_NOCTTY) };
+        if raw < 0 {
+            return Err(Error::last("pseudo-terminal"));
+        }
+        let fd = Fd::from_raw(raw);
+        if let Err(code) = fd.set_cloexec(true) {
+            return Err(Error::from_code(code, "pseudo-terminal"));
+        }
+        if unchecked { grantpt(raw) } != 0 || unchecked { unlockpt(raw) } != 0 {
+            return Err(Error::last("pseudo-terminal"));
+        }
+        let name = {
+            let _held = NAMING.lock();
+            let text = unchecked { ptsname(raw) };
+            if text.is_null() {
+                return Err(Error::last("pseudo-terminal"));
+            }
+            unchecked { String::from_utf8_lossy(c_bytes(text)) }
+        };
+        let terminal = OpenOptions::new().read(true).write(true).open(name.as_str())?;
+        Ok(Pty { fd, name, terminal: Some(terminal) })
+    }
+
+    /// The path of the terminal side, such as `/dev/ttys004` or `/dev/pts/3`.
+    pub fn name(&self) -> str {
+        self.name.as_str()
+    }
+
+    /// The terminal side, to give to a program as its standard streams: the one the `Pty`
+    /// holds the first time, a new one after that. Drop every copy in this program once
+    /// the program on the terminal has its own, or reading never comes to an end.
+    pub fn open_terminal(&mut self) -> Result<File, Error> {
+        match self.terminal.take() {
+            Some(terminal) => Ok(terminal),
+            None => OpenOptions::new().read(true).write(true).open(self.name.as_str()),
+        }
+    }
+
+    /// Tell the terminal it is `size` big, as resizing a window would. Set it before
+    /// `open_terminal`, or while a program has the terminal open: a terminal that no one
+    /// has open forgets its size.
+    #[cfg(family = "unix")]
+    pub fn set_size(&self, size: Size) -> Result<(), Error> {
+        let mut window: [u16; 4] = [size.rows, size.cols, 0, 0];
+        let done = match &self.terminal {
+            Some(terminal) => unchecked { ioctl(terminal.fd(), TIOCSWINSZ, window.as_mut_slice().ptr()) },
+            None => {
+                let terminal = OpenOptions::new().read(true).write(true).open(self.name.as_str())?;
+                unchecked { ioctl(terminal.fd(), TIOCSWINSZ, window.as_mut_slice().ptr()) }
+            }
+        };
+        if done != 0 {
+            return Err(Error::last(self.name.as_str()));
+        }
+        Ok(())
+    }
+}
+
+impl Read for Pty {
+    /// What the program on the terminal shows. Once every program has closed the terminal
+    /// side and everything shown was read, the result is the end, 0.
+    fn read(&mut self, buffer: [mut u8]) -> Result<usize, Error> {
+        match self.fd.read(buffer) {
+            Ok(count) => Ok(count),
+            Err(code) => {
+                // Linux says EIO when the other side is closed
+                if code == core::os::EIO {
+                    return Ok(0);
+                }
+                Err(Error::from_code(code, self.name.as_str()))
+            }
+        }
+    }
+}
+
+impl Write for Pty {
+    /// Type on the terminal.
+    fn write(&mut self, bytes: [u8]) -> Result<usize, Error> {
+        match self.fd.write(bytes) {
+            Ok(count) => Ok(count),
+            Err(code) => Err(Error::from_code(code, self.name.as_str())),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl AsFd for Pty {
+    fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+}

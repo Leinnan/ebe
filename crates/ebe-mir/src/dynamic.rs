@@ -1,0 +1,107 @@
+//! Trait objects: the table of methods a `dyn` value carries, and calls through it.
+//!
+//! A pointer to a `dyn` value is two words, laid out like a `[T]`: the address of the value
+//! and, where a view has its length, the address of the table for the value's type. The
+//! table is an array of addresses: the code that drops a value of the type (null when
+//! nothing has to be done), the code that prints one, then one entry per method that can be
+//! called on the `dyn` value, those of the supertraits first.
+
+use ebe_sema::scope::{Env, LangTrait};
+use ebe_sema::traits::{self, Method};
+use ebe_sema::ty::{DefId, DynTy, Ty};
+
+use crate::mir::*;
+use crate::mono::{Instance, needs_drop};
+
+/// Entries of the table before the methods: drop and print.
+pub const DROP_SLOT: usize = 0;
+pub const FMT_SLOT: usize = 1;
+const FIXED_SLOTS: usize = 2;
+
+fn copy(local: LocalIdx) -> Operand {
+    Operand::Copy(Place::local(local))
+}
+
+/// The entry of the table that holds the method `decl`, called for the `dyn` type with
+/// the type arguments `targs` (the `dyn` type first).
+pub fn slot(env: &Env, d: &DynTy, decl: DefId, targs: &[Ty]) -> Option<usize> {
+    let sig = env.fn_sig(decl)?;
+    let n = (sig.impl_arity as usize).min(targs.len());
+    traits::object_methods(env, d)
+        .iter()
+        .position(|(m, tr)| *m == decl && tr.args[..] == targs[1.min(n)..n])
+        .map(|i| i + FIXED_SLOTS)
+}
+
+/// The type a method of a `dyn` value is called through: the address of the value, then
+/// the method's own parameters.
+pub fn method_ty(env: &Env, decl: DefId, targs: &[Ty]) -> Option<Ty> {
+    let sig = env.fn_sig(decl)?;
+    let at = |ty: &Ty| traits::normalize(env, &[], None, &ty.subst(targs));
+    let mut params = vec![Ty::ptr(Ty::U8)];
+    params.extend(sig.params.iter().skip(1).map(|p| at(&p.1)));
+    Some(Ty::FnPtr(params, Box::new(at(&sig.ret))))
+}
+
+/// What a call through the table needs: the address of the code, taken from entry `slot`,
+/// and the address of the value. `receiver` is the pointer to the `dyn` value; `emit` adds
+/// an assignment to a new local of the given type and returns the local.
+pub fn callee(
+    receiver: &Operand,
+    slot: usize,
+    fn_ty: Ty,
+    emit: &mut dyn FnMut(Ty, Rvalue) -> LocalIdx,
+) -> Option<(Operand, Operand)> {
+    let (Operand::Copy(place) | Operand::Move(place)) = receiver else { return None };
+    let byte_ptr = Ty::ptr(Ty::U8);
+    let entries_ty = Ty::ptr(byte_ptr.clone());
+    let data = emit(byte_ptr.clone(), Rvalue::DataPtr(receiver.clone()));
+    let table = emit(Ty::USIZE, Rvalue::Len(place.clone()));
+    let entries = emit(entries_ty.clone(), Rvalue::Cast(copy(table), Ty::USIZE, entries_ty.clone()));
+    let offset = Operand::Const(Const::Int(slot as i128, Ty::USIZE));
+    let entry = emit(entries_ty, Rvalue::PtrOffset { ptr: copy(entries), offset, elem: byte_ptr.clone() });
+    let code = emit(byte_ptr.clone(), Rvalue::Use(Operand::Copy(Place::local(entry).with(Proj::Deref))));
+    let function = emit(fn_ty.clone(), Rvalue::Cast(copy(code), byte_ptr, fn_ty));
+    Some((copy(function), copy(data)))
+}
+
+/// The table of the methods `concrete` has as a `dyn_ty`.
+pub fn vtable(concrete: &Ty, dyn_ty: &Ty, env: &Env) -> Result<Static, String> {
+    let Ty::Dyn(d) = dyn_ty else {
+        return Err("internal error: a method table for a type that is not a `dyn` type".into());
+    };
+    let glue = |kind: Glue| ConstValue::FnAddr(Instance::Glue(kind, concrete.clone()));
+    let mut entries = vec![
+        if needs_drop(concrete, env) { glue(Glue::Drop) } else { ConstValue::Null },
+        glue(Glue::Fmt),
+    ];
+    for (decl, tr) in traits::object_methods(env, d) {
+        let Some(sig) = env.fn_sig(decl) else { continue };
+        let mut targs = vec![concrete.clone()];
+        targs.extend(tr.args.iter().cloned());
+        let entry = match traits::select_method(env, &[], None, sig, &targs) {
+            Method::Found(method, method_targs) => ConstValue::FnAddr(Instance::Fn(method, method_targs)),
+            Method::Derived(lang) => match lang {
+                LangTrait::Eq => glue(Glue::Eq),
+                LangTrait::Ord => glue(Glue::Cmp),
+                LangTrait::Hash => glue(Glue::Hash),
+                LangTrait::Fmt => glue(Glue::Fmt),
+                LangTrait::Clone => glue(Glue::Clone),
+                _ => ConstValue::Null,
+            },
+            Method::Later | Method::Dynamic | Method::Missing => {
+                return Err(format!(
+                    "internal error: `{}` has no method `{}` to put in its table",
+                    env.display(concrete, &[]),
+                    sig.name
+                ));
+            }
+        };
+        entries.push(entry);
+    }
+    Ok(Static {
+        symbol: Instance::Vtable(concrete.clone(), dyn_ty.clone()).symbol(env),
+        ty: Ty::Array(Box::new(Ty::ptr(Ty::U8)), entries.len() as u64),
+        value: ConstValue::Slice(entries),
+    })
+}

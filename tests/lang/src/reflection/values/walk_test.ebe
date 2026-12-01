@@ -1,0 +1,106 @@
+//! What the tests of this package share: two described types, and a function that walks any
+//! value through its description, as a serializer does.
+
+use core::reflect;
+use core::reflect::{Kind, Ref};
+
+#[reflect]
+struct Inner {
+    a: u8,
+    b: i64,
+}
+
+#[reflect]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { w: f32, h: f32 },
+}
+
+fn walk(value: Ref, out: &mut String) {
+    match value.kind() {
+        Kind::Bool => format_into(out, "{}", value.as_bool().unwrap()),
+        Kind::Int => format_into(out, "{}", value.as_i64().unwrap()),
+        Kind::Uint => format_into(out, "{}u", value.as_u64().unwrap()),
+        Kind::Float => format_into(out, "{:.2}", value.as_f64().unwrap()),
+        Kind::Char => format_into(out, "'{}'", value.as_char().unwrap()),
+        Kind::Str | Kind::String => format_into(out, "\"{}\"", value.as_str().unwrap()),
+        Kind::Unit => out.push_str("()"),
+        Kind::Struct | Kind::Tuple => {
+            out.push_str(value.info().name);
+            walk_fields(value, out);
+        }
+        Kind::Enum => {
+            out.push_str(value.variant().unwrap().name);
+            walk_fields(value, out);
+        }
+        Kind::Option => match value.some() {
+            Some(inner) => walk(inner, out),
+            None => out.push_str("null"),
+        },
+        Kind::List | Kind::Array | Kind::Slice => {
+            out.push_str("[");
+            let mut i = 0;
+            while i < value.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                walk(value.at(i), out);
+                i += 1;
+            }
+            out.push_str("]");
+        }
+        Kind::Map => {
+            // a map has no order of its own
+            let mut parts: Vec<String> = Vec::new();
+            for entry in value.entries() {
+                let mut part = String::new();
+                walk(entry.key, &mut part);
+                part.push_str(": ");
+                walk(entry.value, &mut part);
+                parts.push(part);
+            }
+            parts.sort();
+            out.push_str("<");
+            let mut i = 0;
+            while i < parts.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(parts[i].as_str());
+                i += 1;
+            }
+            out.push_str(">");
+        }
+        Kind::Ref => {
+            out.push_str("&");
+            walk(value.deref(), out);
+        }
+        Kind::Pointer => out.push_str(if value.as_address().unwrap() == 0 { "null-pointer" } else { "pointer" }),
+        Kind::Opaque => format_into(out, "<{}>", value.info().name),
+    }
+}
+
+fn walk_fields(value: Ref, out: &mut String) {
+    let fields = value.fields();
+    if fields.len() == 0 {
+        return;
+    }
+    out.push_str("{");
+    let mut i = 0;
+    while i < fields.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        format_into(out, "{}=", fields[i].name);
+        walk(value.field_at(i), out);
+        i += 1;
+    }
+    out.push_str("}");
+}
+
+fn show<T>(value: &T) -> String {
+    let mut out = String::new();
+    walk(reflect::of(value), &mut out);
+    out
+}

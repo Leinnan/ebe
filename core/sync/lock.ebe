@@ -1,0 +1,536 @@
+//! Locks: one thread at a time with a [Mutex], many readers or one writer with an
+//! [RwLock], waiting for a change with a [Condvar], and something done just once with
+//! [Once].
+
+// The locks are those of the operating system. Each lives in a block of its own on the
+// heap, together with the value it guards, since a lock of the system must stay where it
+// was made while the `Mutex` that owns it is moved about like any value.
+
+use core::{alloc, dealloc};
+use core::time;
+use core::time::Duration;
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn pthread_mutex_init(lock: *u8, attr: *u8) -> i32;
+    fn pthread_mutex_destroy(lock: *u8) -> i32;
+    fn pthread_mutex_lock(lock: *u8) -> i32;
+    fn pthread_mutex_trylock(lock: *u8) -> i32;
+    fn pthread_mutex_unlock(lock: *u8) -> i32;
+    fn pthread_cond_init(cond: *u8, attr: *u8) -> i32;
+    fn pthread_cond_destroy(cond: *u8) -> i32;
+    fn pthread_cond_wait(cond: *u8, lock: *u8) -> i32;
+    fn pthread_cond_timedwait(cond: *u8, lock: *u8, until: *Deadline) -> i32;
+    fn pthread_cond_signal(cond: *u8) -> i32;
+    fn pthread_cond_broadcast(cond: *u8) -> i32;
+    fn pthread_rwlock_init(lock: *u8, attr: *u8) -> i32;
+    fn pthread_rwlock_destroy(lock: *u8) -> i32;
+    fn pthread_rwlock_rdlock(lock: *u8) -> i32;
+    fn pthread_rwlock_wrlock(lock: *u8) -> i32;
+    fn pthread_rwlock_unlock(lock: *u8) -> i32;
+    fn sched_yield() -> i32;
+}
+
+// Windows' slim reader/writer locks and condition variables, behind the names of the POSIX
+// calls the rest of this file makes. Each is one word that starts as zero and needs no
+// destroying. A read/write lock keeps a second word: whether a writer holds it, for
+// `pthread_rwlock_unlock`, which does not say which kind of hold it ends.
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn AcquireSRWLockExclusive(lock: *u8);
+    fn TryAcquireSRWLockExclusive(lock: *u8) -> u8;
+    fn ReleaseSRWLockExclusive(lock: *u8);
+    fn AcquireSRWLockShared(lock: *u8);
+    fn ReleaseSRWLockShared(lock: *u8);
+    fn SleepConditionVariableSRW(cond: *u8, lock: *u8, milliseconds: u32, flags: u32) -> i32;
+    fn WakeConditionVariable(cond: *u8);
+    fn WakeAllConditionVariable(cond: *u8);
+    fn SwitchToThread() -> i32;
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_mutex_init(lock: *u8, attr: *u8) -> i32 {
+    (lock as *usize).write(0);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_mutex_destroy(lock: *u8) -> i32 {
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_mutex_lock(lock: *u8) -> i32 {
+    AcquireSRWLockExclusive(lock);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_mutex_trylock(lock: *u8) -> i32 {
+    // EBUSY when another thread holds it
+    if TryAcquireSRWLockExclusive(lock) != 0 { 0 } else { 16 }
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_mutex_unlock(lock: *u8) -> i32 {
+    ReleaseSRWLockExclusive(lock);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_init(cond: *u8, attr: *u8) -> i32 {
+    (cond as *usize).write(0);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_destroy(cond: *u8) -> i32 {
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_wait(cond: *u8, lock: *u8) -> i32 {
+    // INFINITE
+    SleepConditionVariableSRW(cond, lock, 0xFFFFFFFF, 0);
+    0
+}
+
+/// Windows waits for a length of time, not until a time: what is left until `until`, in
+/// whole milliseconds rounded up.
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_timedwait(cond: *u8, lock: *u8, until: *Deadline) -> i32 {
+    let at = (*until).seconds * 1000000000 + (*until).nanos;
+    let left = at - time::unix_nanos();
+    let millis = if left <= 0 { 0 } else { (left + 999999) / 1000000 };
+    let millis = if millis > 0xFFFFFFF0 { 0xFFFFFFF0 } else { millis };
+    // ETIMEDOUT when the time ran out
+    if SleepConditionVariableSRW(cond, lock, millis as u32, 0) != 0 { 0 } else { 110 }
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_signal(cond: *u8) -> i32 {
+    WakeConditionVariable(cond);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_cond_broadcast(cond: *u8) -> i32 {
+    WakeAllConditionVariable(cond);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_rwlock_init(lock: *u8, attr: *u8) -> i32 {
+    (lock as *usize).write(0);
+    (lock as *usize).add(1).write(0);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_rwlock_destroy(lock: *u8) -> i32 {
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_rwlock_rdlock(lock: *u8) -> i32 {
+    AcquireSRWLockShared(lock);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_rwlock_wrlock(lock: *u8) -> i32 {
+    AcquireSRWLockExclusive(lock);
+    // only the writer that holds the lock touches this word, until it lets go
+    (lock as *usize).add(1).write(1);
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn pthread_rwlock_unlock(lock: *u8) -> i32 {
+    let writer = (lock as *usize).add(1);
+    if writer.read() == 1 {
+        writer.write(0);
+        ReleaseSRWLockExclusive(lock);
+    } else {
+        ReleaseSRWLockShared(lock);
+    }
+    0
+}
+
+#[cfg(os = "windows")]
+unchecked fn sched_yield() -> i32 {
+    SwitchToThread();
+    0
+}
+
+/// A point in time as the system's wall clock tells it, which is the clock a wait with a
+/// limit is measured by.
+#[copy]
+struct Deadline {
+    seconds: i64,
+    nanos: i64,
+}
+
+// Room for the system's own types, which are 64, 48 and 200 bytes at most on the systems
+// Ebe runs on. Whole words, so that they are aligned as the system wants them.
+const MUTEX_WORDS: usize = 8;
+const CONDVAR_WORDS: usize = 8;
+const RWLOCK_WORDS: usize = 32;
+
+/// What a `Mutex` owns on the heap.
+struct Guarded<T> {
+    lock: [u64; 8],
+    value: T,
+}
+
+/// A value that one thread at a time can use: `lock` waits until no other thread holds
+/// the lock, and gives a guard through which the value is read and changed. The lock is
+/// released when the guard is dropped.
+///
+/// A `Mutex` is `Sync` when what it holds is `Send`: threads share one through a `&` or an
+/// `Arc`, and it hands the value from thread to thread.
+///
+/// ```
+/// let total: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// {
+///     let mut list = total.lock();
+///     list.push(1);
+/// }                                   // released here
+/// ```
+pub struct Mutex<T> {
+    inner: *Guarded<T>,
+}
+
+impl<T> Mutex<T> {
+    /// A lock around `value`, which it owns from now on, held by no thread.
+    pub fn new(value: T) -> Mutex<T> {
+        unchecked {
+            let inner = alloc::<Guarded<T>>(1);
+            inner.write(Guarded { lock: [0; 8], value });
+            pthread_mutex_init(inner as *u8, null());
+            Mutex { inner }
+        }
+    }
+
+    /// Wait for the lock and take it. The value is reached through the guard, and the
+    /// lock is released when the guard is dropped.
+    ///
+    /// A thread that takes a lock it already holds waits for itself, forever.
+    pub fn lock(&self) -> MutexGuard<T> {
+        unchecked {
+            pthread_mutex_lock(self.inner as *u8);
+        }
+        MutexGuard { inner: self.inner }
+    }
+
+    /// Take the lock if no thread holds it; `None` when one does.
+    pub fn try_lock(&self) -> Option<MutexGuard<T>> {
+        let taken = unchecked { pthread_mutex_trylock(self.inner as *u8) == 0 };
+        if taken { Some(MutexGuard { inner: self.inner }) } else { None }
+    }
+
+    /// Take the lock, call `f` with the value, and release the lock again.
+    pub fn with<R>(&self, f: |&mut T| -> R) -> R {
+        let mut guard = self.lock();
+        f(&mut *guard)
+    }
+
+    /// The value, once nothing else can reach the mutex.
+    pub fn into_inner(self) -> T {
+        unchecked {
+            let inner = self.inner;
+            forget(self);
+            pthread_mutex_destroy(inner as *u8);
+            let Guarded { lock: _, value } = inner.read();
+            dealloc(inner);
+            value
+        }
+    }
+}
+
+impl<T> Drop for Mutex<T> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_mutex_destroy(self.inner as *u8);
+            drop_in_place(self.inner);
+            dealloc(self.inner);
+        }
+    }
+}
+
+unchecked impl<T: Send> Send for Mutex<T> {}
+
+unchecked impl<T: Send> Sync for Mutex<T> {}
+
+/// The right to use what a `Mutex` holds, which is what `*guard` is. Dropping the guard
+/// releases the lock.
+///
+/// The guard stays with the thread that took the lock: it is not `Send`. Like every
+/// reference in Ebe, a reference taken out of a guard is yours to stop using before the
+/// guard is dropped.
+pub struct MutexGuard<T> {
+    inner: *Guarded<T>,
+}
+
+impl<T> Deref for MutexGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unchecked { &(*self.inner).value }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unchecked { &mut (*self.inner).value }
+    }
+}
+
+impl<T> Drop for MutexGuard<T> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_mutex_unlock(self.inner as *u8);
+        }
+    }
+}
+
+impl<T> Fmt for MutexGuard<T> {
+    fn fmt(&self, out: &mut String) {
+        unchecked {
+            fmt_into(&(*self.inner).value, out);
+        }
+    }
+}
+
+/// A way for threads to wait until another thread says that something has changed.
+///
+/// A thread waits with the guard of the `Mutex` that guards what it waits for: `wait`
+/// releases that lock while the thread sleeps and holds it again when it returns. A wait
+/// can end without anyone having said anything, so it stands in a loop that looks at what
+/// is waited for:
+///
+/// ```
+/// let mut queue = jobs.lock();
+/// while queue.is_empty() {
+///     arrived.wait(&mut queue);
+/// }
+/// ```
+pub struct Condvar {
+    inner: *u8,
+}
+
+impl Condvar {
+    /// A condition variable that no thread waits on yet.
+    pub fn new() -> Condvar {
+        unchecked {
+            let inner = alloc::<u64>(CONDVAR_WORDS) as *u8;
+            pthread_cond_init(inner, null());
+            Condvar { inner }
+        }
+    }
+
+    /// Release the lock behind `guard`, sleep until another thread notifies, and take the
+    /// lock again.
+    pub fn wait<T>(&self, guard: &mut MutexGuard<T>) {
+        unchecked {
+            pthread_cond_wait(self.inner, guard.inner as *u8);
+        }
+    }
+
+    /// `wait`, for `limit` at most. `false` when the time ran out before anyone notified.
+    pub fn wait_timeout<T>(&self, guard: &mut MutexGuard<T>, limit: Duration) -> bool {
+        // the system measures the wait by the wall clock; a limit of centuries is "none"
+        let capped = if limit.as_secs() > 3153600000 { Duration::from_secs(3153600000) } else { limit };
+        let at = time::unix_nanos() as u64 + capped.as_nanos();
+        let mut until = Deadline {
+            seconds: (at / 1000000000) as i64,
+            nanos: (at % 1000000000) as i64,
+        };
+        unchecked {
+            pthread_cond_timedwait(self.inner, guard.inner as *u8, &mut until as *Deadline) == 0
+        }
+    }
+
+    /// Wake one thread that waits, if any does.
+    pub fn notify_one(&self) {
+        unchecked {
+            pthread_cond_signal(self.inner);
+        }
+    }
+
+    /// Wake every thread that waits.
+    pub fn notify_all(&self) {
+        unchecked {
+            pthread_cond_broadcast(self.inner);
+        }
+    }
+}
+
+impl Drop for Condvar {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_cond_destroy(self.inner);
+            dealloc(self.inner);
+        }
+    }
+}
+
+unchecked impl Send for Condvar {}
+
+unchecked impl Sync for Condvar {}
+
+/// What an `RwLock` owns on the heap.
+struct Shared<T> {
+    lock: [u64; 32],
+    value: T,
+}
+
+/// A value that any number of threads can read at once, or one thread can change:
+/// `read` waits while a thread writes, `write` waits while any thread reads or writes.
+/// Worth its cost over a `Mutex` when the value is read much more than it is changed.
+pub struct RwLock<T> {
+    inner: *Shared<T>,
+}
+
+impl<T> RwLock<T> {
+    /// A read/write lock around `value`, which it owns from now on, held by no thread.
+    pub fn new(value: T) -> RwLock<T> {
+        unchecked {
+            let inner = alloc::<Shared<T>>(1);
+            inner.write(Shared { lock: [0; 32], value });
+            pthread_rwlock_init(inner as *u8, null());
+            RwLock { inner }
+        }
+    }
+
+    /// Wait until no thread writes, and read. Other threads can read at the same time.
+    pub fn read(&self) -> ReadGuard<T> {
+        unchecked {
+            pthread_rwlock_rdlock(self.inner as *u8);
+        }
+        ReadGuard { inner: self.inner }
+    }
+
+    /// Wait until no other thread reads or writes, and take the value to change it.
+    pub fn write(&self) -> WriteGuard<T> {
+        unchecked {
+            pthread_rwlock_wrlock(self.inner as *u8);
+        }
+        WriteGuard { inner: self.inner }
+    }
+
+    /// The value, once nothing else can reach the lock.
+    pub fn into_inner(self) -> T {
+        unchecked {
+            let inner = self.inner;
+            forget(self);
+            pthread_rwlock_destroy(inner as *u8);
+            let Shared { lock: _, value } = inner.read();
+            dealloc(inner);
+            value
+        }
+    }
+}
+
+impl<T> Drop for RwLock<T> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_rwlock_destroy(self.inner as *u8);
+            drop_in_place(self.inner);
+            dealloc(self.inner);
+        }
+    }
+}
+
+unchecked impl<T: Send> Send for RwLock<T> {}
+
+// Readers on several threads have the value at the same time.
+
+unchecked impl<T: Send + Sync> Sync for RwLock<T> {}
+
+/// The right to read what an `RwLock` holds, released when the guard is dropped.
+pub struct ReadGuard<T> {
+    inner: *Shared<T>,
+}
+
+impl<T> Deref for ReadGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unchecked { &(*self.inner).value }
+    }
+}
+
+impl<T> Drop for ReadGuard<T> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_rwlock_unlock(self.inner as *u8);
+        }
+    }
+}
+
+/// The right to change what an `RwLock` holds, released when the guard is dropped.
+pub struct WriteGuard<T> {
+    inner: *Shared<T>,
+}
+
+impl<T> Deref for WriteGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unchecked { &(*self.inner).value }
+    }
+}
+
+impl<T> DerefMut for WriteGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unchecked { &mut (*self.inner).value }
+    }
+}
+
+impl<T> Drop for WriteGuard<T> {
+    fn drop(&mut self) {
+        unchecked {
+            pthread_rwlock_unlock(self.inner as *u8);
+        }
+    }
+}
+
+const ONCE_NEW: u32 = 0;
+const ONCE_RUNNING: u32 = 1;
+const ONCE_DONE: u32 = 2;
+
+/// Something that happens once, whichever thread gets to it first: every other thread
+/// that calls `call` waits until it is done, and then goes on without doing it again.
+pub struct Once {
+    state: Atomic<u32>,
+}
+
+impl Once {
+    /// A `Once` whose call has not happened yet.
+    pub fn new() -> Once {
+        Once { state: Atomic::new(ONCE_NEW) }
+    }
+
+    /// Call `f` unless it was called through this `Once` before. When this returns, the
+    /// call has finished, on this thread or on another.
+    pub fn call(&self, f: ||) {
+        if self.state.load() == ONCE_DONE {
+            return;
+        }
+        if self.state.compare_exchange(ONCE_NEW, ONCE_RUNNING).is_ok() {
+            f();
+            self.state.store(ONCE_DONE);
+            return;
+        }
+        while self.state.load() != ONCE_DONE {
+            unchecked {
+                sched_yield();
+            }
+        }
+    }
+
+    /// Whether the call through this `Once` has finished. `false` while it is still
+    /// running on some thread.
+    pub fn is_done(&self) -> bool {
+        self.state.load() == ONCE_DONE
+    }
+}

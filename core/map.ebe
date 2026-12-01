@@ -1,0 +1,524 @@
+//! `Map<K, V>`: the hash map, with its iterators. Any type can be a key: keys are hashed
+//! and compared structurally unless the type has an `Eq` and `Hash` of its own. Iteration
+//! order is unspecified and changes from run to run, since every run hashes with a random
+//! seed ([hash_seed]); [SortedMap] keeps its keys in order.
+
+/// A hash map using open addressing. Keys are hashed and compared structurally.
+#[reflect]
+pub struct Map<K, V> {
+    keys: *K,
+    values: *V,
+    /// Per slot: 0 = empty, 1 = occupied, 2 = deleted.
+    states: *u8,
+    cap: usize,
+    len: usize,
+    /// Occupied plus deleted slots.
+    used: usize,
+    /// What keys are hashed with: the seed of the run (`hash_seed`) mixed with the capacity,
+    /// so that copying one map into another of a different size does not pile its keys up.
+    seed: u64,
+}
+
+impl<K, V> Map<K, V> {
+    /// An empty map. It allocates nothing until the first entry is inserted.
+    pub fn new() -> Map<K, V> {
+        Map { keys: null(), values: null(), states: null(), cap: 0, len: 0, used: 0, seed: 0 }
+    }
+
+    /// A map with room for `capacity` entries before it has to grow.
+    pub fn with_capacity(capacity: usize) -> Map<K, V> {
+        let mut map = Map::new();
+        map.reserve(capacity);
+        map
+    }
+
+    /// Make room for at least `additional` more entries, so that inserting them does not
+    /// grow the map.
+    pub fn reserve(&mut self, additional: usize) {
+        let wanted = self.len + additional;
+        if wanted == 0 {
+            return;
+        }
+        // three quarters of the slots may be in use
+        let mut cap = if self.cap == 0 { 8 } else { self.cap };
+        while wanted > cap - cap / 4 {
+            assert(cap <= usize::MAX / 2, "map capacity overflow");
+            cap = cap * 2;
+        }
+        if cap != self.cap {
+            self.rebuild(cap);
+        }
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Slot holding `key`, or `cap` when the key is absent.
+    fn find(&self, key: &K) -> usize {
+        if self.cap == 0 {
+            return 0;
+        }
+        let mask = self.cap - 1;
+        let mut i = (hash_of(key, self.seed) as usize) & mask;
+        loop {
+            let state = unchecked { self.states.add(i).read() };
+            if state == 0 {
+                return self.cap;
+            }
+            if state == 1 {
+                let found = unchecked { *self.keys.add(i) == *key };
+                if found {
+                    return i;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Insert a key known to be absent, without growing. Returns its slot.
+    fn insert_fresh(&mut self, key: K, value: V) -> usize {
+        let mask = self.cap - 1;
+        let mut i = (hash_of(&key, self.seed) as usize) & mask;
+        unchecked {
+            while self.states.add(i).read() == 1 {
+                i = (i + 1) & mask;
+            }
+            if self.states.add(i).read() == 0 {
+                self.used += 1;
+            }
+            self.keys.add(i).write(key);
+            self.values.add(i).write(value);
+            self.states.add(i).write(1);
+        }
+        self.len += 1;
+        i
+    }
+
+    fn rebuild(&mut self, new_cap: usize) {
+        let old_cap = self.cap;
+        let old_keys = self.keys;
+        let old_values = self.values;
+        let old_states = self.states;
+        unchecked {
+            self.keys = alloc::<K>(new_cap);
+            self.values = alloc::<V>(new_cap);
+            self.states = alloc::<u8>(new_cap);
+            let mut i = 0;
+            while i < new_cap {
+                self.states.add(i).write(0);
+                i += 1;
+            }
+        }
+        self.cap = new_cap;
+        self.seed = hash_mix(hash_seed(), new_cap as u64);
+        self.len = 0;
+        self.used = 0;
+        let mut i = 0;
+        while i < old_cap {
+            unchecked {
+                if old_states.add(i).read() == 1 {
+                    self.insert_fresh(old_keys.add(i).read(), old_values.add(i).read());
+                }
+            }
+            i += 1;
+        }
+        unchecked {
+            dealloc(old_keys);
+            dealloc(old_values);
+            dealloc(old_states);
+        }
+    }
+
+    fn reserve_slot(&mut self) {
+        if self.cap == 0 {
+            self.rebuild(8);
+        } else if self.used + 1 > self.cap - self.cap / 4 {
+            if self.len + 1 <= self.cap - self.cap / 4 {
+                self.rebuild(self.cap);
+            } else {
+                assert(self.cap <= usize::MAX / 2, "map capacity overflow");
+                self.rebuild(self.cap * 2);
+            }
+        }
+    }
+
+    /// Remove all entries and keep the allocated storage.
+    pub fn clear(&mut self) {
+        self.drop_entries();
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                self.states.add(i).write(0);
+            }
+            i += 1;
+        }
+        self.len = 0;
+        self.used = 0;
+    }
+
+    /// Insert or replace; returns the previous value for the key.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let slot = self.find(&key);
+        if slot < self.cap {
+            unchecked {
+                let old = self.values.add(slot).read();
+                self.values.add(slot).write(value);
+                return Some(old);
+            }
+        }
+        self.reserve_slot();
+        self.insert_fresh(key, value);
+        None
+    }
+
+    /// The value for `key`, or `None` when the key is absent.
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let slot = self.find(key);
+        if slot < self.cap {
+            unchecked { Some(&*self.values.add(slot)) }
+        } else {
+            None
+        }
+    }
+
+    /// The value for `key`, to change in place, or `None` when the key is absent.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let slot = self.find(key);
+        if slot < self.cap {
+            unchecked { Some(&mut *self.values.add(slot)) }
+        } else {
+            None
+        }
+    }
+
+    /// The value for `key`, which is first set to `default` when the key is absent.
+    pub fn get_or_insert(&mut self, key: K, default: V) -> &mut V {
+        let mut slot = self.find(&key);
+        if slot >= self.cap {
+            self.reserve_slot();
+            slot = self.insert_fresh(key, default);
+        }
+        unchecked { &mut *self.values.add(slot) }
+    }
+
+    /// The value for `key`, which is first set to what `make` returns when the key is absent.
+    pub fn get_or_insert_with(&mut self, key: K, make: || -> V) -> &mut V {
+        let mut slot = self.find(&key);
+        if slot >= self.cap {
+            self.reserve_slot();
+            slot = self.insert_fresh(key, make());
+        }
+        unchecked { &mut *self.values.add(slot) }
+    }
+
+    /// Insert every key and value pair of `items`.
+    pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, mut items: I) {
+        while let Some((key, value)) = items.next() {
+            self.insert(key, value);
+        }
+    }
+
+    /// Keep only the entries `keep` says yes to; it may change the values it is shown.
+    pub fn retain(&mut self, keep: |&K, &mut V| -> bool) {
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    if !keep(&*self.keys.add(i), &mut *self.values.add(i)) {
+                        self.states.add(i).write(2);
+                        self.keys.add(i).read();
+                        self.values.add(i).read();
+                        self.len -= 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Every key with its value, the value by mutable reference, in unspecified order.
+    pub fn iter_mut(&mut self) -> MapIterMut<K, V> {
+        MapIterMut { keys: self.keys, values: self.values, states: self.states, at: 0, cap: self.cap }
+    }
+
+    /// Every value by mutable reference, in unspecified order.
+    pub fn values_mut(&mut self) -> MapValuesMut<K, V> {
+        MapValuesMut { inner: self.iter_mut() }
+    }
+
+    /// Every key with its value, in unspecified order.
+    pub fn iter(&self) -> MapIter<K, V> {
+        MapIter { keys: self.keys, values: self.values, states: self.states, at: 0, cap: self.cap }
+    }
+
+    /// Whether the map has an entry for `key`.
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.find(key) < self.cap
+    }
+
+    /// Take the entry for `key` out, giving back its value; `None` when the key is absent.
+    /// The key the map held is dropped.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let slot = self.find(key);
+        if slot >= self.cap {
+            return None;
+        }
+        self.len -= 1;
+        unchecked {
+            self.states.add(slot).write(2);
+            self.keys.add(slot).read();
+            Some(self.values.add(slot).read())
+        }
+    }
+
+    /// Every key, by reference, in unspecified order.
+    pub fn keys(&self) -> MapKeys<K, V> {
+        MapKeys { inner: self.iter() }
+    }
+
+    /// Every value, by reference, in unspecified order.
+    pub fn values(&self) -> MapValues<K, V> {
+        MapValues { inner: self.iter() }
+    }
+
+    /// The map given up for its keys, in unspecified order; the values are dropped.
+    pub fn into_keys(self) -> VecIntoIter<K> {
+        let mut map = self;
+        let mut out = Vec::with_capacity(map.len);
+        let mut i = 0;
+        while i < map.cap {
+            if let Some((key, _value)) = map.take_slot(i) {
+                out.push(key);
+            }
+            i += 1;
+        }
+        out.into_iter()
+    }
+
+    /// The map given up for its values, in unspecified order; the keys are dropped.
+    pub fn into_values(self) -> VecIntoIter<V> {
+        let mut map = self;
+        let mut out = Vec::with_capacity(map.len);
+        let mut i = 0;
+        while i < map.cap {
+            if let Some((_key, value)) = map.take_slot(i) {
+                out.push(value);
+            }
+            i += 1;
+        }
+        out.into_iter()
+    }
+
+    /// The map given up for its keys and values, in unspecified order.
+    pub fn into_iter(self) -> VecIntoIter<(K, V)> {
+        let mut map = self;
+        let mut out = Vec::with_capacity(map.len);
+        let mut i = 0;
+        while i < map.cap {
+            if let Some(entry) = map.take_slot(i) {
+                out.push(entry);
+            }
+            i += 1;
+        }
+        out.into_iter()
+    }
+
+    /// The entry in slot `i`, taken out, if the slot holds one.
+    fn take_slot(&mut self, i: usize) -> Option<(K, V)> {
+        unchecked {
+            if self.states.add(i).read() != 1 {
+                return None;
+            }
+            self.states.add(i).write(2);
+            self.len -= 1;
+            Some((self.keys.add(i).read(), self.values.add(i).read()))
+        }
+    }
+
+    fn drop_entries(&mut self) {
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    self.keys.add(i).read();
+                    self.values.add(i).read();
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+impl<K, V> Drop for Map<K, V> {
+    fn drop(&mut self) {
+        self.drop_entries();
+        unchecked {
+            dealloc(self.keys);
+            dealloc(self.values);
+            dealloc(self.states);
+        }
+    }
+}
+
+// A `Map` owns its keys and values: it crosses between threads when they can.
+
+unchecked impl<K: Send, V: Send> Send for Map<K, V> {}
+
+unchecked impl<K: Sync, V: Sync> Sync for Map<K, V> {}
+
+impl<K: Eq + Hash, V: Eq> Eq for Map<K, V> {
+    fn eq(&self, other: &Map<K, V>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    match other.get(&*self.keys.add(i)) {
+                        Some(v) => {
+                            if *v != *self.values.add(i) {
+                                return false;
+                            }
+                        }
+                        None => {
+                            return false;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl<K: Hash, V: Hash> Hash for Map<K, V> {
+    fn hash(&self, state: u64) -> u64 {
+        // order independent: entries are hashed separately and summed
+        let mut total: u64 = 0;
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    let k = hash_of(&*self.keys.add(i), 0);
+                    total = total + hash_of(&*self.values.add(i), k);
+                }
+            }
+            i += 1;
+        }
+        hash_mix(state, total)
+    }
+}
+
+impl<K, V> Fmt for Map<K, V> {
+    fn fmt(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut first = true;
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    if !first {
+                        w.push_str(", ");
+                    }
+                    first = false;
+                    fmt_into(&*self.keys.add(i), w);
+                    w.push_str(": ");
+                    fmt_into(&*self.values.add(i), w);
+                }
+            }
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<K, V> Map<K, V> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, w: &mut String) {
+        w.push_byte(123);
+        let mut first = true;
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    if !first {
+                        w.push_str(", ");
+                    }
+                    first = false;
+                    debug_into(&*self.keys.add(i), w);
+                    w.push_str(": ");
+                    debug_into(&*self.values.add(i), w);
+                }
+            }
+            i += 1;
+        }
+        w.push_byte(125);
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for Map<K, V> {
+    fn clone(&self) -> Map<K, V> {
+        let mut out = Map::new();
+        let mut i = 0;
+        while i < self.cap {
+            unchecked {
+                if self.states.add(i).read() == 1 {
+                    out.insert((*self.keys.add(i)).clone(), (*self.values.add(i)).clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+impl<K, V> Default for Map<K, V> {
+    fn default() -> Map<K, V> {
+        Map::new()
+    }
+}
+
+impl<K, V> FromIterator<(K, V)> for Map<K, V> {
+    /// A map of the key and value pairs of `items`; a later pair replaces an earlier one with
+    /// the same key.
+    fn from_iter<I: Iterator<Item = (K, V)>>(items: I) -> Map<K, V> {
+        let mut map = Map::new();
+        map.extend(items);
+        map
+    }
+}
+
+/// The keys of a `Map`, by reference. `Map::keys` makes one.
+pub struct MapKeys<K, V> {
+    inner: MapIter<K, V>,
+}
+
+impl<K, V> Iterator for MapKeys<K, V> {
+    type Item = &K;
+    fn next(&mut self) -> Option<&K> {
+        let (key, _value) = self.inner.next()?;
+        Some(key)
+    }
+}
+
+/// The values of a `Map`, by reference. `Map::values` makes one.
+pub struct MapValues<K, V> {
+    inner: MapIter<K, V>,
+}
+
+impl<K, V> Iterator for MapValues<K, V> {
+    type Item = &V;
+    fn next(&mut self) -> Option<&V> {
+        let (_key, value) = self.inner.next()?;
+        Some(value)
+    }
+}

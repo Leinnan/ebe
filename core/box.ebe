@@ -1,0 +1,127 @@
+//! `Box<T>`: a value kept on the heap, owned by the box. Boxes give recursive types a
+//! fixed size and hold trait objects (`Box<dyn Shape>`); for a value with several owners,
+//! see [core::sync::Arc].
+
+/// A value on the heap that the box owns: when the box is dropped, so is the value, and
+/// its memory is given back. A box is one pointer wide whatever it holds, which is what
+/// lets a type hold a value of its own kind, as a tree holds its branches.
+///
+/// A `Box<dyn Shape>` holds a value of some type that implements `Shape`: a `Box<Circle>`
+/// becomes one wherever one is expected. The methods and fields of what a box holds are
+/// reached through the box, and `*b` is the value itself.
+pub struct Box<T: ?Sized> {
+    ptr: *T,
+}
+
+impl<T> Box<T> {
+    /// Move a value to the heap.
+    pub fn new(value: T) -> Box<T> {
+        unchecked {
+            let ptr = alloc::<T>(1);
+            ptr.write(value);
+            Box { ptr }
+        }
+    }
+
+    /// Take the value back out. The box is no more.
+    pub fn into_inner(self) -> T {
+        unchecked {
+            let value = self.ptr.read();
+            dealloc(self.ptr);
+            forget(self);
+            value
+        }
+    }
+}
+
+impl<T: ?Sized> Box<T> {
+    /// A reference to what the box holds.
+    pub fn as_ref(&self) -> &T {
+        unchecked { &*self.ptr }
+    }
+
+    /// A reference to what the box holds, to change it.
+    pub fn as_mut(&mut self) -> &mut T {
+        unchecked { &mut *self.ptr }
+    }
+}
+
+impl<T: ?Sized> Deref for Box<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unchecked { &*self.ptr }
+    }
+}
+
+impl<T: ?Sized> DerefMut for Box<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unchecked { &mut *self.ptr }
+    }
+}
+
+impl<T: ?Sized> Drop for Box<T> {
+    fn drop(&mut self) {
+        unchecked {
+            drop_in_place(self.ptr);
+            dealloc(self.ptr as *u8);
+        }
+    }
+}
+
+// A box owns what it holds: it crosses between threads when that can.
+
+unchecked impl<T: ?Sized + Send> Send for Box<T> {}
+
+unchecked impl<T: ?Sized + Sync> Sync for Box<T> {}
+
+// A box compares, hashes, prints and clones as what it holds.
+
+impl<T: Eq> Eq for Box<T> {
+    fn eq(&self, other: &Box<T>) -> bool {
+        unchecked { *self.ptr == *other.ptr }
+    }
+}
+
+impl<T: Ord> Ord for Box<T> {
+    fn cmp(&self, other: &Box<T>) -> Ordering {
+        let (a, b) = (self.as_ref(), other.as_ref());
+        if *a < *b {
+            return Ordering::Less;
+        }
+        if *a > *b { Ordering::Greater } else { Ordering::Equal }
+    }
+}
+
+impl<T: Hash> Hash for Box<T> {
+    fn hash(&self, state: u64) -> u64 {
+        hash_of(self.as_ref(), state)
+    }
+}
+
+impl<T: ?Sized> Fmt for Box<T> {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(self.as_ref(), out);
+    }
+}
+
+impl<T: ?Sized> Box<T> {
+    /// How `{:?}` shows the value; the compiler calls it.
+    fn fmt_debug(&self, out: &mut String) {
+        debug_into(self.as_ref(), out);
+    }
+}
+
+impl<T: Clone> Clone for Box<T> {
+    fn clone(&self) -> Box<T> {
+        Box::new(self.as_ref().clone())
+    }
+}
+
+/// A box of an iterator is an iterator: this is what lets a function give back
+/// "some iterator over `i32`" as a `Box<dyn Iterator<Item = i32>>`.
+impl<I: ?Sized + Iterator> Iterator for Box<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        self.as_mut().next()
+    }
+}

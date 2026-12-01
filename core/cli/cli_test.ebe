@@ -1,0 +1,280 @@
+// Tests of parsing arguments described with `Command` and `Arg`, or by a `#[reflect]` type,
+// and of the help and errors they explain themselves with.
+
+use core::path::PathBuf;
+
+fn argv(line: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    out.push(String::from("seek"));
+    for word in line.split_whitespace() {
+        out.push(String::from(word));
+    }
+    out
+}
+
+/// What a failed parse reports: the exit code, and the text.
+fn failure(e: &Error) -> String {
+    format("exit {}\n{}", e.exit_code(), e)
+}
+
+/// The text of a usage error of a command used as `usage`.
+fn usage_error(message: str, usage: str) -> String {
+    format("exit 2\nerror: {}\n\nUsage: {}\n\nFor more information, try '--help'.\n", message, usage)
+}
+
+fn seek_error(message: str) -> String {
+    usage_error(message, "seek [OPTIONS] <PATTERN> [PATHS]...")
+}
+
+fn command() -> Command {
+    Command::new("seek")
+        .about("Search files for text")
+        .version("0.1.0")
+        .arg(Arg::flag("ignore-case").short('i').help("Match without regard to case"))
+        .arg(Arg::count("verbose").short('v').help("Say more"))
+        .arg(Arg::option("max-count").short('m').value_name("N").default("100").help("Stop after N matches"))
+        .arg(Arg::option("glob").short('g').many().help("Only files that match"))
+        .arg(Arg::option("color").choices(["always", "never", "auto"].as_slice()).env("SEEK_TEST_COLOR"))
+        .arg(Arg::positional("pattern").required().help("What to look for"))
+        .arg(Arg::positional("paths").many().help("Where to look"))
+        .after_help("Examples:\n  seek -i todo src")
+}
+
+fn show(line: str) -> String {
+    match command().parse(argv(line).as_slice()) {
+        Ok(m) => format(
+            "i={} v={} m={} g={} color={} pattern={} paths={} given(m)={}",
+            m.flag("ignore-case"),
+            m.count("verbose"),
+            m.value("max-count"),
+            m.values("glob"),
+            m.value("color"),
+            m.value("pattern"),
+            m.values("paths"),
+            m.is_given("max-count"),
+        ),
+        Err(e) => failure(&e),
+    }
+}
+
+#[test]
+fn arguments_described_with_command_and_arg() {
+    assert_eq(show("foo"), "i=false v=0 m=Some(100) g=[] color=None pattern=Some(foo) paths=[] given(m)=false");
+    assert_eq(show("-iv -vm5 foo a b"), "i=true v=2 m=Some(5) g=[] color=None pattern=Some(foo) paths=[a, b] given(m)=true");
+    assert_eq(
+        show("--max-count=7 --ignore-case foo -- -dash"),
+        "i=true v=0 m=Some(7) g=[] color=None pattern=Some(foo) paths=[-dash] given(m)=true",
+    );
+    assert_eq(
+        show("-m 3 -m 4 -g '*.rs' -g '*.ebe' foo"),
+        "i=false v=0 m=Some(4) g=['*.rs', '*.ebe'] color=None pattern=Some(foo) paths=[] given(m)=true",
+    );
+    assert_eq(show("foo -5"), "i=false v=0 m=Some(100) g=[] color=None pattern=Some(foo) paths=[-5] given(m)=false");
+    assert_eq(show("--color never foo"), "i=false v=0 m=Some(100) g=[] color=Some(never) pattern=Some(foo) paths=[] given(m)=false");
+}
+
+#[test]
+fn wrong_arguments_are_explained() {
+    assert_eq(show("--color sometimes foo"), seek_error("invalid value 'sometimes' for '--color <COLOR>'\n  [possible values: always, never, auto]"));
+    assert_eq(show("--ignore-cas foo"), seek_error("unexpected argument '--ignore-cas' found\n\n  tip: a similar argument exists: '--ignore-case'"));
+    assert_eq(show("--verbose=2 foo"), seek_error("'--verbose' takes no value"));
+    assert_eq(show("-m"), seek_error("a value is required for '--max-count <N>' but none was supplied"));
+    assert_eq(show(""), seek_error("the following required argument was not provided:\n  <PATTERN>"));
+    assert_eq(show("-q foo"), seek_error("unexpected argument '-q' found"));
+}
+
+#[test]
+fn help_and_version_of_a_command() {
+    assert_eq(show("--help"), "exit 0
+Search files for text
+
+Usage: seek [OPTIONS] <PATTERN> [PATHS]...
+
+Arguments:
+  <PATTERN>             What to look for
+  [PATHS]...            Where to look
+
+Options:
+  -i, --ignore-case     Match without regard to case
+  -v, --verbose...      Say more
+  -m, --max-count <N>   Stop after N matches [default: 100]
+  -g, --glob <GLOB>...  Only files that match
+      --color <COLOR>   [env: SEEK_TEST_COLOR] [possible values: always, never,
+                        auto]
+  -h, --help            Print help
+  -V, --version         Print version
+
+Examples:
+  seek -i todo src
+");
+    assert_eq(show("-V"), "exit 0\nseek 0.1.0\n");
+}
+
+/// Search files for text.
+#[reflect]
+#[version("2.0")]
+struct Args {
+    /// Match without regard to case
+    #[short("i")]
+    ignore_case: bool,
+    /// Say more
+    #[short("v")]
+    #[count]
+    verbose: u8,
+    #[short("m")]
+    #[default("100")]
+    max_count: u64,
+    /// How hard to try
+    level: Option<i32>,
+    /// When to use colours
+    color: Option<When>,
+    #[short("x")]
+    exclude: Vec<String>,
+    /// What to look for
+    #[positional]
+    pattern: String,
+    /// Where to look
+    #[positional]
+    paths: Vec<PathBuf>,
+}
+
+#[reflect]
+enum When {
+    Always,
+    Never,
+    Auto,
+}
+
+fn derived(line: str) -> String {
+    match parse::<Args>(argv(line).as_slice()) {
+        Ok(a) => format(
+            "{} {} {} {} {} {} {} {}",
+            a.ignore_case,
+            a.verbose,
+            a.max_count,
+            a.level,
+            a.color,
+            a.exclude,
+            a.pattern,
+            a.paths,
+        ),
+        Err(e) => failure(&e),
+    }
+}
+
+#[test]
+fn arguments_described_by_a_reflect_struct() {
+    assert_eq(derived("-ivv --color auto --level -3 -x a -x b pat src/x lib"), "true 2 100 Some(-3) Some(Auto) [a, b] pat [src/x, lib]");
+    assert_eq(derived("pat"), "false 0 100 None None [] pat []");
+    assert_eq(derived("--level many pat"), seek_error("invalid value 'many' for '--level': not a whole number"));
+    assert_eq(derived("--max-count -1 pat"), seek_error("invalid value '-1' for '--max-count': not a whole number of zero or more"));
+    assert_eq(derived("--color sometimes pat"), seek_error("invalid value 'sometimes' for '--color <COLOR>'\n  [possible values: always, never, auto]"));
+    assert_eq(derived("--version"), "exit 0\nseek 2.0\n");
+}
+
+#[test]
+fn help_from_a_reflect_struct() {
+    assert_eq(derived("--help"), "exit 0
+Search files for text.
+
+Usage: seek [OPTIONS] <PATTERN> [PATHS]...
+
+Arguments:
+  <PATTERN>                    What to look for
+  [PATHS]...                   Where to look
+
+Options:
+  -i, --ignore-case            Match without regard to case
+  -v, --verbose...             Say more
+  -m, --max-count <MAX_COUNT>  [default: 100]
+      --level <LEVEL>          How hard to try
+      --color <COLOR>          When to use colours [possible values: always,
+                               never, auto]
+  -x, --exclude <EXCLUDE>...
+  -h, --help                   Print help
+  -V, --version                Print version
+");
+}
+
+/// A package manager.
+#[reflect]
+#[name("pm")]
+struct Pm {
+    #[short("n")]
+    dry_run: bool,
+    #[subcommand]
+    command: Cmd,
+}
+
+#[reflect]
+enum Cmd {
+    /// Add packages
+    Add {
+        #[positional]
+        names: Vec<String>,
+        #[short("D")]
+        dev: bool,
+    },
+    /// Remove a package
+    Remove(Removal),
+    /// List what is installed
+    ListAll,
+}
+
+#[reflect]
+struct Removal {
+    #[positional]
+    name: String,
+    #[default("no")]
+    force: String,
+}
+
+fn package(line: str) -> String {
+    match parse::<Pm>(argv(line).as_slice()) {
+        Ok(p) => match &p.command {
+            Cmd::Add { names, dev } => format("dry={} add {} dev={}", p.dry_run, names, dev),
+            Cmd::Remove(removal) => format("dry={} remove {} force={}", p.dry_run, removal.name, removal.force),
+            Cmd::ListAll => format("dry={} list-all", p.dry_run),
+        },
+        Err(e) => failure(&e),
+    }
+}
+
+#[test]
+fn subcommands_described_by_a_reflect_enum() {
+    assert_eq(package("-n add left-pad lodash -D"), "dry=true add [left-pad, lodash] dev=true");
+    assert_eq(package("remove old --force yes"), "dry=false remove old force=yes");
+    assert_eq(package("list-all"), "dry=false list-all");
+    assert_eq(package(""), usage_error("a subcommand is required but none was supplied", "pm [OPTIONS] <COMMAND>"));
+    assert_eq(package("lst"), usage_error("unrecognized subcommand 'lst'", "pm [OPTIONS] <COMMAND>"));
+}
+
+#[test]
+fn help_of_a_command_and_its_subcommands() {
+    assert_eq(package("--help"), "exit 0
+A package manager.
+
+Usage: pm [OPTIONS] <COMMAND>
+
+Commands:
+  add            Add packages
+  remove         Remove a package
+  list-all       List what is installed
+
+Options:
+  -n, --dry-run
+  -h, --help     Print help
+");
+    assert_eq(package("remove --help"), "exit 0
+Remove a package
+
+Usage: pm remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+
+Options:
+      --force <FORCE>  [default: no]
+  -h, --help           Print help
+");
+}

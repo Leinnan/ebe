@@ -1,0 +1,139 @@
+//! A meter for health and the like: a bar whose fill moves to a new value, with a pale
+//! "ghost" of a loss that lingers behind the fill and drains away, so a hit reads as a chunk
+//! knocked off.
+
+use raylib;
+use raylib::{Color, Rectangle};
+
+/// What a meter shows. Tell it the new value with `set` and step it with `update`; draw it
+/// with `Ui::meter`.
+#[copy]
+#[reflect]
+pub struct Meter {
+    /// The value it stands for, from 0 to 1.
+    pub fraction: f32,
+    /// The fill drawn now, easing up to `fraction` on a gain and dropping to it on a loss.
+    pub shown: f32,
+    /// Where a loss started from; drains down to `shown`.
+    pub ghost: f32,
+    /// How fast the ghost drains, in fractions a second.
+    pub drain: f32,
+    /// How fast a gain fills, as a share of the way left per second.
+    pub rise: f32,
+}
+
+impl Meter {
+    /// A meter standing at `fraction`.
+    pub fn new(fraction: f32) -> Meter {
+        let f = fraction.clamp(0.0, 1.0);
+        Meter { fraction: f, shown: f, ghost: f, drain: 0.6, rise: 10.0 }
+    }
+
+    /// A new value: a loss leaves a ghost at the old fill, a gain fills up over a moment.
+    pub fn set(&mut self, fraction: f32) {
+        let f = fraction.clamp(0.0, 1.0);
+        if f < self.shown {
+            self.ghost = self.ghost.max(self.shown);
+            self.shown = f;
+        }
+        self.fraction = f;
+    }
+
+    /// Move on by `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        if self.shown < self.fraction {
+            self.shown = self.shown.lerp(self.fraction, (self.rise * dt).min(1.0));
+            if self.fraction - self.shown < 0.002 {
+                self.shown = self.fraction;
+            }
+        }
+        if self.ghost > self.shown {
+            self.ghost = (self.ghost - self.drain * dt).max(self.shown);
+        } else {
+            self.ghost = self.shown;
+        }
+    }
+
+    /// Whether it has stopped moving.
+    pub fn is_settled(&self) -> bool {
+        self.shown == self.fraction && self.ghost <= self.shown
+    }
+}
+
+/// How a meter looks.
+#[copy]
+pub struct MeterStyle {
+    /// The colour of the empty part of the bar.
+    pub track: Color,
+    /// The colour of the fill, shaded lighter at the top and darker at the bottom.
+    pub fill: Color,
+    /// The colour of the ghost a loss leaves.
+    pub ghost: Color,
+    /// A frame of this many pixels around it, in `border_color`; 0 for none.
+    pub border: f32,
+    /// The colour of the frame and of the lines between segments.
+    pub border_color: Color,
+    /// Below this fraction the fill pulses brighter; 0 never.
+    pub low_below: f32,
+    /// Lines that split it into this many parts, as for hit points; 0 or 1 for none.
+    pub segments: i32,
+}
+
+impl MeterStyle {
+    /// A style with a fill of `fill` on a dark track, a pale ghost and a one-pixel black frame,
+    /// without segments or a pulse.
+    pub fn new(fill: Color) -> MeterStyle {
+        MeterStyle {
+            track: Color::rgba(20, 16, 18, 200),
+            fill,
+            ghost: Color::rgba(231, 195, 172, 140),
+            border: 1.0,
+            border_color: Color::rgba(0, 0, 0, 220),
+            low_below: 0.0,
+            segments: 0,
+        }
+    }
+
+    /// The same style, split into `segments` parts.
+    pub fn with_segments(self, segments: i32) -> MeterStyle {
+        let mut s = self;
+        s.segments = segments;
+        s
+    }
+
+    /// The same style, with the fill pulsing while the value is below `below`.
+    pub fn with_low(self, below: f32) -> MeterStyle {
+        let mut s = self;
+        s.low_below = below;
+        s
+    }
+}
+
+/// Draw `meter` over `rect` in `style`; `time` drives the pulse at a low value.
+pub fn draw_meter(rect: Rectangle, meter: &Meter, style: MeterStyle, time: f32) {
+    raylib::draw_rectangle_rec(rect, style.track);
+    let x = rect.x.round() as i32;
+    let y = rect.y.round() as i32;
+    let h = rect.height.round().max(1.0) as i32;
+    let ghost_w = (rect.width * meter.ghost).round() as i32;
+    let fill_w = (rect.width * meter.shown).round() as i32;
+    if ghost_w > fill_w {
+        raylib::draw_rectangle(x + fill_w, y, ghost_w - fill_w, h, style.ghost);
+    }
+    if fill_w > 0 {
+        let mut fill = style.fill;
+        if style.low_below > 0.0 && meter.fraction < style.low_below {
+            fill = fill.brightness(0.25 + 0.25 * (time * 6.0).sin());
+        }
+        raylib::draw_rectangle_gradient_v(x, y, fill_w, h, fill.brightness(0.2), fill.brightness(-0.25));
+    }
+    if style.segments > 1 {
+        for i in 1..style.segments {
+            let sx = x + (rect.width * i as f32 / style.segments as f32).round() as i32;
+            raylib::draw_rectangle(sx, y, 1, h, style.border_color);
+        }
+    }
+    if style.border > 0.0 {
+        raylib::draw_rectangle_lines_ex(rect.grow(style.border), style.border, style.border_color);
+    }
+}

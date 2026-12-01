@@ -1,0 +1,49 @@
+// Tests of an `Arc` shared by threads; `core/sync/arc_test.ebe` has those on one thread.
+
+use core::sync::{Arc, Mutex};
+
+struct Config {
+    name: String,
+    limit: i32,
+}
+
+impl Config {
+    fn describe(&self) -> String {
+        format("{} {}", self.name, self.limit)
+    }
+}
+
+#[test]
+fn an_arc_has_many_owners() {
+    let config = Arc::new(Config { name: String::from("fast"), limit: 3 });
+    let mut workers: Vec<JoinHandle<String>> = Vec::new();
+    for _ in 0..4 {
+        let mine = config.clone();
+        workers.push(spawn(|| mine.describe()));
+    }
+    for worker in workers.into_iter() {
+        assert_eq(worker.join(), "fast 3");
+    }
+    // every clone went with its thread
+    assert_eq(config.strong_count(), 1);
+    assert_eq(config.limit, 3);
+    assert_eq(config.name, "fast");
+}
+
+#[test]
+fn threads_change_what_an_arc_holds_through_a_mutex() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    for _ in 0..4 {
+        let mine = counter.clone();
+        workers.push(spawn(|| {
+                    for _ in 0..1000 {
+                        *mine.lock() += 1;
+                    }
+                }));
+    }
+    for worker in workers.into_iter() {
+        worker.join();
+    }
+    assert_eq(*counter.lock(), 4000);
+}

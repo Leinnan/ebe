@@ -1,0 +1,282 @@
+// Tests of the file system: files, metadata, permissions, directories, links, walks and
+// temporary files.
+
+use core::env;
+use core::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use core::time::{Duration, SystemTime};
+
+#[cfg(family = "unix")]
+#[test]
+fn whole_files_metadata_and_permissions() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let root = scratch.path();
+    assert(root.starts_with(env::temp_dir().as_path()));
+
+    // whole files
+    let notes = root.join("notes.txt");
+    write_str(notes.as_path(), "one\ntwo\n")?;
+    append(notes.as_path(), "three\n".bytes())?;
+    assert_eq(read_to_string(notes.as_path())?.lines().collect::<Vec<_>>().as_slice(), ["one", "two", "three"].as_slice());
+    assert_eq(read(notes.as_path())?.len(), 14);
+    write(root.join("raw"), [0xFFu8, 0].as_slice())?;
+    let bad = read_to_string(root.join("raw")).err().unwrap();
+    assert(bad.kind == ErrorKind::InvalidData);
+    assert(bad.detail.ends_with("raw: not UTF-8 at byte 0"), "{}", bad.detail);
+
+    // metadata
+    let meta = metadata(notes.as_path())?;
+    assert_eq(
+        format("file={} dir={} link={} len={} kind={}", meta.is_file(), meta.is_dir(), meta.is_symlink(), meta.len(), meta.file_type()),
+        "file=true dir=false link=false len=14 kind=File",
+    );
+    assert(meta.modified().elapsed() < Duration::from_secs(60));
+    assert_eq(meta.links(), 1);
+    assert(metadata(root)?.is_dir());
+    let missing = metadata(root.join("missing")).err().unwrap();
+    assert(missing.kind == ErrorKind::NotFound);
+    assert(!try_exists(root.join("missing"))?);
+    assert(exists(notes.as_path()) && is_file(notes.as_path()) && is_dir(root));
+
+    // permissions and times
+    let mut perms = meta.permissions();
+    perms.set_mode(0o640);
+    set_permissions(notes.as_path(), perms)?;
+    let after = metadata(notes.as_path())?.permissions();
+    assert_eq(format("{:o} {} {}", after.mode(), after, after.readonly()), "640 rw-r----- false");
+    perms.set_readonly(true);
+    assert_eq(format("{} {}", perms, perms.readonly()), "r--r----- true");
+    let then = SystemTime::from_unix(1000000000, 500);
+    set_modified(notes.as_path(), then)?;
+    assert_eq(format("{}", metadata(notes.as_path())?.modified()), "2001-09-09T01:46:40.0000005Z");
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn open_options_seeking_and_locks() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let data = scratch.join("data.bin");
+    let mut file = OpenOptions::new().read(true).write(true).create(true).open(data.as_path())?;
+    file.write_str("hello world")?;
+    file.seek(SeekFrom::Start(6))?;
+    let mut word: [u8; 5] = [0; 5];
+    file.read_exact(word.as_mut_slice())?;
+    assert_eq(String::from_utf8_lossy(word.as_slice()), "world");
+    assert_eq(file.stream_position()?, 11);
+    file.set_len(5)?;
+    file.rewind()?;
+    assert_eq(file.read_to_string()?, "hello");
+    assert_eq(file.metadata()?.len(), 5);
+    let again = File::create_new(data.as_path()).err().unwrap();
+    assert(again.kind == ErrorKind::AlreadyExists);
+    let neither = OpenOptions::new().open(data.as_path()).err().unwrap();
+    assert(neither.kind == ErrorKind::InvalidInput);
+
+    // locks
+    let a = File::open(data.as_path())?;
+    let b = File::open(data.as_path())?;
+    assert(a.try_lock()?);
+    assert(!b.try_lock()?);
+    a.unlock()?;
+    assert(b.try_lock()?);
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn directories_links_and_walks() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let root = scratch.path();
+
+    // directories
+    create_dir_all(root.join("a/b/c"))?;
+    create_dir_all(root.join("a/b/c"))?;
+    write_str(root.join("a/b/c/deep.txt"), "deep")?;
+    write_str(root.join("a/top.ebe"), "top")?;
+    write_str(root.join("a/.hidden"), "h")?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in read_dir(root.join("a"))? {
+        let entry = entry?;
+        names.push(format("{}:{}", entry.file_name(), entry.file_type()?));
+    }
+    names.sort();
+    assert_eq(format("{}", names), "[.hidden:File, b:Dir, top.ebe:File]");
+
+    // links
+    symlink("b", root.join("a/link-to-b"))?;
+    hard_link(root.join("a/top.ebe"), root.join("a/top-again.ebe"))?;
+    assert_eq(format("{}", read_link(root.join("a/link-to-b"))?), "b");
+    assert(symlink_metadata(root.join("a/link-to-b"))?.is_symlink());
+    assert(metadata(root.join("a/link-to-b"))?.is_dir());
+    assert_eq(metadata(root.join("a/top.ebe"))?.links(), 2);
+    let canonical = canonicalize(root.join("a/link-to-b/./c/../c"))?;
+    assert(canonical.ends_with("a/b/c"));
+
+    // walking
+    let mut walked: Vec<String> = Vec::new();
+    for entry in walk(root.join("a")).sorted() {
+        let entry = entry?;
+        walked.push(format("{} {} {} {}", entry.depth(), entry.path().strip_prefix(root).unwrap(), entry.file_type(), entry.is_symlink()));
+    }
+    assert_eq(walked.len(), 8);
+    let expected = [
+        "0 a Dir false",
+        "1 a/.hidden File false",
+        "1 a/b Dir false",
+        "2 a/b/c Dir false",
+        "3 a/b/c/deep.txt File false",
+        "1 a/link-to-b Symlink true",
+        "1 a/top-again.ebe File false",
+        "1 a/top.ebe File false",
+    ];
+    for i in 0..expected.len() {
+        assert_eq(walked[i], expected[i]);
+    }
+    let mut chosen: Vec<String> = Vec::new();
+    let walk_some = walk(root.join("a"))
+        .sorted()
+        .follow_links()
+        .skip_hidden()
+        .min_depth(1)
+        .max_depth(2)
+        .prune(|e: &WalkEntry| e.file_name() == "top-again.ebe");
+    for entry in walk_some {
+        let entry = entry?;
+        chosen.push(format("{} {} {}", entry.depth(), entry.path().strip_prefix(root).unwrap(), entry.file_type()));
+    }
+    assert_eq(format("{}", chosen), "[1 a/b Dir, 2 a/b/c Dir, 1 a/link-to-b Dir, 2 a/link-to-b/c Dir, 1 a/top.ebe File]");
+    symlink("..", root.join("a/b/loop"))?;
+    let mut loops = 0;
+    for entry in walk(root.join("a")).follow_links() {
+        if let Err(e) = entry {
+            loops += 1;
+            assert(e.detail.ends_with("a link back to a directory the walk is in"), "{}", e.detail);
+        }
+    }
+    assert_eq(loops, 2);
+    Ok(())
+}
+
+#[cfg(family = "unix")]
+#[test]
+fn copies_renames_temporary_files_and_removal() -> Result<(), Error> {
+    let scratch = TempDir::new("ebe-fs-")?;
+    let root = scratch.path();
+    create_dir_all(root.join("a/b"))?;
+    write_str(root.join("a/top.ebe"), "top")?;
+
+    // copy and rename
+    assert_eq(copy(root.join("a/top.ebe"), root.join("copy.ebe"))?, 3);
+    rename(root.join("copy.ebe"), root.join("moved.ebe"))?;
+    assert(!exists(root.join("copy.ebe")));
+    assert_eq(read_to_string(root.join("moved.ebe"))?, "top");
+    write_atomic(root.join("moved.ebe"), "atomic".bytes())?;
+    assert_eq(read_to_string(root.join("moved.ebe"))?, "atomic");
+
+    // temp files
+    let mut temporary = TempFile::new_in(root)?;
+    temporary.write_str("kept")?;
+    let temp_path = temporary.path().to_path_buf();
+    temporary.persist(root.join("kept.txt"))?;
+    assert(!exists(temp_path.as_path()));
+    assert_eq(read_to_string(root.join("kept.txt"))?, "kept");
+    let dropped = {
+        let t = TempFile::new_in(root)?;
+        t.path().to_path_buf()
+    };
+    assert(!exists(dropped.as_path()));
+
+    // removal: a link to outside the tree stays
+    let outside = TempDir::new("ebe-outside-")?;
+    write_str(outside.join("precious"), "keep me")?;
+    symlink(outside.path(), root.join("a/b/outside"))?;
+    remove_dir_all(root.join("a"))?;
+    assert(!exists(root.join("a")));
+    assert(exists(outside.join("precious")));
+    remove_file(root.join("kept.txt"))?;
+    remove_file(root.join("moved.ebe"))?;
+    let kept = scratch.keep();
+    assert(exists(kept.as_path()));
+    remove_dir_all(kept.as_path())?;
+    assert(!exists(kept.as_path()));
+    assert(env::current_dir()?.is_absolute());
+    Ok(())
+}
+
+/// The file system on Windows: files, metadata, directories, renames over open files,
+/// read-only files, locks and temporary files.
+#[cfg(os = "windows")]
+#[test]
+fn windows_files_and_directories() -> Result<(), Error> {
+    let dir = TempDir::new("ebe-fs-")?;
+    let path = dir.join("a.txt");
+    write_str(path.as_path(), "hello")?;
+    let found = metadata(path.as_path())?;
+    assert_eq((found.len(), found.is_file(), found.is_dir(), found.permissions().readonly()), (5, true, false, false));
+    assert_eq(read_to_string(path.as_path())?, "hello");
+    assert(metadata(dir.join("missing").as_path()).err().unwrap().kind == ErrorKind::NotFound);
+
+    // a file that is open can be renamed over and removed, as on Unix
+    let mut open = File::open(path.as_path())?;
+    write_str(dir.join("b.txt").as_path(), "replaced")?;
+    rename(dir.join("b.txt").as_path(), path.as_path())?;
+    assert_eq(read_to_string(path.as_path())?, "replaced");
+    assert_eq(open.read_to_string()?, "hello");
+
+    let mut file = OpenOptions::new().read(true).write(true).create(true).open(dir.join("c.bin").as_path())?;
+    file.write_str("0123456789")?;
+    assert_eq(file.seek(SeekFrom::Start(4))?, 4);
+    let mut four: [u8; 4] = [0; 4];
+    file.read_exact(four.as_mut_slice())?;
+    assert_eq(String::from_utf8_lossy(four.as_slice()), "4567");
+    file.set_len(3)?;
+    assert_eq(file.metadata()?.len(), 3);
+    assert(file.try_lock()?);
+    assert(file.unlock().is_ok());
+    file.close()?;
+
+    create_dir_all(dir.join("x/y/z").as_path())?;
+    write_str(dir.join("x/y/z/deep.txt").as_path(), "deep")?;
+    write_str(dir.join("x/ro.txt").as_path(), "read only")?;
+    let mut ro = metadata(dir.join("x/ro.txt").as_path())?.permissions();
+    ro.set_readonly(true);
+    set_permissions(dir.join("x/ro.txt").as_path(), ro)?;
+    assert(metadata(dir.join("x/ro.txt").as_path())?.permissions().readonly());
+    assert_eq(format("{}", list_dir(dir.join("x").as_path())?), "[ro.txt, y]");
+    assert_eq(copy(dir.join("x/y/z/deep.txt").as_path(), dir.join("copy.txt").as_path())?, 4);
+    hard_link(dir.join("copy.txt").as_path(), dir.join("link.txt").as_path())?;
+    assert_eq(metadata(dir.join("link.txt").as_path())?.links(), 2);
+    let mut walked = 0;
+    for entry in walk(dir.join("x").as_path()) {
+        entry?;
+        walked += 1;
+    }
+    assert_eq(walked, 5);
+    remove_dir_all(dir.join("x").as_path())?;
+    assert(!exists(dir.join("x").as_path()));
+
+    let canonical = canonicalize(path.as_path())?;
+    assert(canonical.is_absolute());
+    assert(!canonical.as_str().starts_with("\\\\?\\"));
+    assert_eq(canonical.file_name(), Some("a.txt"));
+
+    let stamp = SystemTime::from_unix(1700000000, 0);
+    set_modified(path.as_path(), stamp)?;
+    assert_eq(metadata(path.as_path())?.modified().unix_seconds(), 1700000000);
+
+    let kept = {
+        let mut temp = TempFile::new_in(dir.path())?;
+        temp.write_str("temporary")?;
+        temp.path().to_path_buf()
+    };
+    assert(!exists(kept.as_path()));
+    let mut saved = TempFile::new_in(dir.path())?;
+    saved.write_str("saved")?;
+    saved.persist(dir.join("saved.txt").as_path())?.close()?;
+    assert_eq(read_to_string(dir.join("saved.txt").as_path())?, "saved");
+    assert(env::temp_dir().is_absolute());
+    let root = dir.path().to_path_buf();
+    dir.close()?;
+    assert(!exists(root.as_path()));
+    Ok(())
+}

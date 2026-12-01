@@ -1,0 +1,178 @@
+//! Signals on Windows: the console's control events, which arrive on a thread the system
+//! starts for them.
+//!
+//! Ctrl-C is `Int`, Ctrl-Break `Quit`, closing the console window `Hup`, and the user
+//! logging off or the machine shutting down `Term`. The others are never sent by Windows: a
+//! `Signals` for them sees them only from `raise` in this program. A `Signals` cannot be
+//! waited on with a `Poller` on Windows.
+
+use core::io::{Error, ErrorKind};
+use core::os;
+use core::os::Fd;
+use core::time::{Duration, Instant};
+
+#[cfg(os = "windows")]
+extern "C" {
+    fn SetConsoleCtrlHandler(handler: fn(u32) -> i32, add: i32) -> i32;
+    #[link_name("SetConsoleCtrlHandler")]
+    fn set_ignore_ctrl_c(handler: *u8, add: i32) -> i32;
+    fn CreatePipe(read: *isize, write: *isize, security: *u8, size: u32) -> i32;
+    fn WriteFile(handle: isize, bytes: *u8, count: u32, done: *u32, overlapped: *u8) -> i32;
+    fn PeekNamedPipe(pipe: isize, buffer: *u8, size: u32, read: *u32, available: *u32, left: *u32) -> i32;
+    fn Sleep(milliseconds: u32);
+    #[link_name("raise")]
+    fn c_raise(signal: i32) -> i32;
+    #[link_name("exit")]
+    fn c_exit(code: i32) -> !;
+}
+
+// Numbers for the signals Windows does not have, as Linux numbers them.
+
+#[cfg(os = "windows")]
+const SIGUSR1: i32 = 10;
+#[cfg(os = "windows")]
+const SIGUSR2: i32 = 12;
+#[cfg(os = "windows")]
+const SIGCHLD: i32 = 17;
+#[cfg(os = "windows")]
+const SIGCONT: i32 = 18;
+#[cfg(os = "windows")]
+const SIGSTOP: i32 = 19;
+#[cfg(os = "windows")]
+const SIGTSTP: i32 = 20;
+
+/// Whether the console handler is installed. It stays for the rest of the program, and lets
+/// an event through to the default action when no `Signals` asks for it.
+#[cfg(os = "windows")]
+static HANDLER_INSTALLED: usize = 0;
+
+/// The signal a console control event stands for.
+#[cfg(os = "windows")]
+fn signal_of_event(kind: u32) -> i32 {
+    if kind == 0 {
+        2
+    } else if kind == 1 {
+        3
+    } else if kind == 2 {
+        1
+    } else {
+        15
+    }
+}
+
+/// Write `number` to the pipe of each `Signals` that asked for it: whether any did.
+#[cfg(os = "windows")]
+fn deliver(number: i32) -> bool {
+    let mut any = false;
+    unchecked {
+        let table = &TABLE as *Table;
+        atomic_add(&(*table).active as *usize, 1);
+        let bit = 1usize << (number as usize);
+        let byte: [u8; 1] = [number as u8];
+        let mut i = 0;
+        while i < SLOTS {
+            let mask = atomic_load((&(*table).masks as *usize).add(i));
+            if mask & bit != 0 {
+                let handle = atomic_load((&(*table).fds as *isize).add(i));
+                if handle >= 0 {
+                    let mut done: u32 = 0;
+                    WriteFile(handle as i32 as isize, byte.as_slice().ptr(), 1, &mut done as *u32, null());
+                    any = true;
+                }
+            }
+            i += 1;
+        }
+        atomic_sub(&(*table).active as *usize, 1);
+    }
+    any
+}
+
+/// What the system calls with a console control event, on a thread of its own: handled when
+/// a `Signals` asked for it, otherwise left to the default action, which ends the program.
+#[cfg(os = "windows")]
+fn on_ctrl(kind: u32) -> i32 {
+    if deliver(signal_of_event(kind)) { 1 } else { 0 }
+}
+
+/// Mark something as the handler to `set_action`.
+#[cfg(os = "windows")]
+fn handler_address() -> usize {
+    2
+}
+
+#[cfg(os = "windows")]
+fn set_action(number: i32, handler: usize) -> Result<(), Error> {
+    if handler == SIG_IGN || handler == SIG_DFL {
+        // only Ctrl-C can be ignored, by the whole process
+        if number == 2 && unchecked { set_ignore_ctrl_c(null(), if handler == SIG_IGN { 1 } else { 0 }) } == 0 {
+            return Err(Error::from_code(os::last_error(), Signal::from_number(number).name().as_str()));
+        }
+        return Ok(());
+    }
+    unchecked {
+        let installed = &HANDLER_INSTALLED as *usize;
+        if atomic_cas(installed, 0, 1) == 0 && SetConsoleCtrlHandler(on_ctrl, 1) == 0 {
+            atomic_store(installed, 0);
+            return Err(Error::from_code(os::last_error(), Signal::from_number(number).name().as_str()));
+        }
+    }
+    Ok(())
+}
+
+/// The two ends of the pipe a `Signals` reads its signals from.
+#[cfg(os = "windows")]
+fn signal_pipe() -> Result<(Fd, Fd), Error> {
+    let mut read: isize = -1;
+    let mut write: isize = -1;
+    if unchecked { CreatePipe(&mut read as *isize, &mut write as *isize, null(), 0) } == 0 {
+        return Err(Error::from_code(os::last_error(), "signal pipe"));
+    }
+    Ok((Fd::from_handle(read), Fd::from_handle(write)))
+}
+
+#[cfg(os = "windows")]
+impl Signals {
+    /// Wait for the next signal for at most `limit`. A pipe cannot be waited on with a time
+    /// limit on Windows: it is looked at every few milliseconds.
+    pub fn wait_timeout(&mut self, limit: Duration) -> Option<Signal> {
+        let started = Instant::now();
+        loop {
+            let mut available: u32 = 0;
+            let peeked = unchecked { PeekNamedPipe(self.read.handle(), null(), 0, null(), &mut available as *u32, null()) };
+            if peeked == 0 {
+                return None;
+            }
+            if available > 0 {
+                let mut byte: [u8; 1] = [0; 1];
+                return match self.read.read(byte.as_mut_slice()) {
+                    Ok(1) => Some(Signal::from_number(byte[0] as i32)),
+                    _ => None,
+                };
+            }
+            let spent = started.elapsed();
+            if spent >= limit {
+                return None;
+            }
+            let left = limit - spent;
+            let pause = if left.as_millis() > 10 { 10 } else { left.as_millis() as u32 + 1 };
+            unchecked {
+                Sleep(pause);
+            }
+        }
+    }
+}
+
+/// Send `signal` to this program: to the `Signals` that ask for it, or else to the C
+/// library, whose default for `Int` and `Term` ends the program.
+#[cfg(os = "windows")]
+pub fn raise(signal: Signal) -> Result<(), Error> {
+    let number = signal.number();
+    if number >= 1 && number <= LAST_SIGNAL && wanted(number, SLOTS) {
+        deliver(number);
+        return Ok(());
+    }
+    if unchecked { c_raise(number) } != 0 {
+        return Err(Error::new(ErrorKind::Unsupported, format("raising {} on Windows", signal).as_str()));
+    }
+    Ok(())
+}

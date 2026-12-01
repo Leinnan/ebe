@@ -1,0 +1,200 @@
+//! Helpers for engine integration tests: throw-away workspaces on disk.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ebe_engine::{BuildOptions, BuildResult, Engine};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+pub struct Workspace {
+    pub root: PathBuf,
+}
+
+impl Workspace {
+    pub fn new(files: &[(&str, &str)]) -> Workspace {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("ebe-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("ebe.toml"), "[package]\nname = \"app\"\n").unwrap();
+        let ws = Workspace { root: dunce::canonicalize(&root).unwrap() };
+        for (path, text) in files {
+            ws.write(path, text);
+        }
+        ws
+    }
+
+    /// A workspace with its own `ebe.toml`, for dependencies and native sources.
+    pub fn with_manifest(manifest: &str, files: &[(&str, &str)]) -> Workspace {
+        let ws = Workspace::new(files);
+        ws.write("ebe.toml", manifest);
+        ws
+    }
+
+    pub fn single(main: &str) -> Workspace {
+        Workspace::new(&[("src/main.ebe", main)])
+    }
+
+    pub fn write(&self, path: &str, text: &str) {
+        let full = self.root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+
+    pub fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    pub fn engine(&self) -> Engine {
+        Engine::open(&self.root).unwrap()
+    }
+
+    /// The directory of the running compiler build in the workspace: its cache, its copy of
+    /// the core library, its object files.
+    pub fn own(&self) -> PathBuf {
+        ebe_engine::state_dir(&self.root, &ebe_engine::build_id(&self.root))
+    }
+
+    /// Where the object files of the default build of the program go.
+    pub fn objects(&self) -> PathBuf {
+        self.own().join("obj").join("build")
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Render diagnostics as `path:line: severity: message` lines.
+pub fn render(root: &Path, result: &BuildResult) -> String {
+    let mut out = String::new();
+    for (path, diags) in &result.diagnostics {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        for d in diags {
+            let line = text[..(d.span.0 as usize).min(text.len())].matches('\n').count() + 1;
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            // the same on every system: Windows writes its paths with `\`
+            out.push_str(&format!(
+                "{}:{line}: {:?}: {}\n",
+                rel.display().to_string().replace('\\', "/"),
+                d.severity,
+                d.message
+            ));
+            for (span, note) in &d.notes {
+                let line = text[..(span.0 as usize).min(text.len())].matches('\n').count() + 1;
+                out.push_str(&format!("  note at line {line}: {note}\n"));
+            }
+        }
+    }
+    if let Some(e) = &result.error {
+        out.push_str(&format!("error: {e}\n"));
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Output {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: i32,
+}
+
+/// Build the program in `main` and run it.
+pub fn run(main: &str) -> Output {
+    let ws = Workspace::single(main);
+    run_workspace(&ws)
+}
+
+pub fn run_workspace(ws: &Workspace) -> Output {
+    run_workspace_with(ws, &[], "")
+}
+
+/// Build the program in `main` and run it with command-line arguments and standard input.
+pub fn run_with(main: &str, args: &[&str], stdin: &str) -> Output {
+    let ws = Workspace::single(main);
+    run_workspace_with(&ws, args, stdin)
+}
+
+pub fn run_workspace_with(ws: &Workspace, args: &[&str], stdin: &str) -> Output {
+    let engine = ws.engine();
+    let baseline = run_program(ws, &engine, BuildOptions::default(), args, stdin);
+    #[cfg(feature = "llvm")]
+    for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
+        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false };
+        assert_eq!(run_program(ws, &engine, options, args, stdin), baseline, "{profile:?}");
+    }
+    baseline
+}
+
+fn run_program(ws: &Workspace, engine: &Engine, options: BuildOptions, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let result = engine.build_with(options);
+    let Some(exe) = &result.output else {
+        panic!("build failed:\n{}", render(&ws.root, &result));
+    };
+    let mut child = Command::new(exe)
+        .args(args)
+        .current_dir(&ws.root)
+        .env("EBE_TEST_VALUE", "from the environment")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A program whose threads wait for each other forever would hold the tests up with it:
+    // it is ended after a while, and the test fails.
+    let read = |mut pipe: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let deadline = std::time::Instant::now() + RUN_LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program did not finish within {} seconds", RUN_LIMIT.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    Output {
+        stdout: String::from_utf8_lossy(&stdout.join().unwrap()).to_string(),
+        stderr: String::from_utf8_lossy(&stderr.join().unwrap()).to_string(),
+        code: status.code().unwrap_or(-1),
+    }
+}
+
+/// How long a test program may run.
+const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Diagnostics of a program that is expected not to build.
+pub fn errors(main: &str) -> String {
+    let ws = Workspace::single(main);
+    let engine = ws.engine();
+    let result = engine.build();
+    assert!(result.output.is_none(), "expected the build to fail");
+    render(&ws.root, &result)
+}
+
+/// Every diagnostic of a program, whether or not it builds.
+pub fn diagnostics(main: &str) -> String {
+    let ws = Workspace::single(main);
+    let engine = ws.engine();
+    let result = engine.build();
+    render(&ws.root, &result)
+}

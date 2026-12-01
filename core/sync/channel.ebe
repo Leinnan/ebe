@@ -1,0 +1,307 @@
+//! Channels: handing values from thread to thread. [channel] makes one that holds any
+//! number of values and [bounded] one that holds a few at most; either gives a [Sender],
+//! which can be cloned, and a [Receiver].
+
+use core::{alloc, dealloc};
+use core::time;
+
+/// A queue of values in a ring: room that is reused from the front as values leave.
+struct Ring<T> {
+    buf: *T,
+    cap: usize,
+    head: usize,
+    len: usize,
+}
+
+impl<T> Ring<T> {
+    fn new() -> Ring<T> {
+        Ring { buf: null(), cap: 0, head: 0, len: 0 }
+    }
+
+    fn push_back(&mut self, value: T) {
+        unchecked {
+            if self.len == self.cap {
+                // move to new room, in order from the front
+                let cap = if self.cap == 0 { 8 } else { self.cap * 2 };
+                let buf = alloc::<T>(cap);
+                let mut i = 0;
+                while i < self.len {
+                    buf.add(i).write(self.buf.add((self.head + i) % self.cap).read());
+                    i += 1;
+                }
+                dealloc(self.buf);
+                self.buf = buf;
+                self.cap = cap;
+                self.head = 0;
+            }
+            self.buf.add((self.head + self.len) % self.cap).write(value);
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        unchecked {
+            let value = self.buf.add(self.head).read();
+            self.head = (self.head + 1) % self.cap;
+            self.len -= 1;
+            Some(value)
+        }
+    }
+}
+
+impl<T> Drop for Ring<T> {
+    fn drop(&mut self) {
+        unchecked {
+            let mut i = 0;
+            while i < self.len {
+                drop_in_place(self.buf.add((self.head + i) % self.cap));
+                i += 1;
+            }
+            dealloc(self.buf);
+        }
+    }
+}
+
+/// Who is still there: how many senders, and whether the receiver is; and how many values
+/// went in and came out, which a sender on a rendezvous channel waits on.
+struct Ends {
+    senders: usize,
+    receiver: bool,
+    sent: u64,
+    received: u64,
+}
+
+/// The part of a channel that does not depend on what is sent through it.
+struct Gate {
+    /// Everything about the channel happens while this is locked.
+    ends: Mutex<Ends>,
+    /// A value was sent, or the last sender is gone.
+    arrived: Condvar,
+    /// A value was taken, or the receiver is gone.
+    taken: Condvar,
+}
+
+/// What the two ends of a channel share.
+struct Channel<T> {
+    gate: Arc<Gate>,
+    /// The values on their way. Used only while `gate.ends` is locked.
+    ring: Ring<T>,
+    /// How many values can be on their way at once; 0 for any number.
+    capacity: usize,
+    /// Whether `send` waits until its value is taken: a channel made by `bounded(0)`.
+    rendezvous: bool,
+}
+
+unchecked impl<T: Send> Send for Channel<T> {}
+
+unchecked impl<T: Send> Sync for Channel<T> {}
+
+impl<T> Channel<T> {
+    /// The queue, to change it. Only for a thread that holds the lock of the gate.
+    unchecked fn ring(&self) -> &mut Ring<T> {
+        &mut *(&self.ring as *Ring<T>)
+    }
+}
+
+/// That there is one more sender. A sender is counted by the one of these it holds, so
+/// that sending ends can be cloned whatever it is they send.
+struct SenderCount {
+    gate: Arc<Gate>,
+}
+
+impl Clone for SenderCount {
+    fn clone(&self) -> SenderCount {
+        self.gate.ends.lock().senders += 1;
+        SenderCount { gate: self.gate.clone() }
+    }
+}
+
+impl Drop for SenderCount {
+    fn drop(&mut self) {
+        let mut ends = self.gate.ends.lock();
+        ends.senders -= 1;
+        if ends.senders == 0 {
+            // the receiver may be waiting for a value that will never come
+            self.gate.arrived.notify_all();
+        }
+    }
+}
+
+/// The end of a channel that values are put into. `clone` makes another sender for the
+/// same channel, for another thread.
+pub struct Sender<T> {
+    channel: Arc<Channel<T>>,
+    count: SenderCount,
+}
+
+impl<T> Sender<T> {
+    /// Hand a value to the receiver. On a channel made with `bounded`, this waits while
+    /// the channel is full, and on one made with `bounded(0)` until the receiver has taken
+    /// the value.
+    ///
+    /// `Err` gives the value back when the receiver is gone: nobody would ever take it.
+    pub fn send(&self, value: T) -> Result<(), T> {
+        let gate = self.channel.gate.as_ref();
+        let mut ends = gate.ends.lock();
+        unchecked {
+            let ring = self.channel.ring();
+            loop {
+                if !ends.receiver {
+                    return Err(value);
+                }
+                if self.channel.capacity == 0 || ring.len < self.channel.capacity {
+                    break;
+                }
+                gate.taken.wait(&mut ends);
+            }
+            ring.push_back(value);
+            ends.sent += 1;
+            gate.arrived.notify_one();
+            if self.channel.rendezvous {
+                let ticket = ends.sent;
+                while ends.received < ticket {
+                    if !ends.receiver {
+                        // it is the one value in the channel, and nobody will take it
+                        return Err(ring.pop_front().unwrap());
+                    }
+                    gate.taken.wait(&mut ends);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The end of a channel that values come out of.
+///
+/// A receiver is an iterator over what is sent: `for value in receiver { .. }` takes
+/// values until every sender is gone.
+pub struct Receiver<T> {
+    channel: Arc<Channel<T>>,
+}
+
+impl<T> Receiver<T> {
+    /// Take the next value, waiting for one if there is none. `None` when there is none
+    /// and every sender is gone: no more will come.
+    pub fn recv(&self) -> Option<T> {
+        let gate = self.channel.gate.as_ref();
+        let mut ends = gate.ends.lock();
+        loop {
+            let next = unchecked { self.channel.ring().pop_front() };
+            if next.is_some() {
+                self.took(&mut ends.received);
+                return next;
+            }
+            if ends.senders == 0 {
+                return None;
+            }
+            gate.arrived.wait(&mut ends);
+        }
+    }
+
+    /// Take the next value if there is one right now.
+    pub fn try_recv(&self) -> Option<T> {
+        let gate = self.channel.gate.as_ref();
+        let mut ends = gate.ends.lock();
+        let next = unchecked { self.channel.ring().pop_front() };
+        if next.is_some() {
+            self.took(&mut ends.received);
+        }
+        next
+    }
+
+    /// Take the next value, waiting for one for `limit` at most. `None` when none came in
+    /// that time, or none will come.
+    pub fn recv_timeout(&self, limit: time::Duration) -> Option<T> {
+        let gate = self.channel.gate.as_ref();
+        let deadline = time::Instant::now() + limit;
+        let mut ends = gate.ends.lock();
+        loop {
+            let next = unchecked { self.channel.ring().pop_front() };
+            if next.is_some() {
+                self.took(&mut ends.received);
+                return next;
+            }
+            let left = deadline.remaining();
+            if ends.senders == 0 || left.is_zero() {
+                return None;
+            }
+            gate.arrived.wait_timeout(&mut ends, left);
+        }
+    }
+
+    /// Count a value as taken, and wake the senders that wait for it: one waiting for room,
+    /// or on a rendezvous channel all of them, as only the one that sent it may go on.
+    fn took(&self, received: &mut u64) {
+        *received += 1;
+        if self.channel.rendezvous {
+            self.channel.gate.taken.notify_all();
+        } else {
+            self.channel.gate.taken.notify_one();
+        }
+    }
+
+    /// Whether every sender is gone and nothing is left to take.
+    pub fn is_closed(&self) -> bool {
+        let ends = self.channel.gate.ends.lock();
+        ends.senders == 0 && unchecked { self.channel.ring().len == 0 }
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let gate = self.channel.gate.as_ref();
+        let mut ends = gate.ends.lock();
+        ends.receiver = false;
+        // senders may be waiting for room that nobody will make
+        gate.taken.notify_all();
+    }
+}
+
+impl<T> Iterator for Receiver<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.recv()
+    }
+}
+
+fn open<T>(capacity: usize, rendezvous: bool) -> (Sender<T>, Receiver<T>) {
+    let gate = Arc::new(Gate {
+            ends: Mutex::new(Ends { senders: 1, receiver: true, sent: 0, received: 0 }),
+            arrived: Condvar::new(),
+            taken: Condvar::new(),
+        });
+    let channel = Arc::new(Channel { gate: gate.clone(), ring: Ring::new(), capacity, rendezvous });
+    let sender = Sender { channel: channel.clone(), count: SenderCount { gate } };
+    (sender, Receiver { channel })
+}
+
+/// A channel: a queue that values are put into on one thread and taken out of on
+/// another, in the order they were sent. Sending never waits.
+///
+/// ```
+/// let (sender, receiver) = channel::<String>();
+/// let worker = thread::spawn(|| {
+///     sender.send(String::from("done"));
+/// });
+/// println("{:?}", receiver.recv());
+/// ```
+///
+/// The sender can be cloned, one for each thread that sends. The receiver gets `None`
+/// once every sender is gone and the queue is empty.
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
+    open(0, false)
+}
+
+/// A channel that holds `capacity` values at most: `send` waits while it is full, which
+/// keeps threads that send from running ahead of the one that receives. `bounded(0)` holds
+/// none: `send` waits until the receiver has the value, so the two threads meet.
+pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    if capacity == 0 {
+        return open(1, true);
+    }
+    open(capacity, false)
+}

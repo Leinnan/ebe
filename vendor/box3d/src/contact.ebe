@@ -1,0 +1,244 @@
+//! Contacts and events. After each [World::step], the world has events: contacts that began
+//! and ended touching, hard hits, sensor overlaps that began and ended, bodies that moved and
+//! joints pulled harder than their thresholds. The methods here copy them out of Box3D's
+//! arrays, which the next step overwrites.
+
+use box3d::sys;
+
+/// A point where two shapes touch.
+#[copy]
+#[reflect]
+pub struct ManifoldPoint {
+    /// The point relative to the first body's center of mass, in world axes.
+    pub anchor_a: Vec3,
+    /// The point relative to the second body's center of mass, in world axes.
+    pub anchor_b: Vec3,
+    /// How far apart the shapes are at the point: negative when they overlap.
+    pub separation: f32,
+    /// The impulse along the normal that the last step applied.
+    pub normal_impulse: f32,
+    /// The normal impulse over all sub-steps, including what pushed the shapes apart.
+    pub total_normal_impulse: f32,
+    /// The relative speed of the shapes along the normal, negative when they approach.
+    pub normal_velocity: f32,
+    /// Whether the point was there in the step before.
+    pub persisted: bool,
+}
+
+/// Where two shapes touch: up to four points sharing one normal.
+pub struct Manifold {
+    /// The normal, pointing from the first shape to the second, in world axes.
+    pub normal: Vec3,
+    /// The points.
+    pub points: Vec<ManifoldPoint>,
+}
+
+/// A contact between two shapes that touch, and where.
+pub struct ContactData {
+    /// The contact.
+    pub contact: Contact,
+    /// The first shape.
+    pub shape_a: Shape,
+    /// The second shape.
+    pub shape_b: Shape,
+    /// Where they touch: one manifold for convex shapes, more for a mesh.
+    pub manifolds: Vec<Manifold>,
+}
+
+impl ContactData {
+    fn from_c(c: &sys::b3ContactData) -> ContactData {
+        let mut manifolds = Vec::new();
+        let mut i = 0;
+        while i < c.manifoldCount {
+            let m = unchecked { c.manifolds.add(i as usize).read() };
+            let mut points = Vec::new();
+            let mut j = 0;
+            while j < m.pointCount {
+                let p = m.points[j as usize];
+                points.push(ManifoldPoint {
+                        anchor_a: Vec3::from_c(p.anchorA),
+                        anchor_b: Vec3::from_c(p.anchorB),
+                        separation: p.separation,
+                        normal_impulse: p.normalImpulse,
+                        total_normal_impulse: p.totalNormalImpulse,
+                        normal_velocity: p.normalVelocity,
+                        persisted: p.persisted,
+                    });
+                j += 1;
+            }
+            manifolds.push(Manifold { normal: Vec3::from_c(m.normal), points });
+            i += 1;
+        }
+        ContactData { contact: Contact { id: c.contactId }, shape_a: Shape { id: c.shapeIdA }, shape_b: Shape { id: c.shapeIdB }, manifolds }
+    }
+}
+
+impl Contact {
+    /// The shapes of the contact, and where they touch.
+    pub fn data(self) -> ContactData {
+        let c = unchecked { sys::b3Contact_GetData(self.id) };
+        ContactData::from_c(&c)
+    }
+}
+
+/// Two shapes that began or stopped touching. When they stopped because one was destroyed,
+/// that shape is no longer valid.
+#[copy]
+pub struct ContactTouch {
+    /// The first shape.
+    pub shape_a: Shape,
+    /// The second shape.
+    pub shape_b: Shape,
+    /// The contact; valid while they touch.
+    pub contact: Contact,
+}
+
+/// Two shapes that hit each other faster than the world's hit speed.
+#[copy]
+pub struct ContactHit {
+    /// The first shape.
+    pub shape_a: Shape,
+    /// The second shape.
+    pub shape_b: Shape,
+    /// Where they hit, in the world.
+    pub point: Vec3,
+    /// The normal, from the first shape to the second.
+    pub normal: Vec3,
+    /// How fast they approached, usually in meters per second.
+    pub approach_speed: f32,
+}
+
+/// The contact events of the last step, for shapes made with
+/// [ShapeDef::enable_contact_events] (and [ShapeDef::enable_hit_events] for hits).
+pub struct ContactEvents {
+    /// The pairs that began touching.
+    pub begin: Vec<ContactTouch>,
+    /// The pairs that stopped touching.
+    pub end: Vec<ContactTouch>,
+    /// The hits.
+    pub hit: Vec<ContactHit>,
+}
+
+/// A shape that began or stopped overlapping a sensor shape.
+#[copy]
+pub struct SensorOverlap {
+    /// The sensor.
+    pub sensor: Shape,
+    /// The shape it sees.
+    pub visitor: Shape,
+}
+
+/// The sensor events of the last step, for sensors and the shapes made with
+/// [ShapeDef::enable_sensor_events].
+pub struct SensorEvents {
+    /// The shapes that began overlapping a sensor.
+    pub begin: Vec<SensorOverlap>,
+    /// The shapes that stopped overlapping a sensor.
+    pub end: Vec<SensorOverlap>,
+}
+
+/// A body that moved in the last step, and where it is now: the way to update what is drawn
+/// for only the bodies that moved.
+#[copy]
+pub struct BodyMove {
+    /// The body.
+    pub body: Body,
+    /// Its transform now.
+    pub transform: Transform,
+    /// Whether it fell asleep in this step.
+    pub fell_asleep: bool,
+    /// Its number of your own.
+    pub user_data: usize,
+}
+
+/// A joint whose force or torque went over its threshold in the last step.
+#[copy]
+pub struct JointExceeded {
+    /// The joint.
+    pub joint: Joint,
+    /// Its number of your own.
+    pub user_data: usize,
+}
+
+impl World {
+    /// The contact events of the last step.
+    pub fn contact_events(self) -> ContactEvents {
+        let c = unchecked { sys::b3World_GetContactEvents(self.id) };
+        let mut events = ContactEvents { begin: Vec::new(), end: Vec::new(), hit: Vec::new() };
+        let mut i = 0;
+        while i < c.beginCount {
+            let e = unchecked { c.beginEvents.add(i as usize).read() };
+            events.begin.push(ContactTouch { shape_a: Shape { id: e.shapeIdA }, shape_b: Shape { id: e.shapeIdB }, contact: Contact { id: e.contactId } });
+            i += 1;
+        }
+        i = 0;
+        while i < c.endCount {
+            let e = unchecked { c.endEvents.add(i as usize).read() };
+            events.end.push(ContactTouch { shape_a: Shape { id: e.shapeIdA }, shape_b: Shape { id: e.shapeIdB }, contact: Contact { id: e.contactId } });
+            i += 1;
+        }
+        i = 0;
+        while i < c.hitCount {
+            let e = unchecked { c.hitEvents.add(i as usize).read() };
+            events.hit.push(ContactHit {
+                    shape_a: Shape { id: e.shapeIdA },
+                    shape_b: Shape { id: e.shapeIdB },
+                    point: Vec3::from_c(e.point),
+                    normal: Vec3::from_c(e.normal),
+                    approach_speed: e.approachSpeed,
+                });
+            i += 1;
+        }
+        events
+    }
+
+    /// The sensor events of the last step.
+    pub fn sensor_events(self) -> SensorEvents {
+        let c = unchecked { sys::b3World_GetSensorEvents(self.id) };
+        let mut events = SensorEvents { begin: Vec::new(), end: Vec::new() };
+        let mut i = 0;
+        while i < c.beginCount {
+            let e = unchecked { c.beginEvents.add(i as usize).read() };
+            events.begin.push(SensorOverlap { sensor: Shape { id: e.sensorShapeId }, visitor: Shape { id: e.visitorShapeId } });
+            i += 1;
+        }
+        i = 0;
+        while i < c.endCount {
+            let e = unchecked { c.endEvents.add(i as usize).read() };
+            events.end.push(SensorOverlap { sensor: Shape { id: e.sensorShapeId }, visitor: Shape { id: e.visitorShapeId } });
+            i += 1;
+        }
+        events
+    }
+
+    /// The bodies that moved in the last step.
+    pub fn body_moves(self) -> Vec<BodyMove> {
+        let c = unchecked { sys::b3World_GetBodyEvents(self.id) };
+        let mut moves = Vec::new();
+        let mut i = 0;
+        while i < c.moveCount {
+            let e = unchecked { c.moveEvents.add(i as usize).read() };
+            moves.push(BodyMove {
+                    body: Body { id: e.bodyId },
+                    transform: Transform::from_c(e.transform),
+                    fell_asleep: e.fellAsleep,
+                    user_data: e.userData as usize,
+                });
+            i += 1;
+        }
+        moves
+    }
+
+    /// The joints that went over their force or torque threshold in the last step.
+    pub fn joint_events(self) -> Vec<JointExceeded> {
+        let c = unchecked { sys::b3World_GetJointEvents(self.id) };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.count {
+            let e = unchecked { c.jointEvents.add(i as usize).read() };
+            out.push(JointExceeded { joint: Joint { id: e.jointId }, user_data: e.userData as usize });
+            i += 1;
+        }
+        out
+    }
+}
