@@ -119,7 +119,9 @@ fn main() { println("{}", unchecked { from_c() }); }
         ),
         (0, 0, 0, 0, 0)
     );
-    assert!(counters.disk_hits > 0);
+    // each variant's build memo answers a restarted engine without planning; the link after
+    // the program is removed, below, takes the objects from the cache
+    assert_eq!(counters.plans, 0);
     std::fs::remove_file(&release).unwrap();
     engine.reset_counters();
     assert_eq!(build(&engine, LLVM_RELEASE), release);
