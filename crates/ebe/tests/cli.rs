@@ -495,6 +495,7 @@ fn bundle_lays_out_the_programs_for_this_system() {
 }
 
 /// Lines of a stream, as they come, through a channel.
+#[cfg(unix)]
 fn lines_of(stream: impl Read + Send + 'static) -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -509,6 +510,7 @@ fn lines_of(stream: impl Read + Send + 'static) -> Receiver<String> {
 
 /// Wait for a line containing `text`; every line seen meanwhile goes into `seen`. Generous:
 /// the first build of a test compiles the core library, beside the other tests.
+#[cfg(unix)]
 fn wait_for(lines: &Receiver<String>, seen: &mut Vec<String>, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -528,6 +530,7 @@ fn wait_for(lines: &Receiver<String>, seen: &mut Vec<String>, text: &str) {
 
 /// Like `wait_for`, for a line the program prints, which may come before the watch's own
 /// line about starting it: the two write to the same stream, in no fixed order.
+#[cfg(unix)]
 fn wait_for_program(lines: &Receiver<String>, seen: &mut Vec<String>, text: &str) {
     if !seen.iter().any(|line| line.contains(text)) {
         wait_for(lines, seen, text);
