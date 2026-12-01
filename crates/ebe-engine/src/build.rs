@@ -835,6 +835,7 @@ impl Session<'_> {
         inputs.libs.extend(declared);
         for lib in native {
             inputs.archives.extend(lib.archive.clone());
+            inputs.archives.extend(lib.rust_archive.clone());
             for name in &lib.libs {
                 if !inputs.libs.contains(name) {
                     inputs.libs.push(name.clone());

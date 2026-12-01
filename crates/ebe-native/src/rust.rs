@@ -1,0 +1,322 @@
+//! `[native.cargo]`: a Rust crate built with `cargo` as a static archive.
+//!
+//! The archive is built for the host with `cargo rustc --crate-type staticlib`, in a target
+//! directory of the package's family (or `$EBE_CARGO_TARGET_DIR`, which several projects can
+//! share). `rustc` reports the system libraries a static Rust library needs
+//! (`--print native-static-libs`); they are kept with the archive, which is copied to a path
+//! named after the fingerprint of its inputs so that a rebuilt archive is a new link input.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use ebe_cache::{FileStamp, Fingerprint, Hash};
+use serde::{Deserialize, Serialize};
+
+use crate::{ARCHIVE_EXT, Cargo, NativeLib, archive_stamp, file_name_safe, shell_words, stamp};
+
+/// What the Rust archive of a family was built from, and what it needs at link time.
+#[derive(Serialize, Deserialize)]
+struct RustInputs {
+    fingerprint: Hash,
+    archive: FileStamp,
+    libs: Vec<String>,
+    frameworks: Vec<String>,
+    flags: Vec<String>,
+}
+
+/// The system libraries `rustc` says a static Rust library needs, sorted for the linker.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LinkNeeds {
+    libs: Vec<String>,
+    frameworks: Vec<String>,
+    flags: Vec<String>,
+}
+
+/// Build (or reuse) the Rust archive of `package` and add it, with the libraries it needs,
+/// to `lib`. The caller holds the lock of `family`.
+pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, lib: &mut NativeLib) -> Result<(), String> {
+    let manifest = dir.join(&cargo.manifest);
+    if !manifest.is_file() {
+        return Err(format!("the Cargo manifest `{}` of package `{package}` does not exist", cargo.manifest));
+    }
+    if cargo.lib.is_empty() || !cargo.lib.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("`{}` in `[native.cargo]` of package `{package}` is not a Rust library name", cargo.lib));
+    }
+    let crate_dir = manifest.parent().unwrap_or(dir).to_path_buf();
+    if !crate_dir.join("Cargo.lock").is_file() {
+        return Err(format!(
+            "the Rust crate `{}` of package `{package}` has no `Cargo.lock` next to its manifest; it is built with `--locked`",
+            cargo.manifest
+        ));
+    }
+    let hint = cargo.hint.clone().unwrap_or_else(|| "install Rust from https://rustup.rs".to_string());
+    let Some(triple) = host_triple() else {
+        return Err(format!("package `{package}` builds a Rust library, which is not supported on this system"));
+    };
+    let Some(program) = find_cargo() else {
+        return Err(format!(
+            "package `{package}` builds a Rust library, but `cargo` was not found on the PATH or in ~/.cargo/bin; {hint}\n\
+             (builds run in the workspace daemon, which keeps the PATH it was started with: run `ebe daemon stop` \
+             after installing Rust)"
+        ));
+    };
+    let toolchain = toolchain(&program);
+
+    let mut fp = Fingerprint::new("native cargo");
+    fp.str(&cargo.manifest).str(&cargo.lib).str(triple).str(&toolchain);
+    fp.bytes(&(cargo.features.len() as u64).to_le_bytes());
+    for feature in &cargo.features {
+        fp.str(feature);
+    }
+    for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "MACOSX_DEPLOYMENT_TARGET", "CARGO_PROFILE_RELEASE_DEBUG"] {
+        fp.str(var);
+        if let Some(value) = std::env::var_os(var) {
+            fp.bytes(value.as_encoded_bytes());
+        }
+    }
+    let mut files = Vec::new();
+    crate_files(&crate_dir, &mut files);
+    for path in &files {
+        stamp(&mut fp, path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    }
+    let fingerprint = fp.finish();
+
+    let rust_dir = family.join("rust");
+    let metadata = rust_dir.join("inputs");
+    let archive = rust_dir.join(format!("lib{}-rust-{}.{ARCHIVE_EXT}", file_name_safe(package), &ebe_cache::hex(&fingerprint)[..16]));
+    let previous: Option<RustInputs> = std::fs::read(&metadata).ok().and_then(|bytes| postcard::from_bytes(&bytes).ok());
+    if let Some(previous) = previous
+        && previous.fingerprint == fingerprint
+        && archive_stamp(&archive) == Some(previous.archive)
+    {
+        add(lib, archive, LinkNeeds { libs: previous.libs, frameworks: previous.frameworks, flags: previous.flags });
+        return Ok(());
+    }
+
+    let started = Instant::now();
+    let target_dir = match std::env::var_os("EBE_CARGO_TARGET_DIR") {
+        Some(shared) if !shared.is_empty() => PathBuf::from(shared),
+        _ => family.join("cargo-target"),
+    };
+    let built = target_dir.join(triple).join("release").join(archive_name(&cargo.lib));
+    // Without its output cargo runs `rustc` for the crate again, which reports the
+    // libraries; a crate cargo finds up to date reports nothing.
+    let _ = std::fs::remove_file(&built);
+    let mut command = Command::new(&program);
+    command
+        .arg("rustc")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .args(["--lib", "--release", "--locked", "--crate-type", "staticlib", "--target", triple])
+        .arg("--target-dir")
+        .arg(&target_dir);
+    if !cargo.features.is_empty() {
+        command.arg("--features").arg(cargo.features.join(","));
+    }
+    command.args(["--", "--print", "native-static-libs"]);
+    command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
+    // cargo finds `rustc` next to itself when it was found in ~/.cargo/bin
+    if let Some(bin) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut path = vec![bin.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(path) {
+            command.env("PATH", joined);
+        }
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display()))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+        return Err(format!("building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"));
+    }
+    let Some(needs) = stderr.lines().find_map(|line| line.split_once("native-static-libs:").map(|(_, libs)| parse_link_needs(libs))) else {
+        return Err(format!(
+            "cargo built the Rust library of package `{package}` but `rustc` did not report the system libraries it needs"
+        ));
+    };
+    if !built.is_file() {
+        return Err(format!("cargo did not make {} for package `{package}`", built.display()));
+    }
+    std::fs::create_dir_all(&rust_dir).map_err(|e| format!("cannot create {}: {e}", rust_dir.display()))?;
+    let partial = rust_dir.join(format!("partial.{ARCHIVE_EXT}"));
+    std::fs::copy(&built, &partial).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    std::fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
+    if let Ok(entries) = std::fs::read_dir(&rust_dir) {
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            if path != archive && path.extension().is_some_and(|ext| ext == ARCHIVE_EXT) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let archive_stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
+    let inputs = RustInputs {
+        fingerprint,
+        archive: archive_stamp,
+        libs: needs.libs.clone(),
+        frameworks: needs.frameworks.clone(),
+        flags: needs.flags.clone(),
+    };
+    let bytes = postcard::to_stdvec(&inputs).map_err(|e| e.to_string())?;
+    let pending = rust_dir.join("inputs.pending");
+    std::fs::write(&pending, bytes).map_err(|e| format!("cannot write {}: {e}", pending.display()))?;
+    std::fs::rename(&pending, &metadata).map_err(|e| e.to_string())?;
+    add(lib, archive, needs);
+    lib.rust_built = Some(started.elapsed());
+    Ok(())
+}
+
+fn add(lib: &mut NativeLib, archive: PathBuf, needs: LinkNeeds) {
+    lib.rust_archive = Some(archive);
+    for name in needs.libs {
+        if !lib.libs.contains(&name) {
+            lib.libs.push(name);
+        }
+    }
+    for name in needs.frameworks {
+        if !lib.frameworks.contains(&name) {
+            lib.frameworks.push(name);
+        }
+    }
+    lib.link_flags.extend(needs.flags);
+}
+
+/// The file cargo makes for a static library.
+fn archive_name(lib: &str) -> String {
+    if cfg!(windows) { format!("{lib}.lib") } else { format!("lib{lib}.a") }
+}
+
+/// The Rust target of the host, which is what Ebe builds for on the desktop.
+fn host_triple() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        // Ebe links with clang for the Microsoft target
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        _ => return None,
+    })
+}
+
+/// `$CARGO`, or `cargo` on the `PATH`, or the one rustup installs in `~/.cargo/bin`.
+fn find_cargo() -> Option<PathBuf> {
+    if let Some(cargo) = std::env::var_os("CARGO").filter(|c| !c.is_empty()) {
+        return Some(PathBuf::from(cargo));
+    }
+    let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
+    {
+        return Some(found);
+    }
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")))?;
+    Some(home.join("bin").join(name)).filter(|file| file.is_file())
+}
+
+/// What `rustc -vV` says, for the fingerprint: a new toolchain builds the archive anew. It is
+/// asked once per process, which is a daemon that lives across builds.
+fn toolchain(cargo: &Path) -> String {
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(cargo) {
+        return known.clone();
+    }
+    let rustc = std::env::var_os("RUSTC").map(PathBuf::from).unwrap_or_else(|| {
+        let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
+    });
+    let version = Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(cargo.to_path_buf(), version.clone());
+    version
+}
+
+/// The files of a crate: everything but build output and hidden directories.
+fn crate_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "target" {
+                crate_files(&path, out);
+            }
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// Read what follows `native-static-libs:`: `-lfoo` and `-framework Foo` from Unix linkers,
+/// `foo.lib` from Microsoft's (whose `/defaultlib:` options clang supplies by itself).
+fn parse_link_needs(text: &str) -> LinkNeeds {
+    let mut needs = LinkNeeds::default();
+    let mut words = shell_words(text).into_iter();
+    while let Some(word) = words.next() {
+        if word == "-framework" {
+            if let Some(name) = words.next()
+                && !needs.frameworks.contains(&name)
+            {
+                needs.frameworks.push(name);
+            }
+        } else if let Some(name) = word.strip_prefix("-l") {
+            let name = name.to_string();
+            if !name.is_empty() && !needs.libs.contains(&name) {
+                needs.libs.push(name);
+            }
+        } else if let Some(name) = word.strip_suffix(".lib").filter(|n| !n.contains(['/', '\\'])) {
+            let name = name.to_string();
+            if !needs.libs.contains(&name) {
+                needs.libs.push(name);
+            }
+        } else if word.starts_with('/') {
+            // `/defaultlib:msvcrt`
+        } else {
+            needs.flags.push(word);
+        }
+    }
+    needs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_needs_of_unix_and_windows_libraries() {
+        let mac = parse_link_needs(" -framework CoreFoundation -framework Security -liconv -lSystem -lc -lm -lc");
+        assert_eq!(mac.frameworks, ["CoreFoundation", "Security"]);
+        assert_eq!(mac.libs, ["iconv", "System", "c", "m"]);
+        assert!(mac.flags.is_empty());
+        let windows = parse_link_needs(" kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt");
+        assert_eq!(windows.libs, ["kernel32", "advapi32", "ntdll", "userenv", "ws2_32", "dbghelp"]);
+        assert!(windows.flags.is_empty());
+    }
+
+    #[test]
+    fn cargo_settings_of_a_target_section_replace_the_common_ones() {
+        let native: crate::Native = toml::from_str(
+            "[cargo]\nmanifest = \"a/Cargo.toml\"\nlib = \"a\"\n\
+             [desktop.cargo]\nmanifest = \"b/Cargo.toml\"\nlib = \"b\"\nfeatures = [\"x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(native.for_target(true).cargo.unwrap().lib, "a");
+        let desktop = native.for_target(false).cargo.unwrap();
+        assert_eq!((desktop.lib.as_str(), desktop.features), ("b", vec!["x".to_string()]));
+    }
+}

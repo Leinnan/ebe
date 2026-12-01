@@ -279,6 +279,7 @@ sockets, signals, terminals and `io::Poller` are not available in the browser;
 | `pkg_config` | System libraries looked up with `pkg-config`, which supplies their header directories and linker arguments. |
 | `pkg_config_path` | Directories searched for `.pc` files before those `pkg-config` knows, for libraries installed where it does not look, such as Homebrew's keg-only `openssl@3`. Relative paths are relative to the package directory; directories that do not exist are skipped. |
 | `pkg_config_hint` | What the error says when `pkg-config` cannot find the libraries: how to install them. |
+| `cargo` | A table, `[native.cargo]` (or `[native.desktop.cargo]` and so on): a Rust crate built with `cargo` as a static library and linked with the package. See below. |
 
 ### System libraries through `pkg-config`
 
@@ -315,6 +316,38 @@ pkg_config_path = ["/opt/homebrew/opt/openssl@3/lib/pkgconfig", "/usr/local/opt/
 variable names another program to run in its place, and `PKG_CONFIG_PATH` works as usual.
 Builds run in the workspace daemon, which keeps the environment it was started with: after
 changing either variable, run `ebe daemon stop`.
+
+### Rust libraries through `cargo`
+
+A package can link a Rust crate that exports a C interface (`#[no_mangle] extern "C"`
+functions, as a crate made for C does). `[native.cargo]` names the crate's manifest and its
+library:
+
+```toml
+[native.desktop.cargo]
+manifest = "native/iroh-c-ffi/Cargo.toml"   # relative to the package directory
+lib = "iroh_c_ffi"                          # the library cargo makes: libiroh_c_ffi.a
+features = []                               # cargo features to turn on
+hint = "iroh is built from Rust source: install Rust from https://rustup.rs"
+```
+
+At build time Ebe runs `cargo rustc --lib --release --locked --crate-type staticlib` for the
+host's target and links the archive after the package's C archive. The system libraries a
+static Rust library needs are those `rustc` reports for it (`--print native-static-libs`), so
+the manifest lists none. A `Cargo.lock` must sit next to the crate's manifest, and a crate
+inside a directory that holds another Cargo workspace needs an empty `[workspace]` table of
+its own.
+
+- The build needs Rust (`cargo`, from the `PATH`, `$CARGO` or `~/.cargo/bin`) and, the first
+  time, the crate's dependencies from crates.io. A crate as big as iroh takes minutes to
+  build the first time. The archive is then reused until the crate's files, the features,
+  the Rust toolchain or `RUSTFLAGS` change.
+- cargo's target directory is `.ebe/build/native/<package>-deps-<id>/cargo-target/` in the
+  root project. `EBE_CARGO_TARGET_DIR` names one that several projects share.
+- One program links at most one Rust library: each would bring its own copy of Rust's
+  standard library.
+- There is no browser build of a Rust library, so put the table under `[native.desktop]`
+  when the package also builds for the browser.
 
 ### Cached static archives
 

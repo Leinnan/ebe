@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use ebe_cache::{FileStamp, Fingerprint, Hash, file_stamp, stamp_metadata};
 use serde::{Deserialize, Serialize};
 
+mod rust;
+
 /// `[native]` section in `ebe.toml`: C/C++/Objective-C sources and link dependencies.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +58,9 @@ pub struct Native {
     /// them.
     #[serde(default)]
     pub pkg_config_hint: Option<String>,
+    /// A Rust library built with `cargo` as a static archive and linked with the package.
+    #[serde(default)]
+    pub cargo: Option<Cargo>,
     #[serde(default)]
     pub macos: Option<Box<Native>>,
     #[serde(default)]
@@ -101,9 +106,30 @@ impl Native {
             if extra.pkg_config_hint.is_some() {
                 out.pkg_config_hint = extra.pkg_config_hint.clone();
             }
+            if extra.cargo.is_some() {
+                out.cargo = extra.cargo.clone();
+            }
         }
         out
     }
+}
+
+/// `[native.cargo]`: a Rust crate whose library is built as a static archive. The system
+/// libraries the archive needs are what `rustc` reports for it (`native-static-libs`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Cargo {
+    /// The crate's `Cargo.toml`, relative to the package directory. A `Cargo.lock` must sit
+    /// next to it: the build is `--locked`.
+    pub manifest: String,
+    /// The name of the library target, as in `lib<name>.a`.
+    pub lib: String,
+    /// Cargo features to turn on.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// What to tell the user when `cargo` cannot be found or the build fails.
+    #[serde(default)]
+    pub hint: Option<String>,
 }
 
 /// Compiler and target environment supplied by the caller.
@@ -136,17 +162,28 @@ pub struct NativeLib {
     pub link_flags: Vec<String>,
     /// Number of files compiled and the time it took, when the archive was not reused.
     pub built: Option<(usize, Duration)>,
+    /// The static archive of the package's Rust library (`[native.cargo]`), linked after
+    /// `archive`.
+    pub rust_archive: Option<PathBuf>,
+    /// The time `cargo` took, when the Rust archive was not reused.
+    pub rust_built: Option<Duration>,
 }
 
 impl NativeLib {
     pub fn note(&self) -> Option<String> {
-        let (files, time) = self.built?;
-        let plural = if files == 1 { "" } else { "s" };
-        Some(format!(
-            "compiled native library `{}` ({files} file{plural}) in {:.1} s",
-            self.package,
-            time.as_secs_f64()
-        ))
+        let mut notes = Vec::new();
+        if let Some(time) = self.rust_built {
+            notes.push(format!("built Rust library `{}` in {:.1} s", self.package, time.as_secs_f64()));
+        }
+        if let Some((files, time)) = self.built {
+            let plural = if files == 1 { "" } else { "s" };
+            notes.push(format!(
+                "compiled native library `{}` ({files} file{plural}) in {:.1} s",
+                self.package,
+                time.as_secs_f64()
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
     }
 }
 
@@ -212,7 +249,7 @@ fn response_file(objects: &[PathBuf]) -> String {
 }
 
 /// File name of a static library.
-const ARCHIVE_EXT: &str = if cfg!(windows) { "lib" } else { "a" };
+pub(crate) const ARCHIVE_EXT: &str = if cfg!(windows) { "lib" } else { "a" };
 
 fn pkg_config_program() -> String {
     std::env::var("PKG_CONFIG").unwrap_or_else(|_| "pkg-config".to_string())
@@ -316,6 +353,14 @@ fn shell_words(text: &str) -> Vec<String> {
 /// so that one package's slowest file does not hold up the next package.
 pub fn ensure_all(root: &Path, inputs: Vec<NativePackage>, env: &NativeEnv) -> Result<Vec<NativeLib>, String> {
     let build_dir = root.join(".ebe").join("build").join("native");
+    let rust: Vec<&str> = inputs.iter().filter(|p| p.cfg.cargo.is_some()).map(|p| p.package.as_str()).collect();
+    if rust.len() > 1 {
+        return Err(format!(
+            "packages `{}` and `{}` both build a Rust library with `[native.cargo]`, but one program can \
+             link only one: each brings its own copy of Rust's standard library",
+            rust[0], rust[1]
+        ));
+    }
     let mut packages: Vec<_> = inputs
         .into_iter()
         .enumerate()
@@ -544,6 +589,16 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
         lib.link_flags = pkg_config(package, dir, &cfg, "--libs")?;
     }
     lib.link_flags.extend(cfg.link_args.iter().cloned());
+    // the lock of the family is taken once: a second lock of the same file by this process
+    // would wait for the first
+    let mut lock = None;
+    if let Some(cargo) = &cfg.cargo {
+        if env.is_wasm {
+            return Err(format!("package `{package}` builds a Rust library with `[native.cargo]`, which has no browser build"));
+        }
+        lock = Some(lock_family(&family)?);
+        rust::ensure(package, dir, cargo, &family, &mut lib)?;
+    }
     if cfg.sources.is_empty() {
         return Ok(Step::Reused(lib));
     }
@@ -630,7 +685,10 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
     }
     let base = fp.finish();
 
-    let lock = lock_family(&family)?;
+    let lock = match lock {
+        Some(lock) => lock,
+        None => lock_family(&family)?,
+    };
     let metadata = family.join("inputs");
     let previous: Option<ArchiveInputs> = std::fs::read(&metadata).ok()
         .and_then(|bytes| postcard::from_bytes(&bytes).ok());
