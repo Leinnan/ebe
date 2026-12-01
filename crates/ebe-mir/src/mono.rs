@@ -2,6 +2,7 @@
 //! program needs to link.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
 use ebe_sema::scope::{AdtKind, Env};
 use ebe_sema::ty::{DefId, IntTy, Ty};
@@ -561,8 +562,42 @@ pub fn references(body: &Body, env: &Env) -> Vec<Instance> {
 pub struct Item {
     pub instance: Instance,
     pub symbol: String,
-    pub body: Body,
+    pub made: Arc<Made>,
 }
+
+/// A generated function's code, shared with the next build while what it is made from stays.
+#[derive(Debug)]
+pub struct Made {
+    pub body: Body,
+    /// What the body refers to.
+    refs: Vec<Instance>,
+    /// A fingerprint of the body, which the engine works out once.
+    pub fingerprint: OnceLock<[u8; 32]>,
+}
+
+impl Made {
+    pub fn new(body: Body, env: &Env) -> Self {
+        let refs = references(&body, env);
+        Made { body, refs, fingerprint: OnceLock::new() }
+    }
+}
+
+/// What `collect` worked out, for the next build of the same program: while no package's
+/// interface changes (an edit inside a function body), an instance of a generic function
+/// whose body is the same is the same, and so is what a body refers to.
+#[derive(Default)]
+pub struct MonoCache {
+    /// The interfaces of every package the results were worked out against.
+    global: [u8; 32],
+    /// What the body of each checked function refers to, by its fingerprint.
+    refs: HashMap<DefId, ([u8; 32], Arc<Vec<Instance>>)>,
+    /// Generated functions, with the fingerprint of the generic body they were made from.
+    made: MadeByInstance,
+}
+
+/// Generated functions by instance: the fingerprint of the generic body each was made
+/// from, its symbol and its code.
+type MadeByInstance = HashMap<Instance, (Option<[u8; 32]>, String, Arc<Made>)>;
 
 /// Type arguments nested deeper than this are taken for a generic function that calls itself
 /// with ever larger types (`f::<Vec<T>>` inside `f<T>`), which has no finite set of instances.
@@ -681,14 +716,52 @@ fn claim(owners: &mut HashMap<String, Instance>, symbol: &str, inst: &Instance) 
 /// `body_of` returns the MIR of a function or closure as it was checked, generic or not.
 /// Functions that are not generic are compiled with the file that defines them: they are
 /// not returned among the generated functions, only named in `live`.
+///
+/// `fingerprint_of` gives a fingerprint of each body `body_of` gives, by which `cache` knows
+/// the results of the last collection it can use; `global` is a fingerprint of every
+/// package's interface, against which they were worked out.
+#[allow(clippy::too_many_arguments)]
 pub fn collect<'b>(
     roots: &[Instance],
     whole: &[&'b Body],
     body_of: &dyn Fn(DefId) -> Option<&'b Body>,
+    fingerprint_of: &dyn Fn(DefId) -> Option<[u8; 32]>,
     env: &Env,
     lang: &GlueLang,
     app: &AppInfo,
+    cache: &mut MonoCache,
+    global: [u8; 32],
 ) -> Result<Collected, String> {
+    if cache.global != global {
+        let stale = std::mem::replace(cache, MonoCache { global, ..MonoCache::default() });
+        drop_elsewhere(stale);
+    }
+    let old_refs = std::mem::take(&mut cache.refs);
+    let mut old_made = std::mem::take(&mut cache.made);
+    let mut new_refs: HashMap<DefId, ([u8; 32], Arc<Vec<Instance>>)> = HashMap::new();
+    let mut new_made: MadeByInstance = HashMap::new();
+    // what a checked body refers to: from the last collection while the body is the same
+    let mut refs_of = |body: &Body| -> Arc<Vec<Instance>> {
+        let fp = fingerprint_of(body.def);
+        if let Some(fp) = fp
+            && !old_refs.is_empty()
+        {
+            if let Some((_, refs)) = new_refs.get(&body.def) {
+                return refs.clone();
+            }
+            if let Some((old, refs)) = old_refs.get(&body.def)
+                && *old == fp
+            {
+                new_refs.insert(body.def, (fp, refs.clone()));
+                return refs.clone();
+            }
+        }
+        let refs = Arc::new(references(body, env));
+        if let Some(fp) = fp {
+            new_refs.insert(body.def, (fp, refs.clone()));
+        }
+        refs
+    };
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
     let mut statics: BTreeMap<String, Static> = BTreeMap::new();
     // found the first time a type is described; most programs never need it
@@ -699,7 +772,7 @@ pub fn collect<'b>(
     let mut live: BTreeSet<DefId> = BTreeSet::new();
     for body in whole {
         live.insert(body.def);
-        work.extend(references(body, env));
+        work.extend(refs_of(body).iter().cloned());
     }
     // A function compiled with its file: note that the program has it and go on from what
     // it refers to. A declaration of a C function has no body and leads nowhere.
@@ -707,8 +780,16 @@ pub fn collect<'b>(
         if live.insert(def)
             && let Some(body) = body_of(def)
         {
-            work.extend(references(body, env));
+            work.extend(refs_of(body).iter().cloned());
         }
+    };
+    // a generated function from the last collection, if it was made from the same body
+    let mut reuse = |inst: &Instance, from: Option<[u8; 32]>| -> Option<(String, Arc<Made>)> {
+        if old_made.is_empty() {
+            return None;
+        }
+        let (fp, symbol, made) = old_made.remove(inst)?;
+        (fp == from).then_some((symbol, made))
     };
     while let Some(inst) = work.pop() {
         if !seen.insert(inst.clone()) {
@@ -736,7 +817,11 @@ pub fn collect<'b>(
                         sig.name
                     ));
                 }
-                subst_body(generic, targs, env)?
+                let from = fingerprint_of(*id);
+                match reuse(&inst, from).filter(|_| from.is_some()) {
+                    Some(found) => Generated::Reused(from, found),
+                    None => Generated::New(from, subst_body(generic, targs, env)?),
+                }
             }
             Instance::Closure { def, targs, .. } => {
                 if targs.is_empty() {
@@ -750,11 +835,25 @@ pub fn collect<'b>(
                 if targs.iter().any(|t| t.has_param() || t.has_error()) {
                     return Err("could not determine the type arguments for a closure".into());
                 }
-                subst_body(generic, targs, env)?
+                let from = fingerprint_of(*def);
+                match reuse(&inst, from).filter(|_| from.is_some()) {
+                    Some(found) => Generated::Reused(from, found),
+                    None => Generated::New(from, subst_body(generic, targs, env)?),
+                }
             }
-            Instance::Glue(kind, ty) => glue::build(*kind, ty, env, lang),
-            Instance::Ctor(adt, targs, variant) => glue::build_ctor(*adt, targs, *variant, env),
-            Instance::CEntry(inner) => glue::build_c_entry(inner, env, lang)?,
+            // made from the types alone, which `global` stands for
+            Instance::Glue(kind, ty) => match reuse(&inst, None) {
+                Some(found) => Generated::Reused(None, found),
+                None => Generated::New(None, glue::build(*kind, ty, env, lang)),
+            },
+            Instance::Ctor(adt, targs, variant) => match reuse(&inst, None) {
+                Some(found) => Generated::Reused(None, found),
+                None => Generated::New(None, glue::build_ctor(*adt, targs, *variant, env)),
+            },
+            Instance::CEntry(inner) => match reuse(&inst, None) {
+                Some(found) => Generated::Reused(None, found),
+                None => Generated::New(None, glue::build_c_entry(inner, env, lang)?),
+            },
             Instance::Main => continue,
             Instance::Vtable(ty, dynamic) => {
                 if ty.has_param() || ty.has_error() {
@@ -820,10 +919,33 @@ pub fn collect<'b>(
                 continue;
             }
         };
-        work.extend(references(&body, env));
-        let symbol = inst.symbol(env);
+        let (from, symbol, made) = match body {
+            Generated::Reused(from, (symbol, made)) => (from, symbol, made),
+            Generated::New(from, body) => (from, inst.symbol(env), Arc::new(Made::new(body, env))),
+        };
+        work.extend(made.refs.iter().cloned());
         claim(&mut owners, &symbol, &inst)?;
-        items.insert(symbol.clone(), Item { instance: inst, symbol, body });
+        new_made.insert(inst.clone(), (from, symbol.clone(), made.clone()));
+        items.insert(symbol.clone(), Item { instance: inst, symbol, made });
     }
+    drop(refs_of);
+    drop(reuse);
+    cache.refs = new_refs;
+    cache.made = new_made;
+    drop_elsewhere((old_refs, old_made));
     Ok(Collected { fns: items, statics, live })
+}
+
+/// Free what the last collection made and this one did not use on another thread: freeing
+/// thousands of function bodies takes longer than making the plan wait for it is worth.
+fn drop_elsewhere<T: Send + 'static>(value: T) {
+    // when no thread starts, the value goes with the closure, here
+    let _ = std::thread::Builder::new().name("ebe-free".into()).spawn(move || drop(value));
+}
+
+/// A generated function: from the last collection (with its symbol), or made now; with the
+/// fingerprint of the generic body it is made from.
+enum Generated {
+    Reused(Option<[u8; 32]>, (String, Arc<Made>)),
+    New(Option<[u8; 32]>, Body),
 }

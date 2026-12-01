@@ -1137,7 +1137,10 @@ impl Session<'_> {
             }
             None => BTreeSet::new(),
         };
+        // the fingerprints of the MIR, each file's worked out once, on every core
+        par::map(&checked, |(_, c, _)| (!c.mir.is_empty()).then(|| c.mir_fingerprint(0)));
         let mut bodies: HashMap<DefId, &Body> = HashMap::new();
+        let mut fingerprints: HashMap<DefId, Hash> = HashMap::new();
         let mut whole: Vec<&Body> = Vec::new();
         for (path, c, _) in &checked {
             // the tests of the core library are compiled whole, and of the rest of it what
@@ -1149,8 +1152,9 @@ impl Session<'_> {
             let own = own
                 && (others.is_empty()
                     || c.mir.first().and_then(|b| env.scope_of(b.def.file)).is_none_or(|scope| !others.contains(&scope.path)));
-            for body in &c.mir {
+            for (index, body) in c.mir.iter().enumerate() {
                 bodies.insert(body.def, body);
+                fingerprints.insert(body.def, c.mir_fingerprint(index));
                 let wanted = target == Target::Tests || !env.is_test_code(body.def);
                 if own && wanted && body.generics.is_empty() {
                     whole.push(body);
@@ -1166,7 +1170,17 @@ impl Session<'_> {
             app.icon = Some((hash, png.len() as u64));
             included.made.insert(hash, png);
         }
-        let collected = mono::collect(&roots, &whole, &|id| bodies.get(&id).copied(), &env, &lang, &app)?;
+        let collected = mono::collect(
+            &roots,
+            &whole,
+            &|id| bodies.get(&id).copied(),
+            &|id| fingerprints.get(&id).copied(),
+            &env,
+            &lang,
+            &app,
+            &mut self.st.mono_cache,
+            packages.global,
+        )?;
         let (mut items, mut statics, live) = (collected.fns, collected.statics, collected.live);
         let user_main = match target {
             Target::Program => Some(self.find_main(&env, bin.map_or("", |b| &b.package))?),
@@ -1175,12 +1189,12 @@ impl Session<'_> {
         if let Some(main_body) = main_body {
             items.insert(
                 "main".to_string(),
-                Item { instance: Instance::Main, symbol: "main".to_string(), body: main_body },
+                Item { instance: Instance::Main, symbol: "main".to_string(), made: Arc::new(mono::Made::new(main_body, &env)) },
             );
         }
         // what a hot build's patches are measured against: every generated function and static
         let item_fps: HashMap<String, Hash> = if options.hot {
-            items.iter().map(|(symbol, item)| (symbol.clone(), code_hash(&item.body)))
+            items.iter().map(|(symbol, item)| (symbol.clone(), code_hash(&item.made.body)))
                 .chain(statics.iter().map(|(symbol, data)| (symbol.clone(), serialized_hash(data))))
                 .collect()
         } else {
@@ -1330,7 +1344,7 @@ impl Session<'_> {
                 Some(own) => cache_key(&format!("{}:{own}:shard-{shard}", target.key())),
                 None => cache_key(&format!("{}:shard-{shard}", target.key())),
             };
-            let fns = members.into_iter().map(|item| (item.symbol, Code::Made(item.body))).collect();
+            let fns = members.into_iter().map(|item| (item.symbol, Code::Made(item.made))).collect();
             units.push(Unit::new(Stage::Instances, key, fns, data));
         }
 
@@ -1639,31 +1653,27 @@ enum Code {
     /// A function of a source file: the body at this index of what checking the file gave.
     /// The bodies of a whole program are shared with the engine's memory, not copied.
     InFile(Arc<Checked>, usize),
-    /// A generated function.
-    Made(Body),
+    /// A generated function, shared with the next build while it is the same.
+    Made(Arc<mono::Made>),
 }
 
 impl Code {
     fn body(&self) -> &Body {
         match self {
             Code::InFile(checked, index) => &checked.mir[*index],
-            Code::Made(body) => body,
+            Code::Made(made) => &made.body,
         }
     }
 
     fn fingerprint(&self) -> Hash {
         match self {
-            Code::InFile(checked, index) => {
-                checked.mir_fingerprints.get_or_init(|| {
-                    checked.mir.iter().map(serialized_hash).collect()
-                })[*index]
-            }
-            Code::Made(body) => serialized_hash(body),
+            Code::InFile(checked, index) => checked.mir_fingerprint(*index),
+            Code::Made(made) => *made.fingerprint.get_or_init(|| serialized_hash(&made.body)),
         }
     }
 }
 
-fn serialized_hash(value: &impl serde::Serialize) -> Hash {
+pub(crate) fn serialized_hash(value: &impl serde::Serialize) -> Hash {
     ebe_cache::hash(&postcard::to_stdvec(value).expect("code generation input serializes"))
 }
 

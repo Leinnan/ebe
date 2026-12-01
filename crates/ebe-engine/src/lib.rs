@@ -209,6 +209,13 @@ impl<T> Tracked<T> {
     }
 }
 
+impl Checked {
+    /// A fingerprint of the MIR of the function at `index` of `mir`.
+    pub(crate) fn mir_fingerprint(&self, index: usize) -> Hash {
+        self.mir_fingerprints.get_or_init(|| self.mir.iter().map(build::serialized_hash).collect())[index]
+    }
+}
+
 impl CheckedRecord {
     /// Also says which files were included, and what was in them.
     fn checked_fingerprint(&self, base: &Hash) -> Hash {
@@ -492,6 +499,8 @@ pub(crate) struct State {
     mem_tick: u64,
     /// The object files this daemon wrote or checked for a link, as it left them.
     pub(crate) object_files: HashMap<PathBuf, FileStamp>,
+    /// What the last link plan's `mono::collect` worked out, for the next one.
+    pub(crate) mono_cache: ebe_mir::mono::MonoCache,
     /// Links of programs whose own code calls frameworks that a C package's dev shared
     /// library carries, which therefore link the frameworks too.
     pub(crate) framework_links: std::collections::HashSet<String>,
@@ -515,6 +524,7 @@ impl State {
         self.mem.clear();
         self.mem_lru.clear();
         self.object_files.clear();
+        self.mono_cache = Default::default();
         self.pending.clear();
         self.links.clear();
         self.hot_bases.clear();
@@ -757,6 +767,7 @@ impl Engine {
                 mem_lru: HashMap::new(),
                 object_files: HashMap::new(),
                 framework_links: Default::default(),
+                mono_cache: Default::default(),
                 mem_tick: 0,
                 pending: Vec::new(),
                 links: HashMap::new(),
