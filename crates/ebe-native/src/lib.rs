@@ -6,7 +6,7 @@
 //! daemons of several builds of `ebe` share these directories, so each is locked while its
 //! archive is checked and built.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -410,8 +410,25 @@ fn stamp(fp: &mut Fingerprint, path: &Path) -> std::io::Result<()> {
 #[derive(Serialize, Deserialize)]
 struct ArchiveInputs {
     fingerprint: Hash,
-    headers: BTreeSet<PathBuf>,
+    /// Sorted: a list decodes much faster than a set of paths.
+    headers: Vec<PathBuf>,
     archive: FileStamp,
+}
+
+/// What the last build of a family recorded, kept in memory while its file is unchanged:
+/// a daemon checks it on every build.
+fn read_inputs(path: &Path) -> Option<std::sync::Arc<ArchiveInputs>> {
+    type Read = HashMap<PathBuf, (FileStamp, std::sync::Arc<ArchiveInputs>)>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let stamp = file_stamp(path).ok()?;
+    if let Some((seen, inputs)) = READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(path)
+        && *seen == stamp
+    {
+        return Some(inputs.clone());
+    }
+    let inputs = std::sync::Arc::new(postcard::from_bytes::<ArchiveInputs>(&std::fs::read(path).ok()?).ok()?);
+    READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_path_buf(), (stamp, inputs.clone()));
+    Some(inputs)
 }
 
 fn archive_stamp(path: &Path) -> Option<FileStamp> {
@@ -419,13 +436,36 @@ fn archive_stamp(path: &Path) -> Option<FileStamp> {
     meta.is_file().then(|| stamp_metadata(path, &meta))
 }
 
-fn archive_fingerprint(base: &Hash, headers: &BTreeSet<PathBuf>) -> Result<Hash, String> {
+fn archive_fingerprint(base: &Hash, headers: &[PathBuf]) -> Result<Hash, String> {
     let mut fp = Fingerprint::new("native dependencies");
     fp.hash(base);
+    // The headers of a platform SDK (a thousand for a program on Cocoa) change only when the
+    // SDK is replaced, which its settings file says: it stands for all of them.
+    let mut sdks: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
     for path in headers {
-        stamp(&mut fp, path).map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+        match sdk_of(path) {
+            Some(sdk) => sdks.entry(sdk).or_default().push(path),
+            None => stamp(&mut fp, path).map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?,
+        }
+    }
+    for (sdk, paths) in sdks {
+        let settings = sdk.join("SDKSettings.json");
+        if stamp(&mut fp, &settings).is_ok() {
+            continue;
+        }
+        for path in paths {
+            stamp(&mut fp, path).map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+        }
     }
     Ok(fp.finish())
+}
+
+/// The `<name>.sdk` directory a header is in, on macOS.
+fn sdk_of(path: &Path) -> Option<&Path> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    path.ancestors().find(|dir| dir.extension().is_some_and(|e| e == "sdk"))
 }
 
 /// The dependency rule emitted with `-MT ebe-native`. Make quotes spaces and hash marks
@@ -689,9 +729,7 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
         Some(lock) => lock,
         None => lock_family(&family)?,
     };
-    let metadata = family.join("inputs");
-    let previous: Option<ArchiveInputs> = std::fs::read(&metadata).ok()
-        .and_then(|bytes| postcard::from_bytes(&bytes).ok());
+    let previous = read_inputs(&family.join("inputs"));
     if let Some(previous) = previous
         && archive_fingerprint(&base, &previous.headers).ok() == Some(previous.fingerprint)
     {
@@ -819,6 +857,7 @@ impl Build {
         for depfile in &depfiles {
             headers.extend(read_depfile(depfile, &dir)?);
         }
+        let headers: Vec<PathBuf> = headers.into_iter().collect();
         let fingerprint = archive_fingerprint(&base, &headers)?;
         let archive = archive_path(&family, &package, &fingerprint);
         let inputs = scratch.0.join("inputs");
@@ -865,6 +904,38 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_sdk_settings_file_stands_for_the_sdk_headers() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ebe-sdk-test-{}", std::process::id()));
+        let sdk = dir.join("Fake.sdk");
+        std::fs::create_dir_all(sdk.join("usr/include")).unwrap();
+        std::fs::write(sdk.join("SDKSettings.json"), "{}").unwrap();
+        let inside = sdk.join("usr/include/a.h");
+        let outside = dir.join("b.h");
+        std::fs::write(&inside, "a").unwrap();
+        std::fs::write(&outside, "b").unwrap();
+        let headers = vec![inside.clone(), outside.clone()];
+        let base = [7; 32];
+        let first = archive_fingerprint(&base, &headers).unwrap();
+        // a header of the SDK is not looked at by itself
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::write(&inside, "changed").unwrap();
+        assert_eq!(archive_fingerprint(&base, &headers).unwrap(), first);
+        // a replaced SDK is
+        std::fs::remove_file(sdk.join("SDKSettings.json")).unwrap();
+        std::fs::write(sdk.join("SDKSettings.json"), "{\"v\": 2}").unwrap();
+        let second = archive_fingerprint(&base, &headers).unwrap();
+        assert_ne!(second, first);
+        // and so is any other header
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::write(&outside, "bb").unwrap();
+        assert_ne!(archive_fingerprint(&base, &headers).unwrap(), second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn long_object_lists_go_in_a_response_file_where_command_lines_are_short() {

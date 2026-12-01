@@ -220,7 +220,7 @@ pinned = { git = "https://github.com/someone/pinned", rev = "3f2c1a9b" }
 ## Native C & Objective-C builds (`[native]`)
 
 The C compiler records the headers it reads, including transitive headers found through
-`cflags` or `pkg-config`. Changes to those headers invalidate the cached archive.
+`cflags` or `pkg-config`. Changes to those headers invalidate the cached archive. The headers of a macOS SDK are not checked one by one: the SDK's `SDKSettings.json`, which changes when Xcode replaces the SDK, stands for them.
 
 A project or any path dependency can bundle C (`.c`), C++ (`.cpp`, `.cc`, `.cxx`) and, on macOS, Objective-C (`.m`) sources directly in `ebe.toml` under `[native]`, with host-specific additions under `[native.macos]`, `[native.linux]` and `[native.windows]`, additions for all three under `[native.desktop]`, and those for the browser under `[native.emscripten]` (a browser build takes neither the desktop nor the host's section):
 
