@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Automated build-time privacy, security, LFS, link and agent-file audit.
- * Fails CI if the static site under `site/dist/` leaks any third-party asset requests,
+ * Fails CI if the static site under `site/dist/` leaks any third-party asset requests (the
+ * one exception is the GoatCounter page-view script, ALLOWED_EXTERNAL_SCRIPT below),
  * has broken internal routes, unrewritten `.md` links, Git LFS pointers, pages over the size
  * budget, or llms.txt / llms-full.txt / markdown twins / robots.txt that do not hold up.
  *
@@ -104,6 +105,9 @@ const FORBIDDEN_EXTERNAL_ATTR =
   /<(script|img|iframe|video|audio|source|embed|object)\b[^>]*\bsrc=["'](https?:)?\/\//gi;
 const FORBIDDEN_EXTERNAL_LINK =
   /<link\b[^>]*rel=["'](?:stylesheet|preload|preconnect|dns-prefetch|modulepreload)["'][^>]*href=["'](https?:)?\/\//gi;
+// The GoatCounter analytics tag in BaseLayout.astro: the only external load the site makes.
+const ALLOWED_EXTERNAL_SCRIPT =
+  /<script\b(?=[^>]*\bdata-goatcounter=["']https:\/\/ebe-mevlyshkin\.goatcounter\.com\/count["'])[^>]*\bsrc=["']\/\/gc\.zgo\.at\/count\.js["'][^>]*>/gi;
 const FORBIDDEN_TRACKERS =
   /(google-analytics\.com|googletagmanager\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|plausible\.io|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com)/i;
 
@@ -126,7 +130,7 @@ for (const htmlFile of htmlFiles) {
     errors.push(`Missing Content-Security-Policy meta tag in ${rel}`);
   }
 
-  for (const match of content.matchAll(FORBIDDEN_EXTERNAL_ATTR)) {
+  for (const match of content.replace(ALLOWED_EXTERNAL_SCRIPT, '').matchAll(FORBIDDEN_EXTERNAL_ATTR)) {
     errors.push(`External asset tag in ${rel}: ${match[0]}`);
   }
 
@@ -384,5 +388,5 @@ console.log(
   `dist: ${mb(bytes(files))} in ${files.length} files; Pagefind index ${mb(bytes(files.filter((f) => f.includes(`${path.sep}pagefind${path.sep}`))))}; largest pages: ${largest.join(', ')}.`,
 );
 console.log(
-  `Site audit passed for ${SITE_ROOT_URL}: ${htmlFiles.length} HTML pages, ${cssFiles.length} CSS bundles, ${imageFiles.length} raster assets checked (0 third-party requests, 0 broken links, Pagefind ready); ${advertisedTwins.size} markdown twins advertised, ${twinFiles.length} written; ${agentLinks} links in llms.txt, llms-full.txt and the twins resolve; ${apiPackages} API packages have a page, a twin, data and a category.`,
+  `Site audit passed for ${SITE_ROOT_URL}: ${htmlFiles.length} HTML pages, ${cssFiles.length} CSS bundles, ${imageFiles.length} raster assets checked (only GoatCounter external, 0 broken links, Pagefind ready); ${advertisedTwins.size} markdown twins advertised, ${twinFiles.length} written; ${agentLinks} links in llms.txt, llms-full.txt and the twins resolve; ${apiPackages} API packages have a page, a twin, data and a category.`,
 );
