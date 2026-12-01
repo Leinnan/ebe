@@ -1669,72 +1669,139 @@ impl Session<'_> {
         env.set_cycles(cycles.iter().map(|c| (c.clone(), through_tests(c))).collect());
         let mut interfaces = HashMap::new();
         let all_names = names.iter().cloned().collect::<Vec<_>>().join(",");
+        // The packages by level: a package's dependencies are all on earlier levels (an
+        // import that closes a cycle aside), so the packages of one level are built side by
+        // side, each against what the earlier levels put in `env`.
+        let mut level_of: HashMap<&str, usize> = HashMap::new();
+        let mut levels: Vec<Vec<&String>> = Vec::new();
         for pkg in &order {
-            let files = &members[pkg];
-            let (owner, visible_roots) = visibility(pkg, files);
-            // the programs of the project, which its other packages cannot import
-            let binaries: BTreeMap<String, String> = if owner.is_empty() {
-                ws.manifest.bin.iter()
-                    .map(|(name, bin)| (bin.package_path(), name.clone()))
-                    .filter(|(package, _)| !package.is_empty())
-                    .collect()
-            } else {
-                BTreeMap::new()
-            };
-            let mut fp = Fingerprint::new("package transitive inputs");
-            fp.str(pkg).str(&all_names).str(&owner).str(&cycles_of(pkg));
-            for (package, name) in &binaries {
-                fp.str(package).str(name);
+            let level = deps.get(pkg).into_iter().flatten()
+                .filter_map(|d| level_of.get(d.as_str()))
+                .max()
+                .map_or(0, |l| l + 1);
+            level_of.insert(pkg, level);
+            if levels.len() <= level {
+                levels.resize_with(level + 1, Vec::new);
             }
-            fp.str(&visible_roots.iter().cloned().collect::<Vec<_>>().join(","));
-            let mut inputs: Vec<(FileId, Arc<ItemsResult>)> = Vec::new();
-            let mut test_files: BTreeSet<FileId> = BTreeSet::new();
-            for f in files {
-                let (Some(id), Some(items)) = (self.file_id(f), trees.get(f)) else { continue };
-                fp.str(f).bytes(&id.0.to_le_bytes()).hash(&items.hash);
-                inputs.push((id, items.clone()));
-                if workspace::is_test_file(f) {
-                    test_files.insert(id);
+            levels[level].push(pkg);
+        }
+        struct Job {
+            pkg: String,
+            fp: Hash,
+            dependencies: Hash,
+            input: Option<PackageInputOwned>,
+        }
+        struct PackageInputOwned {
+            files: Vec<(FileId, Arc<ItemsResult>)>,
+            owner: String,
+            visible_roots: BTreeSet<String>,
+            test_files: BTreeSet<FileId>,
+            binaries: BTreeMap<String, String>,
+        }
+        for level in levels {
+            let mut jobs: Vec<Job> = Vec::new();
+            for pkg in level {
+                let files = &members[pkg];
+                let (owner, visible_roots) = visibility(pkg, files);
+                // the programs of the project, which its other packages cannot import
+                let binaries: BTreeMap<String, String> = if owner.is_empty() {
+                    ws.manifest.bin.iter()
+                        .map(|(name, bin)| (bin.package_path(), name.clone()))
+                        .filter(|(package, _)| !package.is_empty())
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
+                let mut fp = Fingerprint::new("package transitive inputs");
+                fp.str(pkg).str(&all_names).str(&owner).str(&cycles_of(pkg));
+                for (package, name) in &binaries {
+                    fp.str(package).str(name);
+                }
+                fp.str(&visible_roots.iter().cloned().collect::<Vec<_>>().join(","));
+                let mut inputs: Vec<(FileId, Arc<ItemsResult>)> = Vec::new();
+                let mut test_files: BTreeSet<FileId> = BTreeSet::new();
+                for f in files {
+                    let (Some(id), Some(items)) = (self.file_id(f), trees.get(f)) else { continue };
+                    fp.str(f).bytes(&id.0.to_le_bytes()).hash(&items.hash);
+                    inputs.push((id, items.clone()));
+                    if workspace::is_test_file(f) {
+                        test_files.insert(id);
+                    }
+                }
+                // Package validation can traverse types from indirect dependencies, for
+                // example when checking an extern signature that contains nested structs.
+                let mut dependencies = Fingerprint::new("package dependencies");
+                for d in deps.get(pkg).into_iter().flatten() {
+                    if let Some(interface) = interfaces.get(d) {
+                        dependencies.str(d).hash(interface);
+                    }
+                }
+                let dependencies = dependencies.finish();
+                fp.hash(&dependencies);
+                jobs.push(Job {
+                    pkg: pkg.clone(),
+                    fp: fp.finish(),
+                    dependencies,
+                    input: Some(PackageInputOwned { files: inputs, owner, visible_roots, test_files, binaries }),
+                });
+            }
+            // what memory or the cache has already
+            let mut found: Vec<Option<Arc<PackageResult>>> = Vec::with_capacity(jobs.len());
+            for job in &jobs {
+                if let Some(result) = self.remembered::<PackageResult>(Stage::Packages, &job.pkg, job.fp) {
+                    found.push(Some(result));
+                    continue;
+                }
+                let stored = self.timed(|t| &mut t.cache_read, |s| {
+                    let (stored, payload) = s.engine.cache.get(Stage::Packages, &job.pkg)?;
+                    let scope: PackageScope = if stored == job.fp { postcard::from_bytes(&payload).ok()? } else { return None };
+                    s.st.counters.disk_hits += 1;
+                    Some(Arc::new(PackageResult { scope: Arc::new(scope) }))
+                });
+                if let Some(result) = &stored {
+                    self.remember(Stage::Packages, &job.pkg, job.fp, result.clone());
+                }
+                found.push(stored);
+            }
+            // the rest, built on every core
+            let missing: Vec<usize> = (0..jobs.len()).filter(|i| found[*i].is_none()).collect();
+            if !missing.is_empty() {
+                let env_ref = &env;
+                let jobs_ref = &jobs;
+                let built = self.timed(|t| &mut t.packages, |_| {
+                    par::map(&missing, |index| {
+                        let job = &jobs_ref[*index];
+                        let owned = job.input.as_ref().expect("inputs of a package to build");
+                        let input = PackageInput {
+                            path: job.pkg.clone(),
+                            files: owned.files.iter().map(|(id, items)| (*id, &items.tree)).collect(),
+                            owner: owned.owner.clone(),
+                            visible_roots: Some(owned.visible_roots.clone()),
+                            test_files: owned.test_files.clone(),
+                            binaries: owned.binaries.clone(),
+                        };
+                        ice::tainted(|| build_package(&input, env_ref))
+                    })
+                });
+                for (index, (scope, tainted)) in missing.into_iter().zip(built) {
+                    let job = &jobs[index];
+                    self.count(Stage::Packages);
+                    if self.persist && !tainted {
+                        let payload = self.timed(|t| &mut t.cache_write, |_| postcard::to_stdvec(&scope).unwrap_or_default());
+                        self.st.pending.push(Entry { stage: Stage::Packages, key: job.pkg.clone(), fingerprint: job.fp, payload });
+                    }
+                    let result = Arc::new(PackageResult { scope: Arc::new(scope) });
+                    self.remember(Stage::Packages, &job.pkg, job.fp, result.clone());
+                    found[index] = Some(result);
                 }
             }
-            // Package validation can traverse types from indirect dependencies, for
-            // example when checking an extern signature that contains nested structs.
-            let mut dependencies = Fingerprint::new("package dependencies");
-            for d in deps.get(pkg).into_iter().flatten() {
-                if let Some(interface) = interfaces.get(d) {
-                    dependencies.str(d).hash(interface);
-                }
+            for (job, result) in jobs.iter().zip(found) {
+                let Some(result) = result else { continue };
+                let mut interface = Fingerprint::new("transitive package interface");
+                interface.hash(&result.scope.interface_hash).hash(&job.dependencies);
+                interfaces.insert(job.pkg.clone(), interface.finish());
+                env.insert(result.scope.clone());
             }
-            let dependencies = dependencies.finish();
-            fp.hash(&dependencies);
-            let env_ref = &env;
-            let pkg_name = pkg.clone();
-            let result = self.memo(
-                Stage::Packages,
-                pkg,
-                fp.finish(),
-                |bytes| {
-                    let scope: PackageScope = postcard::from_bytes(bytes).ok()?;
-                    Some(PackageResult { scope: Arc::new(scope) })
-                },
-                |r| postcard::to_stdvec(&*r.scope).unwrap_or_default(),
-                |_| {
-                    let input = PackageInput {
-                        path: pkg_name,
-                        files: inputs.iter().map(|(id, items)| (*id, &items.tree)).collect(),
-                        owner,
-                        visible_roots: Some(visible_roots),
-                        test_files,
-                        binaries,
-                    };
-                    Ok(PackageResult { scope: Arc::new(build_package(&input, env_ref)) })
-                },
-            );
-            let Ok(result) = result else { continue };
-            let mut interface = Fingerprint::new("transitive package interface");
-            interface.hash(&result.scope.interface_hash).hash(&dependencies);
-            interfaces.insert(pkg.clone(), interface.finish());
-            env.insert(result.scope.clone());
         }
         let mut global = Fingerprint::new("global");
         for pkg in &names {
