@@ -165,7 +165,7 @@ fn relinking_repairs_same_size_object_damage_after_restart() {
     let mut objects = Vec::new();
     for entry in std::fs::read_dir(object_dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "o") {
+        if path.extension().is_some_and(|ext| ext == "o" || ext == "a") {
             let bytes = std::fs::read(&path).unwrap();
             std::fs::write(&path, vec![0; bytes.len()]).unwrap();
             objects.push((path, bytes));
@@ -197,7 +197,7 @@ fn a_running_engine_repairs_object_files_damaged_behind_its_back() {
     let mut objects = Vec::new();
     for entry in std::fs::read_dir(ws.objects()).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "o") {
+        if path.extension().is_some_and(|ext| ext == "o" || ext == "a") {
             let bytes = std::fs::read(&path).unwrap();
             std::fs::write(&path, vec![0; bytes.len()]).unwrap();
             objects.push((path, bytes));

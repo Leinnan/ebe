@@ -12,7 +12,7 @@ Every Ebe workspace compiles through eight explicit stages:
 4. **Package scope** *(per-package)* — Package-wide namespace and an interface hash summarising public/package-visible signatures (`ebe-sema`).
 5. **Typed HIR** *(per-file)* — Name resolution, local type inference, exhaustiveness checking, and diagnostics (`ebe-sema`).
 6. **MIR** *(per-file)* — Control-flow graph lowering, single-owner move checking, `drop` and `defer` elaboration, monomorphisation, and derived glue (`ebe-mir`).
-7. **Object** *(per-file + glue shards)* — Cranelift or LLVM native machine-code emission and C ABI lowering into `.o` object files (`ebe-codegen`).
+7. **Object** *(per-file + glue shards)* — Cranelift or LLVM native machine-code emission and C ABI lowering into `.o` object files (`ebe-codegen`), which the link takes in a static archive per package.
 8. **Executable** *(workspace)* — System `cc` linking user objects, monomorphised/glue shards, `core/`, and any cached `[native]` static archives.
 
 ## One daemon per workspace
@@ -53,6 +53,8 @@ Each compilation stage result is serialised with `postcard` and stored in the bu
 - Restarting the daemon, rebooting, or copying or reinstalling the same compiler serves unchanged stages directly from `redb` without reparsing or recompiling. A different build of the compiler starts a fresh cache.
 - Deleting or renaming a source file removes what was cached about it.
 - A link record also checks the executable's file identity and timestamps. If the output has changed or disappeared, the build links it again using compatible cached objects. A relink repairs changed object files from cached bytes. Native archive reuse also checks file identity and timestamps.
+- On macOS and Linux the linker gets the program's objects in static archives, one per package and one per generated shard, which it loads whole (`-force_load`, `--whole-archive`): Apple's linker maps hundreds of loose object files much more slowly than a few hundred archives. An archive is named after its members; one the daemon wrote and that is still as it left it is linked as it is, without its code being read back or taken from the cache. `EBE_ARCHIVE_OBJECTS=0` links loose object files instead, as Windows and the browser always do.
+- On macOS the daemon runs the linker itself, with the arguments the C compiler driver would give it (asked once with `cc -###`), instead of going through `cc` for every link. Inputs only the driver understands, or a link that fails, go through `cc`. `EBE_LINK_DRIVER=cc` turns this off.
 - Program and test builds share compatible object code. Test executables and their linker inputs live in `.ebe/test/<profile>/<backend>/`.
 - Backend and profile choices share stages through MIR and reuse the same native archives. Objects, generated shards, and links have their own cache entries and output locations for each configuration. LLVM optimizes one source unit or generated shard at a time.
 

@@ -198,3 +198,28 @@ pub fn diagnostics(main: &str) -> String {
     let result = engine.build();
     render(&ws.root, &result)
 }
+
+/// The object files the last link of the program in `dir` took, by name: loose ones, and the
+/// members of the archives the engine puts them in (an archive's members as `<archive>/<member>`).
+pub fn object_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("o") => out.push((name, std::fs::read(&path).unwrap())),
+            Some("a") => {
+                let bytes = std::fs::read(&path).unwrap();
+                let archive = object::read::archive::ArchiveFile::parse(&*bytes).unwrap();
+                for member in archive.members() {
+                    let member = member.unwrap();
+                    let member_name = String::from_utf8_lossy(member.name()).into_owned();
+                    out.push((format!("{name}/{member_name}"), member.data(&*bytes).unwrap().to_vec()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}

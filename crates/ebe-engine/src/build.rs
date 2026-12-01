@@ -44,6 +44,34 @@ pub(crate) struct LinkRecord {
     pub output: FileStamp,
 }
 
+/// Whether a link takes the program's objects in archives: not for the browser or Windows,
+/// whose linkers are left the loose files, nor when `EBE_ARCHIVE_OBJECTS=0` says not to.
+fn archive_objects() -> bool {
+    !ebe_sema::target::current().is_wasm()
+        && !cfg!(windows)
+        && std::env::var("EBE_ARCHIVE_OBJECTS").map_or(true, |v| v != "0")
+}
+
+/// The units of each archive, by archive, in a fixed order.
+fn archive_groups(units: &[Unit]) -> Vec<(&str, Vec<usize>)> {
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, unit) in units.iter().enumerate() {
+        groups.entry(unit.archive_group()).or_default().push(index);
+    }
+    groups.into_iter().collect()
+}
+
+/// Where the archive of these units goes, named after its members; `None` while one of them
+/// has no object yet.
+fn archive_path<'a>(dir: &Path, group: &str, members: impl Iterator<Item = &'a Unit>) -> Option<PathBuf> {
+    let mut fp = Fingerprint::new("object archive");
+    fp.str(group);
+    for unit in members {
+        fp.str(&unit.object.as_ref()?.file_name(&unit.base));
+    }
+    Some(dir.join(format!("{}.a", &ebe_cache::hex(&fp.finish())[..24])))
+}
+
 fn output_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     (meta.is_file() && is_executable(&meta)).then(|| workspace::stamp_metadata(path, &meta))
@@ -1210,17 +1238,35 @@ impl Session<'_> {
             unit.base = base;
             unit.object = self.cached_object(unit.stage, &unit.key, base, &env);
         }
-        // An object file this daemon wrote or checked, and that nothing touched since, is
-        // what the link takes: it is neither read back nor its code taken from the cache.
-        // A patch writes its objects elsewhere and needs their code.
+        // An object file (or archive of them) this daemon wrote or checked, and that nothing
+        // touched since, is what the link takes: it is neither read back nor its code taken
+        // from the cache. A patch writes its objects elsewhere and needs their code.
         let patching = patch_plan.is_some();
         let known = &self.st.object_files;
-        let on_disk = par::map(&units, |unit| {
-            let object = unit.object.as_ref().filter(|_| !patching)?;
-            let path = objects.join(object.file_name(&unit.base));
-            let stamp = ebe_cache::file_stamp(&path).ok()?;
-            (known.get(&path) == Some(&stamp)).then_some((path, stamp))
-        });
+        let on_disk: Vec<Option<(PathBuf, FileStamp)>> = if patching {
+            vec![None; units.len()]
+        } else if archive_objects() {
+            let groups = archive_groups(&units);
+            let found = par::map(&groups, |(group, members)| {
+                let path = archive_path(&objects, group, members.iter().map(|i| &units[*i]))?;
+                let stamp = ebe_cache::file_stamp(&path).ok()?;
+                (known.get(&path) == Some(&stamp)).then_some((path, stamp))
+            });
+            let mut on_disk = vec![None; units.len()];
+            for ((_, members), found) in groups.iter().zip(found) {
+                for index in members {
+                    on_disk[*index] = found.clone();
+                }
+            }
+            on_disk
+        } else {
+            par::map(&units, |unit| {
+                let object = unit.object.as_ref()?;
+                let path = objects.join(object.file_name(&unit.base));
+                let stamp = ebe_cache::file_stamp(&path).ok()?;
+                (known.get(&path) == Some(&stamp)).then_some((path, stamp))
+            })
+        };
         for (unit, file) in units.iter_mut().zip(on_disk) {
             unit.file = file;
             if unit.file.is_none() && unit.object.as_ref().is_some_and(|object| object.value.is_none()) {
@@ -1467,6 +1513,15 @@ impl Unit {
         fp.finish()
     }
 
+    /// The archive the unit's object goes into: its package's, or one of its own for an
+    /// instance shard (which a change anywhere in the program can touch).
+    fn archive_group(&self) -> &str {
+        match self.stage {
+            Stage::Objects => self.name().rsplit_once('/').map_or(self.name(), |(package, _)| package),
+            _ => &self.key,
+        }
+    }
+
     /// Roughly how much there is to compile.
     fn size(&self) -> usize {
         self.fns.iter().map(|(_, code)| code.body().blocks.len()).sum()
@@ -1699,39 +1754,67 @@ impl LinkPlan {
         let obj_dir = self.objects.clone();
         std::fs::create_dir_all(&obj_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&build_dir).map_err(|e| e.to_string())?;
-        let written = par::map(&self.units, |unit| {
-            let Some(object) = &unit.object else { return Ok(None) };
-            if let Some(file) = &unit.file {
-                return Ok(Some(file.clone()));
-            }
-            let path = obj_dir.join(object.file_name(&unit.base));
-            let code = object.code();
-            let matches = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                meta.is_file() && meta.len() == code.len() as u64
-                    && std::fs::read(&path).is_ok_and(|bytes| bytes == code)
-            });
-            if !matches {
-                let temporary = path.with_extension("o.tmp");
-                let _ = std::fs::remove_file(&temporary);
-                let replace = || -> std::io::Result<()> {
-                    use std::io::Write as _;
-                    std::fs::File::create_new(&temporary)?.write_all(code)?;
-                    std::fs::rename(&temporary, &path)
-                };
-                if let Err(error) = replace() {
-                    let _ = std::fs::remove_file(&temporary);
-                    return Err(format!("cannot materialize {}: {error}", path.display()));
-                }
-            }
-            let stamp = ebe_cache::file_stamp(&path)
-                .map_err(|error| format!("cannot materialize {}: {error}", path.display()))?;
-            Ok::<_, String>(Some((path, stamp)))
-        });
         let mut object_paths = Vec::new();
         let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
         let mut files = Vec::new();
+        let units = &self.units;
+        let written = if archive_objects() {
+            // The linker takes the objects in archives, one per package (and instance
+            // shard), which it maps much faster than as many loose files. An archive is
+            // named after its members, and one this daemon left as it was is still right.
+            let groups = archive_groups(units);
+            par::map(&groups, |(group, members)| {
+                let path = archive_path(&obj_dir, group, members.iter().map(|i| &units[*i]))
+                    .expect("every unit has its object");
+                if let Some((file, stamp)) = &units[members[0]].file
+                    && *file == path
+                {
+                    return Ok((path, *stamp));
+                }
+                let codes: Vec<&[u8]> = members.iter()
+                    .map(|i| units[*i].object.as_ref().expect("compiled object").code())
+                    .collect();
+                let temporary = path.with_extension("a.tmp");
+                let written = ebe_codegen::archive::write(&temporary, &codes)
+                    .and_then(|()| std::fs::rename(&temporary, &path))
+                    .and_then(|()| ebe_cache::file_stamp(&path));
+                written.map(|stamp| (path.clone(), stamp)).map_err(|error| {
+                    let _ = std::fs::remove_file(&temporary);
+                    format!("cannot write {}: {error}", path.display())
+                })
+            })
+        } else {
+            par::map(units, |unit| {
+                let object = unit.object.as_ref().expect("compiled object");
+                if let Some((path, stamp)) = &unit.file {
+                    return Ok((path.clone(), *stamp));
+                }
+                let path = obj_dir.join(object.file_name(&unit.base));
+                let code = object.code();
+                let matches = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    meta.is_file() && meta.len() == code.len() as u64
+                        && std::fs::read(&path).is_ok_and(|bytes| bytes == code)
+                });
+                if !matches {
+                    let temporary = path.with_extension("o.tmp");
+                    let _ = std::fs::remove_file(&temporary);
+                    let replace = || -> std::io::Result<()> {
+                        use std::io::Write as _;
+                        std::fs::File::create_new(&temporary)?.write_all(code)?;
+                        std::fs::rename(&temporary, &path)
+                    };
+                    if let Err(error) = replace() {
+                        let _ = std::fs::remove_file(&temporary);
+                        return Err(format!("cannot materialize {}: {error}", path.display()));
+                    }
+                }
+                let stamp = ebe_cache::file_stamp(&path)
+                    .map_err(|error| format!("cannot materialize {}: {error}", path.display()))?;
+                Ok::<_, String>((path, stamp))
+            })
+        };
         for file in written {
-            let Some((path, stamp)) = file? else { continue };
+            let (path, stamp) = file?;
             wanted.insert(path.clone());
             object_paths.push(path.clone());
             files.push((path, stamp));

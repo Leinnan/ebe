@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use common::Workspace;
@@ -60,9 +60,8 @@ fn dwarf_section<'a>(file: &object::File<'a>, id: gimli::SectionId) -> std::borr
 
 /// The compile units of an object file: (name, the lines its line program covers, the files
 /// those lines are in).
-fn units(path: &Path) -> Vec<(String, BTreeSet<u64>, BTreeSet<String>)> {
-    let bytes = std::fs::read(path).unwrap();
-    let file = object::File::parse(&*bytes).unwrap();
+fn units(bytes: &[u8]) -> Vec<(String, BTreeSet<u64>, BTreeSet<String>)> {
+    let file = object::File::parse(bytes).unwrap();
     let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> { Ok(dwarf_section(&file, id)) };
     let sections = gimli::DwarfSections::load(load).unwrap();
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
@@ -92,9 +91,8 @@ fn units(path: &Path) -> Vec<(String, BTreeSet<u64>, BTreeSet<String>)> {
 
 /// The variables and parameters of each function the object describes: (function, variable,
 /// the name of its type).
-fn variables(path: &Path) -> Vec<(String, String, String)> {
-    let bytes = std::fs::read(path).unwrap();
-    let file = object::File::parse(&*bytes).unwrap();
+fn variables(bytes: &[u8]) -> Vec<(String, String, String)> {
+    let file = object::File::parse(bytes).unwrap();
     let load = |id: gimli::SectionId| -> Result<std::borrow::Cow<'_, [u8]>, gimli::Error> { Ok(dwarf_section(&file, id)) };
     let sections = gimli::DwarfSections::load(load).unwrap();
     let dwarf = sections.borrow(|section| gimli::EndianSlice::new(section, gimli::RunTimeEndian::Little));
@@ -129,8 +127,8 @@ fn variables(path: &Path) -> Vec<(String, String, String)> {
     out
 }
 
-fn objects(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "o")).collect()
+fn objects(dir: &Path) -> Vec<Vec<u8>> {
+    common::object_files(dir).into_iter().map(|(_, bytes)| bytes).collect()
 }
 
 #[test]

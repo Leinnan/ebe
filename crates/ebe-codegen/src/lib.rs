@@ -6,6 +6,7 @@
 //! is passed by pointer, with aggregate results written through a hidden out-pointer. Calls
 //! to `extern "C"` functions follow the platform's C calling convention instead (`cabi`).
 
+pub mod archive;
 mod cabi;
 mod data;
 pub mod debug;
@@ -302,7 +303,11 @@ pub fn link_with(
         }
     }
     // what goes after `-o <output>`
-    let mut rest: Vec<String> = objects.iter().map(|o| o.to_string_lossy().into_owned()).collect();
+    // archives of the program's own objects are linked whole, as the loose objects were
+    let (archived, loose): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        objects.iter().partition(|o| o.extension().is_some_and(|e| e == "a"));
+    let mut rest: Vec<String> = loose.iter().map(|o| o.to_string_lossy().into_owned()).collect();
+    rest.extend(archive::whole_archive_args(&archived));
     if !patch {
         rest.extend(inputs.archives.iter().map(|a| a.to_string_lossy().into_owned()));
     }

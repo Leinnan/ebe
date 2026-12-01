@@ -281,7 +281,7 @@ lldb .ebe/build/hello          # or: gdb .ebe/build/hello
 (lldb) bt
 ```
 
-On Linux the information is in the program; on macOS it stays in the object files under
+On Linux the information is in the program; on macOS it stays in the object files (in archives) under
 `.ebe/builds/`, which the program points the debugger to (run `dsymutil` on the program to
 gather it into a `.dSYM` that can be moved with it). `EBE_DEBUG_INFO=0` builds without it.
 Windows, whose debuggers read CodeView, and the browser get none yet.

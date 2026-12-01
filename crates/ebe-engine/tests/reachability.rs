@@ -168,19 +168,16 @@ fn a_build_in_which_nothing_changed_plans_nothing() {
 /// fingerprint of what the object was compiled from.
 fn objects(root: &Path) -> BTreeMap<String, Vec<(String, Vec<u8>)>> {
     use object::{Object, ObjectSection};
-    std::fs::read_dir(ebe_engine::state_dir(root, &ebe_engine::build_id(root)).join("obj").join("build"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|e| e == "o"))
-        .map(|path| {
-            let bytes = std::fs::read(&path).unwrap();
+    common::object_files(&ebe_engine::state_dir(root, &ebe_engine::build_id(root)).join("obj").join("build"))
+        .into_iter()
+        .map(|(name, bytes)| {
             let file = object::File::parse(&*bytes).unwrap();
             let sections = file
                 .sections()
                 .filter(|s| !s.name().unwrap_or_default().contains("debug"))
                 .map(|s| (s.name().unwrap_or_default().to_string(), s.data().unwrap_or_default().to_vec()))
                 .collect();
-            (path.file_name().unwrap().to_string_lossy().into_owned(), sections)
+            (name, sections)
         })
         .collect()
 }
