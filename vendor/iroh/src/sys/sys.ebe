@@ -1,0 +1,282 @@
+//! The C API of iroh (`iroh-c-ffi` 0.101.0, header `irohnet.h`) under its C names, for what
+//! the safe API of the parent package does not cover. Every function is called in
+//! `unchecked`.
+//!
+//! The rules of the C library apply as they are:
+//!
+//! - **Handles.** A handle is made with its `*_default` function and released with its
+//!   `*_free` (`endpoint_default`/`endpoint_free`, ...). Calls that fill a handle take the
+//!   address of a handle made that way: `endpoint_bind(&config, null, null, &ep)` where
+//!   `ep` came from `endpoint_default()`.
+//! - **Consuming calls.** These free their argument: `endpoint_close`, `connection_close`,
+//!   `connection_closed`, `send_stream_finish`, `endpoint_connect` (its `EndpointAddr_t`),
+//!   `endpoint_bind` (its socket addresses), `endpoint_addr_add_relay_url` and
+//!   `endpoint_addr_add_ip_addrs` (the address they are given), and
+//!   `endpoint_config_add_secret_key` (its key).
+//! - **Owned results.** A `*u8` string a function returns goes to `rust_free_string`. A
+//!   `Vec_uint8_t` filled by a call belongs to the caller and goes to `rust_buffer_free`;
+//!   start from `rust_buffer_alloc(0)`.
+//! - **Order.** A stream is freed before its endpoint.
+//! - **Failure.** Results are the `u8` codes below (`ENDPOINT_RESULT_*`, `ADDR_RESULT_*`,
+//!   `KEY_RESULT_*`). `recv_stream_read` gives `-1` for an error, and
+//!   `recv_stream_read_timeout` gives `-2` when the time runs out. What went wrong is only
+//!   logged, after `iroh_enable_tracing` and with `IROH_C_LOG` set (`IROH_C_LOG=warn`).
+//!
+//! Every call waits for what it does to finish, on a runtime the library starts the first
+//! time it is used.
+
+/// An established connection.
+pub struct Connection_t {
+    _private: u8,
+}
+
+/// A stream that can only be used to send data.
+pub struct SendStream_t {
+    _private: u8,
+}
+
+/// A stream that can only be used to receive data.
+pub struct RecvStream_t {
+    _private: u8,
+}
+
+/// An endpoint: a QUIC endpoint on an iroh socket.
+pub struct Endpoint_t {
+    _private: u8,
+}
+
+/// A relay URL.
+pub struct Url_t {
+    _private: u8,
+}
+
+/// An IPv4 or IPv6 address with a port.
+pub struct SocketAddr_t {
+    _private: u8,
+}
+
+/// An IPv4 address with a port.
+pub struct SocketAddrV4_t {
+    _private: u8,
+}
+
+/// An IPv6 address with a port.
+pub struct SocketAddrV6_t {
+    _private: u8,
+}
+
+/// A secret key.
+pub struct SecretKey_t {
+    _private: u8,
+}
+
+/// A Rust `Vec<u8>`: owned by the caller once a call has filled it, freed with
+/// `rust_buffer_free`.
+#[copy]
+pub struct Vec_uint8_t {
+    pub ptr: *u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
+/// Borrowed bytes. `ptr` must not be null, even when `len` is 0.
+#[copy]
+pub struct slice_ref_uint8_t {
+    pub ptr: *u8,
+    pub len: usize,
+}
+
+/// Borrowed bytes to write into. `ptr` must not be null.
+#[copy]
+pub struct slice_mut_uint8_t {
+    pub ptr: *u8,
+    pub len: usize,
+}
+
+/// A public key: 32 bytes (`uint8_32_array_t key` in C).
+#[copy]
+pub struct PublicKey_t {
+    pub key: [u8; 32],
+}
+
+/// A Rust `Vec` of relay URLs.
+#[copy]
+pub struct Vec_Url_ptr_t {
+    pub ptr: **Url_t,
+    pub len: usize,
+    pub cap: usize,
+}
+
+/// A Rust `Vec` of socket addresses.
+#[copy]
+pub struct Vec_SocketAddr_ptr_t {
+    pub ptr: **SocketAddr_t,
+    pub len: usize,
+    pub cap: usize,
+}
+
+/// A peer and how to reach it. Freed with `endpoint_addr_free`.
+#[copy]
+pub struct EndpointAddr_t {
+    pub id: PublicKey_t,
+    pub relay_urls: Vec_Url_ptr_t,
+    pub ip_addrs: Vec_SocketAddr_ptr_t,
+}
+
+/// A Rust `Vec` of byte vectors.
+#[copy]
+pub struct Vec_Vec_uint8_t {
+    pub ptr: *Vec_uint8_t,
+    pub len: usize,
+    pub cap: usize,
+}
+
+/// How an endpoint is made. Freed with `endpoint_config_free`.
+#[copy]
+pub struct EndpointConfig_t {
+    /// A `RELAY_MODE_*` value.
+    pub relay_mode: u8,
+    /// A `DISCOVERY_CONFIG_*` value.
+    pub discovery_cfg: u8,
+    pub alpn_protocols: Vec_Vec_uint8_t,
+    pub secret_key: *SecretKey_t,
+}
+
+pub const ENDPOINT_RESULT_OK: u8 = 0;
+pub const ENDPOINT_RESULT_BIND_ERROR: u8 = 1;
+pub const ENDPOINT_RESULT_ACCEPT_FAILED: u8 = 2;
+pub const ENDPOINT_RESULT_ACCEPT_UNI_FAILED: u8 = 3;
+pub const ENDPOINT_RESULT_ACCEPT_BI_FAILED: u8 = 4;
+pub const ENDPOINT_RESULT_CONNECT_UNI_ERROR: u8 = 5;
+pub const ENDPOINT_RESULT_CONNECT_BI_ERROR: u8 = 6;
+pub const ENDPOINT_RESULT_CONNECT_ERROR: u8 = 7;
+pub const ENDPOINT_RESULT_ADDR_ERROR: u8 = 8;
+pub const ENDPOINT_RESULT_SEND_ERROR: u8 = 9;
+pub const ENDPOINT_RESULT_READ_ERROR: u8 = 10;
+pub const ENDPOINT_RESULT_TIMEOUT: u8 = 11;
+pub const ENDPOINT_RESULT_CLOSE_ERROR: u8 = 12;
+pub const ENDPOINT_RESULT_INCOMING_ERROR: u8 = 13;
+pub const ENDPOINT_RESULT_CONNECTION_TYPE_ERROR: u8 = 14;
+
+pub const ADDR_RESULT_OK: u8 = 0;
+pub const ADDR_RESULT_INVALID_URL: u8 = 1;
+pub const ADDR_RESULT_INVALID_SOCKET_ADDR: u8 = 2;
+pub const ADDR_RESULT_INVALID_ENDPOINT_ADDR: u8 = 3;
+
+pub const KEY_RESULT_OK: u8 = 0;
+pub const KEY_RESULT_INVALID_PUBLIC_KEY: u8 = 1;
+pub const KEY_RESULT_INVALID_SECRET_KEY: u8 = 2;
+
+pub const RELAY_MODE_DISABLED: u8 = 0;
+pub const RELAY_MODE_DEFAULT: u8 = 1;
+
+pub const DISCOVERY_CONFIG_NONE: u8 = 0;
+pub const DISCOVERY_CONFIG_D_N_S: u8 = 1;
+pub const DISCOVERY_CONFIG_MDNS: u8 = 2;
+pub const DISCOVERY_CONFIG_ALL: u8 = 3;
+
+/// What `recv_stream_read` and `recv_stream_read_timeout` give for an error.
+pub const READ_ERROR: i64 = -1;
+/// What `recv_stream_read_timeout` gives when the time runs out.
+pub const READ_TIMEOUT: i64 = -2;
+
+extern "C" {
+    // connections
+    pub fn connection_accept_bi(conn: **Connection_t, send: **SendStream_t, recv: **RecvStream_t) -> u8;
+    pub fn connection_accept_uni(conn: **Connection_t, out: **RecvStream_t) -> u8;
+    pub fn connection_close(conn: *Connection_t);
+    pub fn connection_closed(conn: *Connection_t) -> u8;
+    pub fn connection_default() -> *Connection_t;
+    pub fn connection_free(conn: *Connection_t);
+    pub fn connection_max_datagram_size(connection: **Connection_t) -> usize;
+    pub fn connection_open_bi(conn: **Connection_t, send: **SendStream_t, recv: **RecvStream_t) -> u8;
+    pub fn connection_open_uni(conn: **Connection_t, out: **SendStream_t) -> u8;
+    pub fn connection_packet_loss(conn: **Connection_t) -> f64;
+    pub fn connection_read_datagram(connection: **Connection_t, data: *Vec_uint8_t) -> u8;
+    pub fn connection_read_datagram_timeout(connection: **Connection_t, data: *Vec_uint8_t, timeout_ms: u64) -> u8;
+    pub fn connection_rtt(conn: **Connection_t) -> u64;
+    pub fn connection_write_datagram(connection: **Connection_t, data: slice_ref_uint8_t) -> u8;
+
+    // endpoints
+    pub fn endpoint_accept(ep: **Endpoint_t, expected_alpn: slice_ref_uint8_t, out: **Connection_t) -> u8;
+    pub fn endpoint_accept_any(ep: **Endpoint_t, alpn_out: *Vec_uint8_t, out: **Connection_t) -> u8;
+    /// Takes the endpoint (it is freed with the task the call starts) and calls `cb` on
+    /// another thread with the next connection.
+    pub fn endpoint_accept_any_cb(ep: *Endpoint_t, ctx: *u8, cb: fn(*u8, u8, Vec_uint8_t, *Connection_t));
+    pub fn endpoint_addr(ep: **Endpoint_t, out: *EndpointAddr_t) -> u8;
+    pub fn endpoint_bind(config: *EndpointConfig_t, ipv4_addr: *SocketAddrV4_t, ipv6_addr: *SocketAddrV6_t, out: **Endpoint_t) -> u8;
+    pub fn endpoint_close(ep: *Endpoint_t);
+    pub fn endpoint_connect(ep: **Endpoint_t, alpn: slice_ref_uint8_t, endpoint_addr: EndpointAddr_t, out: **Connection_t) -> u8;
+    pub fn endpoint_default() -> *Endpoint_t;
+    pub fn endpoint_free(ep: *Endpoint_t);
+    pub fn endpoint_network_change(ep: **Endpoint_t);
+    pub fn endpoint_online(ep: **Endpoint_t, timeout_ms: u64) -> u8;
+
+    // endpoint configuration
+    pub fn endpoint_config_add_alpn(config: *EndpointConfig_t, alpn: slice_ref_uint8_t);
+    pub fn endpoint_config_add_secret_key(config: *EndpointConfig_t, secret_key: *SecretKey_t);
+    pub fn endpoint_config_default() -> EndpointConfig_t;
+    pub fn endpoint_config_free(config: EndpointConfig_t);
+
+    // endpoint addresses
+    pub fn endpoint_addr_add_ip_addrs(endpoint_addr: *EndpointAddr_t, address: *SocketAddr_t);
+    pub fn endpoint_addr_add_relay_url(addr: *EndpointAddr_t, relay_url: *Url_t);
+    pub fn endpoint_addr_as_str(addr: *EndpointAddr_t) -> *u8;
+    pub fn endpoint_addr_default() -> EndpointAddr_t;
+    pub fn endpoint_addr_free(endpoint_addr: EndpointAddr_t);
+    pub fn endpoint_addr_from_string(input: *u8, out: *EndpointAddr_t) -> u8;
+    pub fn endpoint_addr_ip_addrs_nth(addr: *EndpointAddr_t, i: usize) -> *SocketAddr_t;
+    pub fn endpoint_addr_new(id: PublicKey_t) -> EndpointAddr_t;
+    pub fn endpoint_addr_relay_urls_nth(addr: *EndpointAddr_t, i: usize) -> **Url_t;
+
+    // keys
+    pub fn public_key_as_base32(key: *PublicKey_t) -> *u8;
+    pub fn public_key_default() -> PublicKey_t;
+    pub fn public_key_free(key: PublicKey_t);
+    pub fn public_key_from_base32(raw_key: *u8, out: *PublicKey_t) -> u8;
+    /// The secret key in hexadecimal, despite the name.
+    pub fn secret_key_as_base32(key: *SecretKey_t) -> *u8;
+    pub fn secret_key_default() -> *SecretKey_t;
+    pub fn secret_key_free(key: *SecretKey_t);
+    pub fn secret_key_from_base32(raw_key: *u8, out: **SecretKey_t) -> u8;
+    pub fn secret_key_generate() -> *SecretKey_t;
+    pub fn secret_key_public(key: *SecretKey_t) -> PublicKey_t;
+
+    // streams
+    pub fn recv_stream_default() -> *RecvStream_t;
+    pub fn recv_stream_free(stream: *RecvStream_t);
+    pub fn recv_stream_id(stream: **RecvStream_t) -> u64;
+    pub fn recv_stream_read(stream: **RecvStream_t, data: slice_mut_uint8_t) -> i64;
+    pub fn recv_stream_read_timeout(stream: **RecvStream_t, data: slice_mut_uint8_t, timeout_ms: u64) -> i64;
+    pub fn recv_stream_read_to_end_timeout(stream: **RecvStream_t, data: *Vec_uint8_t, size_limit: usize, timeout_ms: u64) -> u8;
+    pub fn send_stream_default() -> *SendStream_t;
+    pub fn send_stream_finish(stream: *SendStream_t) -> u8;
+    pub fn send_stream_free(stream: *SendStream_t);
+    pub fn send_stream_id(stream: **SendStream_t) -> u64;
+    pub fn send_stream_write(stream: **SendStream_t, data: slice_ref_uint8_t) -> u8;
+    pub fn send_stream_write_timeout(stream: **SendStream_t, data: slice_ref_uint8_t, timeout_ms: u64) -> u8;
+
+    // memory and logging
+    pub fn iroh_enable_tracing();
+    pub fn rust_buffer_alloc(size: usize) -> Vec_uint8_t;
+    pub fn rust_buffer_free(buf: Vec_uint8_t);
+    pub fn rust_buffer_len(buf: *Vec_uint8_t) -> usize;
+    pub fn rust_free_string(string: *u8);
+
+    // socket addresses and URLs
+    pub fn socket_addr_as_str(addr: *SocketAddr_t) -> *u8;
+    pub fn socket_addr_default() -> *SocketAddr_t;
+    pub fn socket_addr_free(addr: *SocketAddr_t);
+    pub fn socket_addr_from_string(input: *u8, out: **SocketAddr_t) -> u8;
+    pub fn socket_addr_v4_as_str(addr: *SocketAddrV4_t) -> *u8;
+    pub fn socket_addr_v4_default() -> *SocketAddrV4_t;
+    pub fn socket_addr_v4_free(addr: *SocketAddrV4_t);
+    pub fn socket_addr_v4_from_string(input: *u8, out: **SocketAddrV4_t) -> u8;
+    pub fn socket_addr_v6_as_str(addr: *SocketAddrV6_t) -> *u8;
+    pub fn socket_addr_v6_default() -> *SocketAddrV6_t;
+    pub fn socket_addr_v6_free(addr: *SocketAddrV6_t);
+    pub fn socket_addr_v6_from_string(input: *u8, out: **SocketAddrV6_t) -> u8;
+    pub fn url_as_str(url: *Url_t) -> *u8;
+    pub fn url_default() -> *Url_t;
+    pub fn url_from_string(input: *u8, out: **Url_t) -> u8;
+}
