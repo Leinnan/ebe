@@ -19,6 +19,10 @@ llvm_target := "target/llvm-feature"
 # only builds with the llvm feature compile llvm-sys, the one reader of this variable
 export LLVM_SYS_221_PREFIX := llvm_prefix
 
+# packages built with cargo ([native.cargo], vendor/iroh) share one target directory, so that
+# each test project does not build iroh anew
+export EBE_CARGO_TARGET_DIR := env("EBE_CARGO_TARGET_DIR", justfile_directory() / "target" / "iroh-cargo")
+
 [private]
 default:
     @just --list --unsorted
@@ -93,7 +97,7 @@ test-llvm *args: llvm
 # Run the tests that build the vendored C libraries from source
 [group('test')]
 test-vendor *args:
-    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test gamekit --test box3d -- --ignored {{args}}
+    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test gamekit --test box3d --test iroh -- --ignored {{args}}
 
 # Arguments go to the test harness.
 # Run the browser-target tests (needs EMSDK)

@@ -486,3 +486,28 @@ cd examples/sketch       # a drawing program on all of them
 ebe run
 ebe run --target wasm32-emscripten   # the same in the browser
 ```
+
+## Real-world example: vendored iroh
+
+[iroh](https://iroh.computer) is written in Rust; its C library,
+[`iroh-c-ffi`](https://github.com/n0-computer/iroh-c-ffi), is a crate that exports blocking C
+functions over opaque handles. `vendor/iroh` carries the crate's sources with its
+`Cargo.lock` and builds it with `[native.desktop.cargo]` (see *Rust libraries through
+`cargo`* above): the first build of a project that uses it runs cargo, which fetches iroh's
+dependencies and takes a minute or more, and later builds reuse the archive. The system
+libraries come from what `rustc` reports for the archive, so the manifest names none.
+
+The declarations of `iroh::sys` are written by hand from the crate's header, `irohnet.h`:
+handles are typed pointers (`*sys::Endpoint_t`), the crate's `#[repr(C)]` structs are
+`#[copy]` structs passed by value (`EndpointAddr_t` goes to `endpoint_connect` whole), and
+result enums are `u8` constants. Tests check that every function of the header is declared
+and that each struct is laid out as C lays it out. The safe layer takes the shape of the Rust
+crate (`Endpoint::builder().alpn(ALPN).bind()?`, `endpoint.connect(addr, ALPN)?`,
+`iroh::protocol::Router`) with blocking calls in place of `async` ones; what the C API leaves
+out, and how the rest maps, is in [`vendor/iroh/README.md`](../vendor/iroh/README.md).
+
+```bash
+cd examples/iroh-echo
+ebe run -- accept                     # prints a ticket
+ebe run -- connect <ticket> "hello"   # from another machine, or another terminal
+```

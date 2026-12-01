@@ -447,3 +447,64 @@ fn a_router_hands_connections_to_their_handlers() {
          "
     );
 }
+
+/// Two endpoints with iroh's usual settings, on n0's public relays: the server goes online,
+/// and the client dials it with an address that holds only its id and relay, so that the
+/// connection starts through the relay. Talks to the internet, so it runs only with
+/// `EBE_NET_TESTS=1`.
+#[test]
+#[ignore = "builds iroh with cargo"]
+fn endpoints_meet_through_a_relay() {
+    if std::env::var("EBE_NET_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set EBE_NET_TESTS=1 to run");
+        return;
+    }
+    let main = r#"
+use iroh::{Connection, Endpoint, EndpointAddr, Error};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use core::io::Write;
+use core::time::Duration;
+
+const ECHO: str = "test/echo/0";
+
+struct Echo {}
+
+impl ProtocolHandler for Echo {
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = connection.accept_bi()?;
+        let data = recv.read_to_end_limit(1000)?;
+        send.write_all(data.as_slice())?;
+        send.finish()?;
+        connection.closed()?;
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Error> {
+    let server = Endpoint::builder().alpn(ECHO).bind()?;
+    server.online_timeout(Duration::from_secs(60))?;
+    let router = Router::builder(server.clone()).accept(ECHO, Echo {}).spawn()?;
+    let found = server.addr();
+    println("relays: {}", !found.relay_urls().is_empty());
+    let mut addr = EndpointAddr::new(server.id());
+    for url in found.relay_urls().iter() {
+        addr = addr.with_relay_url(url.clone());
+    }
+
+    let client = Endpoint::bind()?;
+    client.online_timeout(Duration::from_secs(60))?;
+    let connection = client.connect(addr, ECHO)?;
+    let (mut send, mut recv) = connection.open_bi()?;
+    send.write_all("through the relay".bytes())?;
+    send.finish()?;
+    println("{}", String::from_utf8_lossy(recv.read_to_end_limit(1000)?.as_slice()));
+    connection.close();
+    router.shutdown();
+    Ok(())
+}
+"#;
+    let ws = Workspace::with_manifest(&manifest("relay"), &[("src/main.ebe", main)]);
+    let out = run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "relays: true\nthrough the relay\n");
+}

@@ -44,8 +44,8 @@ raylib = { path = "../../vendor/raylib" }
 `vendor/` in the Ebe repository holds packages maintained alongside the compiler:
 `vendor/raylib` and `vendor/sdl3` (with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer`) for games
 and media, `vendor/box3d` (with `box3d_raylib`) for 3D physics, `vendor/libui` for native
-windows and controls, `vendor/imgui` for tools, and `vendor/tls` for encrypted connections
-over OpenSSL.
+windows and controls, `vendor/imgui` for tools, `vendor/tls` for encrypted connections
+over OpenSSL, and `vendor/iroh` for peer-to-peer QUIC connections dialled by public key.
 
 ## Native code in a package
 

@@ -35,7 +35,7 @@
 - **One warm daemon for CLI & LSP** — `ebe check`, `ebe build`, `ebe run`, `ebe fmt`, and `ebe lsp` talk to one per-workspace daemon backed by a `redb` cache.
 - **Native speed & direct C/ObjC interop** — Cranelift and optional LLVM native codegen, full C ABI by-value struct passing, path dependencies, and `[native]` C/Objective-C compilation built right into `ebe.toml` (including vendored [raylib](vendor/raylib/), [SDL 3](vendor/sdl3/), [libui](vendor/libui/), [Dear ImGui](vendor/imgui/), [Box3D](vendor/box3d/) and [tls](vendor/tls/) bindings).
 - **Readable core library** — `Vec`, `String`, `Map`, `Option`, `Result`, formatting, math, I/O, threads, reflection and JSON live in [`core/`](core/) and are written in Ebe itself.
-- **Networking in the box** — TCP, UDP and Unix sockets, a kqueue/epoll `Poller` for many connections on one thread, URLs, an HTTP/1.1 client and server and WebSocket in `core`; HTTPS and WSS through the vendored [tls](vendor/tls/) package over OpenSSL.
+- **Networking in the box** — TCP, UDP and Unix sockets, a kqueue/epoll `Poller` for many connections on one thread, URLs, an HTTP/1.1 client and server and WebSocket in `core`; HTTPS and WSS through the vendored [tls](vendor/tls/) package over OpenSSL; peer-to-peer QUIC connections dialled by public key through the vendored [iroh](vendor/iroh/) package, built from iroh's Rust source.
 
 ---
 

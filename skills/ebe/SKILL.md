@@ -183,6 +183,7 @@ warning. Code blocks in them are Ebe and run with `ebe test --doc`; lines starti
 | Time and dates | `core::time` |
 | JSON, URLs, encodings, digests | `core::json`, `core::url`, `core::encoding`, `core::digest` |
 | TCP, UDP, HTTP, WebSocket, TLS | `core::net`, `core::http`, `core::http::ws`, the `tls` package |
+| Peer-to-peer connections (QUIC by public key, hole punching, relays) | the `iroh` package |
 | Threads, locks, channels, atomics | `core::thread`, `core::sync` |
 | Terminals | `core::term` |
 | Games and graphics | the `raylib`, `sdl3` and `gamekit` packages |
