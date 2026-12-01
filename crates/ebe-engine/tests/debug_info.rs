@@ -173,7 +173,7 @@ fn llvm_objects_describe_lines_and_locals() {
     }
     let ws = Workspace::single(MAIN);
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = ebe_engine::BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false };
+        let options = ebe_engine::BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false, standalone: false };
         let built = ws.engine().build_with(options);
         assert!(built.output.is_some(), "{}", common::render(&ws.root, &built));
         let dir = ws.own().join("obj").join("build-variants").join(options.profile_name()).join("llvm");

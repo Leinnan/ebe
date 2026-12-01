@@ -125,7 +125,7 @@ pub fn run_workspace_with(ws: &Workspace, args: &[&str], stdin: &str) -> Output 
     let baseline = run_program(ws, &engine, BuildOptions::default(), args, stdin);
     #[cfg(feature = "llvm")]
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false };
+        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false, standalone: false };
         assert_eq!(run_program(ws, &engine, options, args, stdin), baseline, "{profile:?}");
     }
     baseline

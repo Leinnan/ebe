@@ -310,6 +310,35 @@ fn builds_in_two_processes_compile_a_library_once() {
 }
 
 #[test]
+fn a_dev_build_links_c_through_a_shared_library_and_keeps_what_ebe_calls() {
+    // A dev build links the C code as a shared library that carries its frameworks; the
+    // program's own calls into a framework still link (the link is tried again with them).
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"app\"\n\n[native]\nsources = [\"value.c\"]\n\n[native.macos]\nframeworks = [\"CoreFoundation\"]\n",
+        &[
+            ("value.c", "int c_val(void) { return 7; }\n"),
+            (
+                "src/main.ebe",
+                "extern \"C\" {\n    fn c_val() -> i32;\n    fn CFAbsoluteTimeGetCurrent() -> f64;\n}\nfn main() {\n    let now = unchecked { CFAbsoluteTimeGetCurrent() };\n    println(\"{} {}\", unchecked { c_val() }, now > 0.0);\n}\n",
+            ),
+        ],
+    );
+    let engine = ws.engine();
+    assert_eq!(run_engine(&ws, &engine), "7 true\n");
+    let program = engine.build().output.unwrap();
+    let libraries = std::process::Command::new("otool").arg("-L").arg(&program).output().unwrap();
+    let libraries = String::from_utf8_lossy(&libraries.stdout);
+    assert!(libraries.contains("@rpath/libapp-dev-"), "{libraries}");
+
+    // later builds link the framework at once, and the program still runs
+    ws.write("value.c", "int c_val(void) { return 8; }\n");
+    assert_eq!(run_engine(&ws, &engine), "8 true\n");
+}
+
+#[test]
 fn root_c_source_does_not_rebuild_on_ebe_edit() {
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"value.c\"]\n",

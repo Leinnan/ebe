@@ -492,6 +492,9 @@ pub(crate) struct State {
     mem_tick: u64,
     /// The object files this daemon wrote or checked for a link, as it left them.
     pub(crate) object_files: HashMap<PathBuf, FileStamp>,
+    /// Links of programs whose own code calls frameworks that a C package's dev shared
+    /// library carries, which therefore link the frameworks too.
+    pub(crate) framework_links: std::collections::HashSet<String>,
     pending: Vec<Entry>,
     /// The fingerprint of each executable's last link and of the plan it was linked from.
     /// Also in the persistent cache, where it arrives a little later than here.
@@ -753,6 +756,7 @@ impl Engine {
                 mem: HashMap::new(),
                 mem_lru: HashMap::new(),
                 object_files: HashMap::new(),
+                framework_links: Default::default(),
                 mem_tick: 0,
                 pending: Vec::new(),
                 links: HashMap::new(),

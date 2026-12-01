@@ -34,7 +34,7 @@ fn configurations() -> Vec<BuildOptions> {
     let mut all = vec![BuildOptions::default()];
     #[cfg(feature = "llvm")]
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        all.push(BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false });
+        all.push(BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false, standalone: false });
     }
     all
 }

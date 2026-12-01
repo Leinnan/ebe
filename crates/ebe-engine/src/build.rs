@@ -72,6 +72,67 @@ fn archive_path<'a>(dir: &Path, group: &str, members: impl Iterator<Item = &'a U
     Some(dir.join(format!("{}.a", &ebe_cache::hex(&fp.finish())[..24])))
 }
 
+/// Whether a build links the C packages as shared libraries: a dev build of a program or
+/// its tests on macOS, not one that must run on its own (`ebe bundle`), nor when
+/// `EBE_SHARED_NATIVE=0` says not to. (On x86-64 Linux a variadic call made by Cranelift
+/// leaves `%al` as it happens to be, which a call through a shared library's GOT shows.)
+fn dev_shared_native(options: BuildOptions, target: Target) -> bool {
+    cfg!(target_os = "macos")
+        && !ebe_sema::target::current().is_wasm()
+        && options.profile == ebe_codegen::BuildProfile::Dev
+        && !options.standalone
+        && matches!(target, Target::Program | Target::Tests)
+        && std::env::var("EBE_SHARED_NATIVE").map_or(true, |v| v != "0")
+}
+
+/// The shared library of a C package for dev builds: its archive linked whole, with the
+/// system libraries, frameworks and flags it needs. It is made once, beside the archive,
+/// named after what it is made from; a program finds it by its absolute directory.
+fn dev_shared_library(lib: &NativeLib, archive: &Path, backend: ebe_codegen::Backend) -> Result<PathBuf, String> {
+    let mut fp = Fingerprint::new("dev shared library");
+    fp.str(&archive.to_string_lossy());
+    for list in [&lib.libs, &lib.frameworks, &lib.link_flags] {
+        fp.str("list");
+        for item in list {
+            fp.str(item);
+        }
+    }
+    let dir = archive.parent().unwrap_or(Path::new("."));
+    let extension = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let stem = format!("lib{}-dev-", ebe_native::file_name_safe(&lib.package));
+    let file = format!("{stem}{}.{extension}", &ebe_cache::hex(&fp.finish())[..16]);
+    let library = dir.join(&file);
+    if library.is_file() {
+        return Ok(library);
+    }
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let attempt = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = dir.join(format!("{file}.{}-{attempt}.tmp", std::process::id()));
+    let inputs = ebe_codegen::LinkInputs {
+        libs: lib.libs.clone(),
+        frameworks: lib.frameworks.clone(),
+        flags: lib.link_flags.clone(),
+        kind: ebe_codegen::LinkKind::Shared { file: file.clone() },
+        ..Default::default()
+    };
+    let made = ebe_codegen::link_with(backend, &[archive.to_path_buf()], &inputs, &temporary)
+        .and_then(|()| std::fs::rename(&temporary, &library).map_err(|e| format!("{}: {e}", library.display())));
+    if let Err(error) = made {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("cannot make the shared library of `{}`: {error}", lib.package));
+    }
+    // the libraries of the package's earlier archives
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if path != library && name.starts_with(&stem) && name.ends_with(extension) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    Ok(library)
+}
+
 fn output_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     (meta.is_file() && is_executable(&meta)).then(|| workspace::stamp_metadata(path, &meta))
@@ -861,7 +922,37 @@ impl Session<'_> {
             .filter_map(|f| f.link_lib.clone())
             .collect();
         inputs.libs.extend(declared);
+        let shared = dev_shared_native(options, target);
+        // frameworks that only the C packages' shared libraries use, as far as is known
+        let mut dylib_frameworks: Vec<String> = Vec::new();
         for lib in native {
+            // A dev build links a C package's shared library, which carries the frameworks
+            // the package needs: the program's link reads none of them, which is most of the
+            // time a link of a program on such a package takes. The system libraries stay:
+            // the package's Ebe code may call them itself (as `tls` calls OpenSSL).
+            if shared
+                && lib.rust_archive.is_none()
+                && let Some(archive) = &lib.archive
+            {
+                let library = dev_shared_library(lib, archive, options.backend).map_err(BuildError::Other)?;
+                let dir = library.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
+                if !inputs.flags.contains(&dir) {
+                    inputs.flags.extend(["-Xlinker".to_string(), "-rpath".to_string(), "-Xlinker".to_string(), dir]);
+                }
+                inputs.archives.push(library);
+                for name in &lib.libs {
+                    if !inputs.libs.contains(name) {
+                        inputs.libs.push(name.clone());
+                    }
+                }
+                inputs.flags.extend(lib.link_flags.iter().cloned());
+                for name in &lib.frameworks {
+                    if !dylib_frameworks.contains(name) {
+                        dylib_frameworks.push(name.clone());
+                    }
+                }
+                continue;
+            }
             inputs.archives.extend(lib.archive.clone());
             inputs.archives.extend(lib.rust_archive.clone());
             for name in &lib.libs {
@@ -896,6 +987,14 @@ impl Session<'_> {
             }
         }
         let link_key = cache_key(&format!("{}:{name}", target.key()));
+        // a program whose own code calls the frameworks gets them (it showed in a link)
+        dylib_frameworks.retain(|name| !inputs.frameworks.contains(name));
+        let retry_frameworks = if self.st.framework_links.contains(&link_key) {
+            inputs.frameworks.append(&mut dylib_frameworks);
+            Vec::new()
+        } else {
+            dylib_frameworks
+        };
         // a Windows program carries its icon and version as resources, and a program with
         // windows of its own starts without a console
         let described = self.ws.manifest.metadata.is_some()
@@ -999,6 +1098,8 @@ impl Session<'_> {
                 directory,
                 objects,
                 object_files: None,
+                retry_frameworks: Vec::new(),
+                needs_frameworks: false,
                 paths,
                 included,
                 resources,
@@ -1316,6 +1417,8 @@ impl Session<'_> {
             directory,
             objects,
             object_files: None,
+            retry_frameworks,
+            needs_frameworks: false,
             paths,
             included,
             resources,
@@ -1382,6 +1485,9 @@ impl Session<'_> {
         }
         if plan.linked {
             self.st.counters.links += 1;
+        }
+        if plan.needs_frameworks {
+            self.st.framework_links.insert(plan.link_key.clone());
         }
         if let Some(files) = plan.object_files.take() {
             self.st.object_files.retain(|path, _| !path.starts_with(&plan.objects));
@@ -1597,6 +1703,11 @@ struct LinkPlan {
     objects: PathBuf,
     /// The object files `run` left for the linker, as it left them.
     object_files: Option<Vec<(PathBuf, FileStamp)>>,
+    /// Frameworks that only the C packages' shared libraries are thought to use, which a
+    /// link that fails without them tries again with.
+    retry_frameworks: Vec<String>,
+    /// The link needed `retry_frameworks`.
+    needs_frameworks: bool,
     /// Where the source files are, for the debug information; `None` writes none.
     paths: Option<ebe_codegen::debug::SourcePaths>,
     /// The files the program includes.
@@ -1859,7 +1970,15 @@ impl LinkPlan {
             return Ok(output);
         }
         let temporary = obj_dir.join("link.tmp");
-        if let Err(error) = ebe_codegen::link_with(options.backend, &object_paths, &self.inputs, &temporary) {
+        let mut linked = ebe_codegen::link_with(options.backend, &object_paths, &self.inputs, &temporary);
+        if linked.is_err() && !self.retry_frameworks.is_empty() {
+            // the program's own code calls the frameworks the C packages' libraries carry
+            let mut inputs = self.inputs.clone();
+            inputs.frameworks.append(&mut self.retry_frameworks);
+            linked = ebe_codegen::link_with(options.backend, &object_paths, &inputs, &temporary);
+            self.needs_frameworks = linked.is_ok();
+        }
+        if let Err(error) = linked {
             let _ = std::fs::remove_file(&temporary);
             return Err(error);
         }

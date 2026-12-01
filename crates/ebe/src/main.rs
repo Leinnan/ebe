@@ -263,6 +263,7 @@ impl From<BuildArgs> for BuildOptions {
             },
             profile: if args.release { BuildProfile::Release } else { BuildProfile::Dev },
             hot: args.hot,
+            standalone: false,
         }
     }
 }
@@ -336,6 +337,7 @@ impl TestArgs {
             },
             profile: if self.release { BuildProfile::Release } else { BuildProfile::Dev },
             hot: false,
+            standalone: false,
         }
     }
 
@@ -777,7 +779,8 @@ fn run() -> Result<ExitCode, String> {
             let timings = build.timings;
             let in_process = build.select_target()?;
             let bins = build.bins(Bins::All);
-            let options: BuildOptions = build.into();
+            // a bundle runs away from the project: its C packages are linked into it
+            let options = BuildOptions { standalone: true, ..build.into() };
             let response = if in_process {
                 ebe_daemon::server::build_in_process(&root, options, Some(&bins))?
             } else {

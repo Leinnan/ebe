@@ -51,6 +51,9 @@ pub struct BuildOptions {
     /// A hot build, which `ebe watch --hot` patches while it runs: every function of the
     /// project is called through a slot that a patch can point at its new code.
     pub hot: bool,
+    /// The program must run on its own, away from the project (`ebe bundle`): C packages are
+    /// linked into it, never as the shared libraries a dev build otherwise uses.
+    pub standalone: bool,
 }
 
 impl BuildOptions {
@@ -308,9 +311,12 @@ pub fn link_with(
         objects.iter().partition(|o| o.extension().is_some_and(|e| e == "a"));
     let mut rest: Vec<String> = loose.iter().map(|o| o.to_string_lossy().into_owned()).collect();
     rest.extend(archive::whole_archive_args(&archived));
-    if !patch {
-        rest.extend(inputs.archives.iter().map(|a| a.to_string_lossy().into_owned()));
-    }
+    // a patch takes the C code from the program, but needs the shared libraries it uses
+    rest.extend(
+        inputs.archives.iter()
+            .filter(|a| !patch || a.extension().is_none_or(|e| e != "a" && e != "lib"))
+            .map(|a| a.to_string_lossy().into_owned()),
+    );
     if let LinkKind::Shared { file } = &inputs.kind {
         if cfg!(target_os = "macos") {
             rest.push(format!("-Wl,-install_name,@rpath/{file}"));

@@ -438,11 +438,11 @@ pub fn first(value: &Inner) -> i32 { value.slots[0] }
     };
 
     let options = [
-        BuildOptions { backend: Backend::Cranelift, profile: BuildProfile::Dev, hot: false },
+        BuildOptions { backend: Backend::Cranelift, profile: BuildProfile::Dev, hot: false, standalone: false },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Dev, hot: false },
+        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Dev, hot: false, standalone: false },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Release, hot: false },
+        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Release, hot: false, standalone: false },
     ];
     let ws = Workspace::with_manifest(MANIFEST, SOURCES);
     edit(&ws, 2);

@@ -7,6 +7,7 @@ const RELEASE: BuildOptions = BuildOptions {
     backend: Backend::Cranelift,
     profile: BuildProfile::Release,
     hot: false,
+    standalone: false,
 };
 
 #[test]
@@ -41,6 +42,7 @@ const LLVM_RELEASE: BuildOptions = BuildOptions {
     backend: Backend::Llvm,
     profile: BuildProfile::Release,
     hot: false,
+    standalone: false,
 };
 
 #[cfg(not(feature = "llvm"))]
