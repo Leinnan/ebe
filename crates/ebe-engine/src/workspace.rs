@@ -578,6 +578,10 @@ pub enum TestScope {
 /// The source files under `dir`. Directories named `testdata` hold what tests read, not
 /// code, and are passed over.
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, String>) {
+    collect_in(dir, out, errors, true);
+}
+
+fn collect_in(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, String>, parallel: bool) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -596,6 +600,10 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, St
         }
     }
     paths.sort_by_key(std::fs::DirEntry::file_name);
+    // The directories under this one, in name order, after its own files: a project of
+    // many packages has its directories listed side by side.
+    let mut subdirs = Vec::new();
+    let mut own = Vec::new();
     for entry in paths {
         let path = entry.path();
         let kind = entry.file_type().and_then(|kind| {
@@ -603,10 +611,10 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, St
         });
         match kind {
             Ok(kind) if kind.is_dir() && entry.file_name() == "testdata" => {}
-            Ok(kind) if kind.is_dir() => collect(&path, out, errors),
+            Ok(kind) if kind.is_dir() => subdirs.push(path),
             Ok(kind) if path.extension().is_some_and(|ext| ext == "ebe") => {
                 if kind.is_file() {
-                    out.push(path);
+                    own.push(path);
                 } else {
                     errors.insert(path, "expected a regular source file".to_string());
                 }
@@ -616,6 +624,21 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, St
                 errors.insert(path, format!("cannot inspect source entry: {error}"));
             }
         }
+    }
+    out.extend(own);
+    let walk = |dir: &PathBuf| {
+        let (mut files, mut errors) = (Vec::new(), BTreeMap::new());
+        collect_in(dir, &mut files, &mut errors, false);
+        (files, errors)
+    };
+    let walked: Vec<_> = if parallel && subdirs.len() > 8 {
+        crate::par::map(&subdirs, walk)
+    } else {
+        subdirs.iter().map(walk).collect()
+    };
+    for (files, more) in walked {
+        out.extend(files);
+        errors.extend(more);
     }
 }
 
@@ -664,14 +687,19 @@ pub(crate) fn scan(
         );
     }
 
-    let persisted = cache.files();
     let mut updated: Vec<(String, FileRecord)> = Vec::new();
     let mut id_changed = false;
     let present: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
     let before = st.files.len();
     st.files.retain(|path, _| present.contains(path));
-    let mut changed = st.files.len() != before || st.scan_errors != errors;
+    let removed = st.files.len() != before;
+    let mut changed = removed || st.scan_errors != errors;
     st.scan_errors = errors;
+    // What the cache records about files: after this daemon's first scan the file table
+    // holds all of it, unless a file is gone or new.
+    let new_files = found.iter().any(|(logical, _)| !st.files.contains_key(logical));
+    let persisted = if !st.files_scanned || removed || new_files { cache.files() } else { BTreeMap::new() };
+    st.files_scanned = true;
     // a file that is gone takes what was cached about it (and any emptied packages) with it
     if persisted.keys().any(|path| !present.contains(path)) {
         settle();
@@ -696,8 +724,13 @@ pub(crate) fn scan(
         known_id: Option<u32>,
     }
     let mut to_read = Vec::new();
-    for (logical, abs) in found {
-        let stamp = file_stamp(&abs);
+    // a large project's files are looked at side by side
+    let stamps: Vec<std::io::Result<FileStamp>> = if found.len() > 256 {
+        crate::par::map(&found, |(_, abs)| file_stamp(abs))
+    } else {
+        found.iter().map(|(_, abs)| file_stamp(abs)).collect()
+    };
+    for ((logical, abs), stamp) in found.into_iter().zip(stamps) {
         if let Some(entry) = st.files.get(&logical)
             && entry.error.is_none()
             && entry.stamp.as_ref() == stamp.as_ref().ok()

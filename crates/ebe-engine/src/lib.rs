@@ -489,6 +489,8 @@ pub(crate) struct State {
     /// Source files by logical path (`src/...`, `core/...` or `<dependency>/...`).
     pub files: BTreeMap<String, FileEntry>,
     scan_errors: BTreeMap<PathBuf, String>,
+    /// A scan filled `files` from the disk and the cache's file table.
+    pub(crate) files_scanned: bool,
     disk_revision: u64,
     disk_packages: Option<Arc<Packages>>,
     pub overlays: HashMap<String, Arc<str>>,
@@ -760,6 +762,7 @@ impl Engine {
             state: Mutex::new(State {
                 files: BTreeMap::new(),
                 scan_errors: BTreeMap::new(),
+                files_scanned: false,
                 disk_revision: 0,
                 disk_packages: None,
                 overlays: HashMap::new(),
