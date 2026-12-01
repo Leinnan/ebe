@@ -118,8 +118,10 @@ pub fn check_file(file: FileId, source: &ast::SourceFile, env: &Env, include: In
     if test_file {
         check_test_impls(file, env, &mut out.diagnostics);
     }
-    for (index, def_ast) in def_asts(source).into_iter().enumerate() {
-        let id = DefId { file, index: index as u32 };
+    let keys = scope.def_keys.get(&file);
+    for (position, def_ast) in def_asts(source).into_iter().enumerate() {
+        let Some(&index) = keys.and_then(|keys| keys.get(position)) else { continue };
+        let id = DefId { file, index };
         let (bodies, diags, refs) = match def_ast {
             DefAst::Fn(f) => {
                 let (Some(sig), Some(body)) = (env.fn_sig(id), f.body()) else { continue };

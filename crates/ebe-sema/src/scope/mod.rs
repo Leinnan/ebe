@@ -519,6 +519,8 @@ pub struct PackageScope {
     /// Where each impl of a trait starts and its type ends, for messages about it.
     pub impl_spans: BTreeMap<ImplId, Span>,
     pub def_info: BTreeMap<DefId, DefInfo>,
+    /// The index of each definition's `DefId`, by its position in its file's item tree.
+    pub def_keys: BTreeMap<FileId, Vec<u32>>,
     /// The files that hold tests only (`*_test.ebe`): nothing in them is part of a program.
     pub test_files: BTreeSet<FileId>,
     pub diagnostics: Vec<(FileId, Diagnostic)>,

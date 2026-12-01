@@ -1050,13 +1050,22 @@ fn project_symbol(symbol: &Symbol, target: &Symbol, edits: &[RenameEdit]) -> Sym
     }
 }
 
-type RenameRefs = BTreeMap<Span, Vec<(Symbol, bool)>>;
+/// What a name resolves to, as a rename has to keep it: a definition by where it is declared
+/// once the edits are made, since its `DefId` is made from its name (and the name of the type
+/// whose impl it is in), and anything else as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolved {
+    Decl(FileId, Span, Option<u32>, Option<Option<u32>>),
+    Symbol(Symbol),
+}
+
+type RenameRefs = BTreeMap<Span, Vec<(Resolved, bool)>>;
 type RenameErrors = BTreeSet<(Span, String)>;
 
 fn validate_rename_file(
     before: (RenameRefs, RenameErrors),
     after: (RenameRefs, RenameErrors),
-    target: &Symbol,
+    target: &Resolved,
 ) -> bool {
     let (original_refs, original_errors) = before;
     let (new_refs, new_errors) = after;
@@ -1171,8 +1180,9 @@ impl Ide<'_, '_> {
             return Err("this name is defined or used outside the project and cannot be renamed here".into());
         }
         let (decl_file, decl) = found.iter().find(|(_, r)| r.decl)
+            .map(|(file, r)| (file.clone(), r.clone()))
             .ok_or("the declaration of this name could not be resolved")?;
-        let text = self.text(decl_file).map(|t| t.0).ok_or("a file disappeared")?;
+        let text = self.text(&decl_file).map(|t| t.0).ok_or("a file disappeared")?;
         if text.get(decl.span.0 as usize..decl.span.1 as usize) == Some(new_name) {
             return Ok(Vec::new());
         }
@@ -1199,14 +1209,14 @@ impl Ide<'_, '_> {
         // Compare bindings at their post-edit locations so a shifted declaration in
         // the same file keeps its identity, including locals introduced by a pattern.
         let originals: Vec<_> = files.iter().map(|file| {
-            let edits = changes.get(file).map_or(&[][..], Vec::as_slice);
-            self.rename_analysis(file, &symbol, edits)
+            self.rename_analysis(file, &symbol, Some(&changes))
         }).collect();
+        let decl_edits = changes.get(&decl_file).map_or(&[][..], Vec::as_slice);
+        let projected = project_symbol(&symbol, &symbol, decl_edits);
+        let target = self.resolved(&projected, &symbol, Some(&changes));
         let valid = self.with_speculative_sources(sources, |session| {
             files.iter().zip(originals).all(|(file, original)| {
-                let edits = changes.get(file).map_or(&[][..], Vec::as_slice);
-                let target = project_symbol(&symbol, &symbol, edits);
-                validate_rename_file(original, Ide(session).rename_analysis(file, &target, &[]), &target)
+                validate_rename_file(original, Ide(session).rename_analysis(file, &projected, None), &target)
             })
         });
         if !valid {
@@ -1217,17 +1227,49 @@ impl Ide<'_, '_> {
         }).collect())
     }
 
-    fn rename_analysis(&mut self, file: &str, target: &Symbol, edits: &[RenameEdit]) -> (RenameRefs, RenameErrors) {
+    /// The names of a file and what they resolve to, and its errors: with `changes`, where
+    /// they will be once the rename's edits are made; without, as they are.
+    fn rename_analysis(
+        &mut self,
+        file: &str,
+        target: &Symbol,
+        changes: Option<&BTreeMap<String, Vec<RenameEdit>>>,
+    ) -> (RenameRefs, RenameErrors) {
+        let edits = changes.and_then(|c| c.get(file)).map_or(&[][..], Vec::as_slice);
         let mut refs = RenameRefs::new();
         for r in self.refs(file) {
             let span = RenameEdit::project_reference(edits, r.span, r.symbol == *target);
-            refs.entry(span).or_default().push((project_symbol(&r.symbol, target, edits), r.decl));
+            let symbol = project_symbol(&r.symbol, target, edits);
+            refs.entry(span).or_default().push((self.resolved(&symbol, target, changes), r.decl));
         }
         let errors = self.file_diagnostics(file).into_iter()
             .filter(|d| d.severity == Severity::Error)
             .map(|d| (RenameEdit::project_span(edits, d.span), d.message))
             .collect();
         (refs, errors)
+    }
+
+    /// What `symbol` resolves to, for comparing a file before and after a rename.
+    fn resolved(&mut self, symbol: &Symbol, target: &Symbol, changes: Option<&BTreeMap<String, Vec<RenameEdit>>>) -> Resolved {
+        let (id, variant, field) = match symbol {
+            Symbol::Def(id) => (*id, None, None),
+            Symbol::Variant(id, variant) => (*id, Some(*variant), None),
+            Symbol::Field(id, variant, field) => (*id, Some(*field), Some(*variant)),
+            other => return Resolved::Symbol(other.clone()),
+        };
+        let env = self.packages().env.clone();
+        let Some(span) = env.scope_of(id.file).and_then(|s| s.def_info.get(&id)).map(|d| d.name_span) else {
+            return Resolved::Symbol(symbol.clone());
+        };
+        let span = match changes {
+            Some(changes) => {
+                let edits = self.logical_of(id.file).and_then(|file| changes.get(&file)).map_or(&[][..], Vec::as_slice);
+                let renamed = matches!(target, Symbol::Def(target) if *target == id);
+                RenameEdit::project_reference(edits, span, renamed)
+            }
+            None => span,
+        };
+        Resolved::Decl(id.file, span, variant, field)
     }
 
     /// What can be written at `offset`. The editor narrows the list down as the user types.

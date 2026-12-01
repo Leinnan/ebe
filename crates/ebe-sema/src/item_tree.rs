@@ -68,6 +68,91 @@ pub struct ItemTree {
     pub impls: Vec<ImplBlock>,
     pub uses: Vec<UseDecl>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The index of each definition's `DefId`, by its position in `defs`: see `assign_keys`.
+    pub keys: Vec<u32>,
+}
+
+impl ItemTree {
+    /// The index of the `DefId` of the definition at `position` in `defs`.
+    pub fn def_index(&self, position: usize) -> u32 {
+        self.keys[position]
+    }
+
+    /// The definition whose `DefId` has the index `index`.
+    pub fn def(&self, index: u32) -> Option<&Def> {
+        let position = self.keys.iter().position(|key| *key == index)?;
+        self.defs.get(position)
+    }
+}
+
+/// The largest index of a definition: a closure's `DefId` holds its owner's index in 21 bits.
+pub const MAX_DEF_INDEX: u32 = 0x1f_ffff;
+
+/// Give each definition the index of its `DefId`, made from what the definition is (its kind,
+/// the impl or trait it is in, its name, and how many like it come before it) rather than
+/// where it is in the file. Adding or removing one definition leaves the others' indices as
+/// they were, and with them their symbols and everything compiled from code that uses them.
+/// Two that hash alike are told apart by the one written later taking the next free index.
+fn assign_keys(tree: &mut ItemTree) {
+    let impls: Vec<String> = tree.impls.iter()
+        .map(|imp| without_spans(&format!("{:?} for {:?}", imp.trait_ref, imp.target)))
+        .collect();
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut taken: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut keys = Vec::with_capacity(tree.defs.len());
+    for def in &tree.defs {
+        let kind = match def.kind {
+            DefKind::Fn(_) => "fn",
+            DefKind::Struct(_) => "struct",
+            DefKind::Enum(_) => "enum",
+            DefKind::Const(_) => "const",
+            DefKind::Static(_) => "static",
+            DefKind::Trait(_) => "trait",
+        };
+        let container = match (def.parent_impl, def.parent_trait) {
+            (Some(index), _) => format!("impl {}", impls.get(index as usize).map_or("", String::as_str)),
+            (None, Some(index)) => format!("trait {}", tree.defs.get(index as usize).map_or("", |d| d.name.as_str())),
+            (None, None) => String::new(),
+        };
+        let what = format!("{kind} {container} {}", def.name);
+        let count = seen.entry(what.clone()).or_insert(0);
+        let mut key = fnv32(&format!("{what} #{count}")) & MAX_DEF_INDEX;
+        *count += 1;
+        while !taken.insert(key) {
+            key = (key + 1) & MAX_DEF_INDEX;
+        }
+        keys.push(key);
+    }
+    tree.keys = keys;
+}
+
+fn fnv32(text: &str) -> u32 {
+    text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193))
+}
+
+/// `Debug` text of syntax with its spans taken out: every `(<digits>, <digits>)`.
+fn without_spans(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let first = digits(i + 1);
+            let comma = i + 1 + first;
+            if first > 0 && bytes[comma..].starts_with(b", ") {
+                let second = digits(comma + 2);
+                let close = comma + 2 + second;
+                if second > 0 && bytes.get(close) == Some(&b')') {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -781,7 +866,7 @@ pub fn def_asts(file: &ast::SourceFile) -> Vec<DefAst> {
 
 pub fn lower(file: &ast::SourceFile) -> ItemTree {
     let mut cx = Ctx {
-        tree: ItemTree { defs: Vec::new(), impls: Vec::new(), uses: Vec::new(), diagnostics: Vec::new() },
+        tree: ItemTree { defs: Vec::new(), impls: Vec::new(), uses: Vec::new(), diagnostics: Vec::new(), keys: Vec::new() },
     };
     for item in file.items() {
         if !cfg_enabled(item.syntax()) {
@@ -1093,6 +1178,7 @@ pub fn lower(file: &ast::SourceFile) -> ItemTree {
             );
         }
     }
+    assign_keys(&mut cx.tree);
     cx.tree
 }
 

@@ -357,7 +357,7 @@ impl<'a> Builder<'a> {
             .filter_map(|id| self.env.fn_sig(id))
             .filter(|sig| sig.is_pub && sig.test.is_none() && !scope.test_files.contains(&sig.id.file))
             .collect();
-        sigs.sort_by_key(|sig| sig.id);
+        sigs.sort_by_key(|sig| self.env.def_order(sig.id));
         sigs.into_iter().map(|sig| self.function(scope, sig, true)).collect()
     }
 

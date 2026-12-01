@@ -339,9 +339,16 @@ impl Env {
         let core = self.scopes.get(CORE).filter(|_| scope.path != CORE);
         let prelude = PRELUDE_TRAITS.iter().filter_map(|name| core?.types.get(*name).copied());
         let mut out: Vec<DefId> = own.chain(imported).chain(prelude).filter(declares).collect();
-        out.sort_unstable();
+        out.sort_unstable_by_key(|id| self.def_order(*id));
         out.dedup();
         out
+    }
+
+    /// Where a definition is written, which orders definitions as they are written: by
+    /// file, then by place in the file. (The index of a `DefId` says nothing about it.)
+    pub fn def_order(&self, id: DefId) -> (FileId, Span, u32) {
+        let span = self.file_scope(id.file).and_then(|s| s.def_info.get(&id)).map_or((0, 0), |d| d.name_span);
+        (id.file, span, id.index)
     }
 
     /// The traits whose methods a file can call with a dot, among those that declare a
@@ -439,9 +446,12 @@ impl Env {
         file: FileId,
     ) -> impl Iterator<Item = (&DefId, &DefInfo)> {
         read(|| Read::Definitions(file));
-        self.file_scope(file).into_iter().flat_map(move |scope| {
+        // in the order they are written
+        let mut defs: Vec<(&DefId, &DefInfo)> = self.file_scope(file).into_iter().flat_map(move |scope| {
             scope.def_info.range(DefId { file, index: 0 }..=DefId { file, index: u32::MAX })
-        })
+        }).collect();
+        defs.sort_by_key(|(_, info)| info.name_span);
+        defs.into_iter()
     }
 
     pub(crate) fn interface(&self, key: &Interface) -> Option<[u8; 32]> {

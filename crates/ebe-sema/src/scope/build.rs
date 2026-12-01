@@ -63,7 +63,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             diags.push((*file, d.clone()));
         }
         for (index, def) in tree.defs.iter().enumerate() {
-            let id = DefId { file: *file, index: index as u32 };
+            let id = DefId { file: *file, index: tree.def_index(index) };
             def_info.insert(id, DefInfo { name_span: def.name_span, doc: def.doc.clone() });
             if def.parent_impl.is_some() || def.parent_trait.is_some() {
                 continue;
@@ -284,7 +284,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         for (file, tree) in &input.files {
             for (index, def) in tree.defs.iter().enumerate() {
                 if matches!(def.kind, DefKind::Const(_)) {
-                    cx.define(DefId { file: *file, index: index as u32 });
+                    cx.define(DefId { file: *file, index: tree.def_index(index) });
                 }
             }
         }
@@ -309,7 +309,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             own_unsized: Some(&own_unsized),
         };
         for (index, def) in tree.defs.iter().enumerate() {
-            let id = DefId { file: *file, index: index as u32 };
+            let id = DefId { file: *file, index: tree.def_index(index) };
             let mut local = Vec::new();
             let cx = TyCx::new(&def.generics, None);
             let resolve_fields = |fields: &[crate::item_tree::FieldDecl],
@@ -437,7 +437,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     for (file, tree) in &input.files {
         for (index, def) in tree.defs.iter().enumerate() {
             let DefKind::Trait(decl) = &def.kind else { continue };
-            let id = DefId { file: *file, index: index as u32 };
+            let id = DefId { file: *file, index: tree.def_index(index) };
             if types.get(&def.name) != Some(&id) {
                 continue; // duplicate definition, already reported
             }
@@ -801,14 +801,14 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
 
         for (index, def) in tree.defs.iter().enumerate() {
-            let id = DefId { file: *file, index: index as u32 };
+            let id = DefId { file: *file, index: tree.def_index(index) };
             let mut local = Vec::new();
             if let DefKind::Fn(f) = &def.kind {
                 let target = def.parent_impl.and_then(|i| impl_targets[i as usize].clone());
                 if def.parent_impl.is_some() && target.is_none() {
                     continue; // broken impl, already reported
                 }
-                let trait_decl = def.parent_trait.map(|i| DefId { file: *file, index: i });
+                let trait_decl = def.parent_trait.map(|i| DefId { file: *file, index: tree.def_index(i as usize) });
                 if trait_decl.is_some_and(|t| !traits.contains_key(&t)) {
                     continue; // a second trait of the same name, already reported
                 }
@@ -1323,6 +1323,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         impls,
         impl_spans,
         def_info,
+        def_keys: input.files.iter().map(|(file, tree)| (*file, tree.keys.clone())).collect(),
         test_files: input.test_files.clone(),
         diagnostics: diags.into_iter().filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE).collect(),
         interface_hash: [0; 32],

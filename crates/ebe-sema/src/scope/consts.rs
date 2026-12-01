@@ -24,7 +24,7 @@ impl ConstCx<'_> {
             return Some(sig.value.clone());
         }
         let tree = self.input.files.iter().find(|(file, _)| *file == id.file)?.1;
-        let def = tree.defs.get(id.index as usize)?;
+        let def = tree.def(id.index)?;
         let DefKind::Const(decl) = &def.kind else { return None };
         if self.visiting.contains(&id) {
             return None;
@@ -177,7 +177,7 @@ impl AggCx<'_> {
             return None;
         }
         let tree = self.input.files.iter().find(|(file, _)| *file == id.file)?.1;
-        let def = tree.defs.get(id.index as usize)?;
+        let def = tree.def(id.index)?;
         let DefKind::Const(decl) = &def.kind else { return None };
         let ty = self.consts.get(&id)?.ty.clone();
         if let Err(why) = self.allowed(&ty, &mut Vec::new()) {

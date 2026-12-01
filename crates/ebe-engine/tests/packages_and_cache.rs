@@ -250,9 +250,10 @@ fn interface_edits_follow_uses_and_definition_ids() {
 
     let appended = format!("{declaration}pub fn corners() -> i32 {{ 4 }}\n");
     let resized = appended.replace("[i32; 1] { [4; 1]", "[i32; 2] { [8; 2]");
-    // Insert a definition before sides(), shifting the stored IDs in that file.
+    // Insert a definition before sides(): the others keep their IDs (an ID is made from what
+    // a definition is, not where it is), so nothing that uses them is compiled again.
     let shifted = format!("pub fn first() -> i32 {{ 0 }}\n{resized}");
-    for (source, work, expected) in [(&appended, 1, b"4\n"), (&resized, 2, b"8\n"), (&shifted, 2, b"8\n")] {
+    for (source, work, expected) in [(&appended, 1, b"4\n"), (&resized, 2, b"8\n"), (&shifted, 1, b"8\n")] {
         ws.write("src/shapes/shapes.ebe", source);
         engine.reset_counters();
         let result = engine.build();
