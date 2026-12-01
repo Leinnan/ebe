@@ -9,6 +9,7 @@
 // time. IROH_C_LOG=warn shows iroh's own log.
 
 use iroh::{Connection, Endpoint, Error};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::ticket::EndpointTicket;
 use core::io::Write;
 use core::process::ExitCode;
@@ -19,31 +20,29 @@ const ALPN: str = "iroh-example/echo/0";
 const USAGE: str = "usage: iroh-echo accept | iroh-echo connect <ticket> [text]";
 
 /// Sends back what comes on a pair of streams, then waits for the other side to close.
-fn echo(connection: Connection) -> Result<(), Error> {
-    let (mut send, mut recv) = connection.accept_bi()?;
-    let data = recv.read_to_end_limit(64 * 1024)?;
-    println("echoing {} bytes", data.len());
-    send.write_all(data.as_slice())?;
-    send.finish()?;
-    connection.closed()?;
-    Ok(())
+struct Echo {}
+
+impl ProtocolHandler for Echo {
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = connection.accept_bi()?;
+        let data = recv.read_to_end_limit(64 * 1024)?;
+        println("echoing {} bytes", data.len());
+        send.write_all(data.as_slice())?;
+        send.finish()?;
+        connection.closed()?;
+        Ok(())
+    }
 }
 
 fn accept() -> Result<(), Error> {
     let endpoint = Endpoint::builder().alpn(ALPN).bind()?;
     // with a home relay the ticket works from anywhere
     endpoint.online()?;
+    let router = Router::builder(endpoint.clone()).accept(ALPN, Echo {}).spawn()?;
     println("dial this endpoint with:\n\n    ebe run -- connect {}\n", EndpointTicket::new(endpoint.addr()));
-    while let Some(incoming) = endpoint.accept() {
-        match incoming.accept() {
-            Ok(connection) => {
-                if let Err(e) = echo(connection) {
-                    eprintln("iroh-echo: {}", e);
-                }
-            }
-            Err(e) => eprintln("iroh-echo: {}", e),
-        }
-    }
+    println("press Enter to stop");
+    let _ = core::io::read_line();
+    router.shutdown();
     Ok(())
 }
 

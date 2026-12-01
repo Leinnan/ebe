@@ -298,3 +298,152 @@ fn endpoints_talk_over_loopback() {
          "
     );
 }
+
+/// A router with three handlers on an endpoint bound with four ALPNs: each connection goes to
+/// the handler of its ALPN, a handler's error goes to standard error, a connection with no
+/// handler is closed, `shutdown` closes the endpoint and tells each handler once, and
+/// dropping a router shuts it down.
+const ROUTER: &str = r#"
+use iroh::{Connection, Endpoint, RelayMode};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use core::io::Write;
+use core::sync::{Arc, Atomic};
+
+const ECHO: str = "test/echo/0";
+const COUNT: str = "test/count/0";
+const FAIL: str = "test/fail/0";
+const UNROUTED: str = "test/unrouted/0";
+
+/// Sends back what comes on a pair of streams.
+struct Echo {
+    shutdowns: Arc<Atomic<u32>>,
+}
+
+impl ProtocolHandler for Echo {
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = connection.accept_bi()?;
+        let data = recv.read_to_end_limit(1000)?;
+        send.write_all(data.as_slice())?;
+        send.finish()?;
+        connection.closed()?;
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        self.shutdowns.fetch_add(1);
+    }
+}
+
+/// Answers each connection with how many it has served, on a one-way stream.
+struct Count {
+    served: Atomic<u32>,
+}
+
+impl ProtocolHandler for Count {
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let n = self.served.fetch_add(1) + 1;
+        let mut send = connection.open_uni()?;
+        send.write_all(format("{}", n).as_str().bytes())?;
+        send.finish()?;
+        connection.closed()?;
+        Ok(())
+    }
+}
+
+/// Fails, with a reason of its own.
+struct Fail {}
+
+impl ProtocolHandler for Fail {
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        connection.close();
+        Err(AcceptError::User(String::from("refusing on purpose")))
+    }
+}
+
+fn echo(client: &Endpoint, server: &Endpoint, text: str) -> String {
+    let conn = client.connect(server.addr(), ECHO).unwrap();
+    let (mut send, mut recv) = conn.open_bi().unwrap();
+    send.write_all(text.bytes()).unwrap();
+    send.finish().unwrap();
+    let back = String::from_utf8_lossy(recv.read_to_end_limit(1000).unwrap().as_slice());
+    conn.close();
+    back
+}
+
+fn count(client: &Endpoint, server: &Endpoint) -> String {
+    let conn = client.connect(server.addr(), COUNT).unwrap();
+    let mut recv = conn.accept_uni().unwrap();
+    let n = String::from_utf8_lossy(recv.read_to_end_limit(100).unwrap().as_slice());
+    conn.close();
+    n
+}
+
+fn main() {
+    let alpns = [ECHO, COUNT, FAIL, UNROUTED];
+    let server = Endpoint::empty_builder(RelayMode::Disabled).alpns(alpns.as_slice()).bind().unwrap();
+    let client = Endpoint::empty_builder(RelayMode::Disabled).bind().unwrap();
+
+    match Router::builder(server.clone()).accept("test/missing/0", Fail {}).spawn() {
+        Ok(_) => println("an ALPN the endpoint lacks is routed"),
+        Err(e) => println("{}", e),
+    }
+
+    let shutdowns = Arc::new(Atomic::new(0));
+    let router = Router::builder(server.clone())
+        .accept(ECHO, Echo { shutdowns: shutdowns.share() })
+        .accept(COUNT, Count { served: Atomic::new(0) })
+        .accept(FAIL, Fail {})
+        .spawn()
+        .unwrap();
+    println("echo: {}", echo(&client, &server, "routed"));
+    println("count: {} {}", count(&client, &server), count(&client, &server));
+    println("echo again: {}", echo(&client, &server, "still routed"));
+
+    let failing = client.connect(server.addr(), FAIL).unwrap();
+    println("failing handler closed it: {}", failing.closed().is_ok());
+    let unrouted = client.connect(server.addr(), UNROUTED).unwrap();
+    println("unrouted connection closed: {}", unrouted.closed().is_ok());
+
+    router.shutdown();
+    println("shut down: {} {} {}", router.is_shutdown(), router.endpoint().is_closed(), shutdowns.load());
+    router.shutdown();
+    println("shutting down twice: {}", shutdowns.load());
+    match router.endpoint().connect(client.addr(), ECHO) {
+        Ok(_) => println("the endpoint of a router that is shut down dials"),
+        Err(e) => println("after shutdown: {}", e.to_io().kind == core::io::ErrorKind::NotConnected),
+    }
+
+    // dropping a router shuts it down
+    let other = Endpoint::empty_builder(RelayMode::Disabled).alpn(ECHO).bind().unwrap();
+    let dropped = Arc::new(Atomic::new(0));
+    {
+        let _router = Router::builder(other.clone()).accept(ECHO, Echo { shutdowns: dropped.share() }).spawn().unwrap();
+        println("echo before the drop: {}", echo(&client, &other, "dropped soon"));
+    }
+    println("dropped: {} {}", other.is_closed(), dropped.load());
+}
+"#;
+
+#[test]
+#[ignore = "builds iroh with cargo"]
+fn a_router_hands_connections_to_their_handlers() {
+    let ws = Workspace::with_manifest(&manifest("routes"), &[("src/main.ebe", ROUTER)]);
+    let out = run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stderr, "iroh router: `test/fail/0`: refusing on purpose\n");
+    assert_eq!(
+        out.stdout,
+        "routing `test/missing/0`: the endpoint was not bound to accept this ALPN\n\
+         echo: routed\n\
+         count: 1 2\n\
+         echo again: still routed\n\
+         failing handler closed it: true\n\
+         unrouted connection closed: true\n\
+         shut down: true true 1\n\
+         shutting down twice: 1\n\
+         after shutdown: true\n\
+         echo before the drop: dropped soon\n\
+         dropped: true 1\n\
+         "
+    );
+}

@@ -56,7 +56,7 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
     let Some(triple) = host_triple() else {
         return Err(format!("package `{package}` builds a Rust library, which is not supported on this system"));
     };
-    let Some(program) = find_cargo() else {
+    let Some((program, from_home)) = find_cargo() else {
         return Err(format!(
             "package `{package}` builds a Rust library, but `cargo` was not found on the PATH or in ~/.cargo/bin; {hint}\n\
              (builds run in the workspace daemon, which keeps the PATH it was started with: run `ebe daemon stop` \
@@ -116,8 +116,17 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
         }
         command.args(["--", "--print", "native-static-libs"]);
         command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
-        // cargo finds `rustc` next to itself when it was found in ~/.cargo/bin
-        if let Some(bin) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
+        // What cargo tells the crates it builds, when ebe itself runs under cargo (its tests
+        // do): build scripts that read these say so, and cargo compares them with its own
+        // environment, so a value from outside builds those crates anew.
+        for (name, _) in std::env::vars_os() {
+            if is_crate_variable(&name.to_string_lossy()) {
+                command.env_remove(&name);
+            }
+        }
+        // cargo found outside the `PATH` (in ~/.cargo/bin) finds `rustc` next to itself. The
+        // `PATH` is left alone otherwise: build scripts that watch it would run again.
+        if from_home && let Some(bin) = program.parent() {
             let mut path = vec![bin.to_path_buf()];
             if let Some(existing) = std::env::var_os("PATH") {
                 path.extend(std::env::split_paths(&existing));
@@ -215,6 +224,15 @@ fn built_stamp(path: &Path) -> Option<String> {
     Some(format!("{} {}", meta.len(), modified.as_nanos()))
 }
 
+/// Whether cargo sets `name` for the crates and build scripts it runs (`CARGO_PKG_NAME`,
+/// `OUT_DIR`, ...), rather than reading it as configuration.
+fn is_crate_variable(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_CFG_", "CARGO_BIN_EXE_", "DEP_"];
+    const NAMES: [&str; 7] =
+        ["CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_PRIMARY_PACKAGE", "CARGO_TARGET_TMPDIR", "CARGO_RUSTC_CURRENT_DIR", "OUT_DIR", "CARGO_MAKEFLAGS"];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
+}
+
 /// The file cargo makes for a static library.
 fn archive_name(lib: &str) -> String {
     if cfg!(windows) { format!("{lib}.lib") } else { format!("lib{lib}.a") }
@@ -234,21 +252,22 @@ fn host_triple() -> Option<&'static str> {
     })
 }
 
-/// `$CARGO`, or `cargo` on the `PATH`, or the one rustup installs in `~/.cargo/bin`.
-fn find_cargo() -> Option<PathBuf> {
+/// `$CARGO`, or `cargo` on the `PATH`, or the one rustup installs in `~/.cargo/bin`; and
+/// whether it was the last, which is not on the `PATH`.
+fn find_cargo() -> Option<(PathBuf, bool)> {
     if let Some(cargo) = std::env::var_os("CARGO").filter(|c| !c.is_empty()) {
-        return Some(PathBuf::from(cargo));
+        return Some((PathBuf::from(cargo), false));
     }
     let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
     if let Some(path) = std::env::var_os("PATH")
         && let Some(found) = std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
     {
-        return Some(found);
+        return Some((found, false));
     }
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")))?;
-    Some(home.join("bin").join(name)).filter(|file| file.is_file())
+    Some((home.join("bin").join(name), true)).filter(|(file, _)| file.is_file())
 }
 
 /// What `rustc -vV` says, for the fingerprint: a new toolchain builds the archive anew. It is
@@ -333,6 +352,16 @@ mod tests {
         let windows = parse_link_needs(" kernel32.lib advapi32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /defaultlib:msvcrt");
         assert_eq!(windows.libs, ["kernel32", "advapi32", "ntdll", "userenv", "ws2_32", "dbghelp"]);
         assert!(windows.flags.is_empty());
+    }
+
+    #[test]
+    fn what_cargo_tells_a_crate_is_not_passed_on() {
+        for name in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR", "CARGO_CFG_TARGET_OS", "CARGO_CRATE_NAME"] {
+            assert!(is_crate_variable(name), "{name}");
+        }
+        for name in ["CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_PROFILE_RELEASE_LTO", "CARGO_NET_OFFLINE", "PATH", "RUSTFLAGS"] {
+            assert!(!is_crate_variable(name), "{name}");
+        }
     }
 
     #[test]

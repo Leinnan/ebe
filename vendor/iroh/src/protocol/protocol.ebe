@@ -1,0 +1,203 @@
+//! Serving protocols: a [Router] accepts the connections of an endpoint and hands each to the
+//! [ProtocolHandler] of its ALPN, on a thread of its own.
+//!
+//!     struct Echo {}
+//!
+//!     impl ProtocolHandler for Echo {
+//!         fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+//!             let (mut send, mut recv) = connection.accept_bi()?;
+//!             let data = recv.read_to_end_limit(64 * 1024)?;
+//!             send.write_all(data.as_slice())?;
+//!             send.finish()?;
+//!             connection.closed()?;
+//!             Ok(())
+//!         }
+//!     }
+//!
+//!     let endpoint = Endpoint::builder().alpn(ECHO).bind()?;
+//!     let router = Router::builder(endpoint).accept(ECHO, Echo {}).spawn()?;
+//!     // ...
+//!     router.shutdown();
+//!
+//! As in iroh's Rust crate, with two differences the C library makes: a handler is a plain
+//! function that waits, not an `async` one; and the endpoint has to be bound with the ALPNs the
+//! router serves (`Endpoint::builder().alpn(..)`), since they cannot be added afterwards.
+
+use core::io;
+use core::sync::{Arc, Atomic, Condvar, Mutex};
+use core::thread;
+use core::thread::JoinHandle;
+use iroh;
+use iroh::{Connection, Endpoint, Error};
+
+/// Serves one protocol: what a [Router] runs for each connection of its ALPN.
+pub trait ProtocolHandler: Send + Sync {
+    /// Serve a connection, until it is done. Runs on a thread of its own, so it may wait for
+    /// as long as it needs. An error is written to standard error with the ALPN.
+    fn accept(&self, connection: Connection) -> Result<(), AcceptError>;
+
+    /// The router is shutting down: stop serving. Called once, after the router has stopped
+    /// accepting connections and before it waits for the handlers still running.
+    fn shutdown(&self) {}
+}
+
+/// Why a [ProtocolHandler] could not serve a connection. `?` turns an `iroh::Error` and an
+/// `io::Error` into one.
+pub enum AcceptError {
+    /// iroh failed: the connection or a stream broke, a read timed out.
+    Iroh(Error),
+    /// Reading or writing a stream through `core::io` failed.
+    Io(io::Error),
+    /// The handler's own reason: the other side broke the protocol, say.
+    User(String),
+}
+
+impl Fmt for AcceptError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            AcceptError::Iroh(e) => fmt_into(e, out),
+            AcceptError::Io(e) => fmt_into(e, out),
+            AcceptError::User(reason) => out.push_str(reason.as_str()),
+        }
+    }
+}
+
+/// The ALPN a handler serves, with the handler.
+struct Route {
+    alpn: String,
+    handler: Arc<dyn ProtocolHandler>,
+}
+
+/// Sets up a [Router]: which handler serves which ALPN. Made by [Router::builder].
+pub struct RouterBuilder {
+    endpoint: Endpoint,
+    routes: Vec<Route>,
+}
+
+impl RouterBuilder {
+    /// Serve the connections for `alpn` with `handler`, in place of a handler given for it
+    /// before.
+    pub fn accept<H: ProtocolHandler>(mut self, alpn: str, handler: H) -> RouterBuilder {
+        self.routes.retain(|route| route.alpn.as_str() != alpn);
+        let handler: Arc<dyn ProtocolHandler> = Arc::new(handler);
+        self.routes.push(Route { alpn: String::from(alpn), handler });
+        self
+    }
+
+    /// Start accepting connections, on a thread of the router's. An error when the endpoint
+    /// was not bound with one of the ALPNs, since it would never get its connections.
+    pub fn spawn(self) -> Result<Router, Error> {
+        let RouterBuilder { endpoint, routes } = self;
+        for route in routes.iter() {
+            if !endpoint.alpns().iter().any(|alpn| alpn.as_str() == route.alpn.as_str()) {
+                return Err(Error::Alpn(format("routing `{}`", route.alpn)));
+            }
+        }
+        let shared = Arc::new(Shared { routes, running: Mutex::new(0), idle: Condvar::new(), stopped: Atomic::new(false) });
+        let accepting = thread::spawn_with((endpoint.clone(), shared.share()), |pair| {
+                let (endpoint, shared) = pair;
+                accept_loop(endpoint, shared)
+            });
+        Ok(Router { endpoint, shared, accepting: Mutex::new(Some(accepting)) })
+    }
+}
+
+/// What the router's threads share.
+struct Shared {
+    routes: Vec<Route>,
+    /// How many handlers are running.
+    running: Mutex<u64>,
+    /// Told when `running` comes to 0.
+    idle: Condvar,
+    stopped: Atomic<bool>,
+}
+
+impl Shared {
+    fn handler_done(&self) {
+        let mut running = self.running.lock();
+        *running -= 1;
+        if *running == 0 {
+            self.idle.notify_all();
+        }
+    }
+}
+
+/// Accepts the connections of an endpoint and runs the [ProtocolHandler] of each one's ALPN
+/// on a thread of its own; connections for an ALPN it has no handler for are closed. Stop it
+/// with [Router::shutdown], which dropping it does too.
+pub struct Router {
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+    accepting: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Router {
+    /// A builder for a router that serves the connections of `endpoint`.
+    pub fn builder(endpoint: Endpoint) -> RouterBuilder {
+        RouterBuilder { endpoint, routes: Vec::new() }
+    }
+
+    /// The endpoint the router serves.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Whether [Router::shutdown] has been called.
+    pub fn is_shutdown(&self) -> bool {
+        self.shared.stopped.load()
+    }
+
+    /// Stop: close the endpoint (`Endpoint::close`) so that it accepts and dials no more, tell
+    /// each handler to stop ([ProtocolHandler::shutdown]), and wait for the handlers that are
+    /// still serving a connection to return. Calls after the first do nothing.
+    ///
+    /// Unlike the Rust crate's router, this one cannot cut a running handler short: one that
+    /// waits on a connection the other side keeps open keeps `shutdown` waiting. Make
+    /// handlers that serve long connections watch for their `shutdown`.
+    pub fn shutdown(&self) {
+        if self.shared.stopped.swap(true) {
+            return;
+        }
+        self.endpoint.close();
+        let accepting = self.accepting.lock().take();
+        if let Some(accepting) = accepting {
+            accepting.join();
+        }
+        for route in self.shared.routes.iter() {
+            route.handler.shutdown();
+        }
+        let mut running = self.shared.running.lock();
+        while *running > 0 {
+            self.shared.idle.wait(&mut running);
+        }
+    }
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Accept connections until the endpoint closes, each served by its handler on a thread.
+fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
+    while let Some(incoming) = endpoint.accept() {
+        let Ok(connection) = incoming.accept() else { continue };
+        let wanted = connection.alpn().to_vec();
+        let Some(route) = shared.routes.iter().find(|route| route.alpn.as_str().bytes() == wanted.as_slice()) else {
+            connection.close();
+            continue;
+        };
+        let handler = route.handler.share();
+        let alpn = route.alpn.clone();
+        *shared.running.lock() += 1;
+        thread::spawn_with((handler, connection, alpn, shared.share()), |job| {
+                let (handler, connection, alpn, shared) = job;
+                if let Err(e) = handler.accept(connection) {
+                    eprintln("iroh router: `{}`: {}", alpn, e);
+                }
+                shared.handler_done();
+            })
+            .detach();
+    }
+}
