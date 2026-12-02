@@ -100,8 +100,9 @@ fn prune(dir: &Path, keep: &BTreeSet<PathBuf>) -> Result<bool, String> {
     for entry in std::fs::read_dir(dir).map_err(|e| failed(dir, e))? {
         let entry = entry.map_err(|e| failed(dir, e))?;
         let path = entry.path();
+        let kind = entry.file_type().map_err(|e| failed(&path, e))?;
         // a link is removed as a link, never followed
-        if entry.file_type().map_err(|e| failed(&path, e))?.is_dir() {
+        if kind.is_dir() {
             if prune(&path, keep)? {
                 std::fs::remove_dir(&path).map_err(|e| failed(&path, e))?;
             } else {
@@ -110,6 +111,11 @@ fn prune(dir: &Path, keep: &BTreeSet<PathBuf>) -> Result<bool, String> {
         } else if keep.contains(&path) {
             empty = false;
         } else {
+            #[cfg(windows)]
+            if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+                std::fs::remove_dir(&path).map_err(|e| failed(&path, e))?;
+                continue;
+            }
             std::fs::remove_file(&path).map_err(|e| failed(&path, e))?;
         }
     }

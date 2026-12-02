@@ -713,7 +713,7 @@ fn the_websites_fixture_is_up_to_date() {
         for page in pages.iter() {
             let path = dir.join(sub).join(&page.path);
             let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
-            assert!(on_disk == page.contents, "{} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-doc the_websites_fixture`", path.display());
+            assert!(on_disk.replace("\r\n", "\n") == page.contents, "{} is out of date: run `UPDATE_EXPECT=1 cargo test -p ebe-doc the_websites_fixture`", path.display());
         }
     }
 }
