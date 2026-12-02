@@ -244,7 +244,7 @@ impl<'cx> Debug<'cx> {
             }
             Ty::Adt(adt, targs) => {
                 let def = env.adt(*adt)?.clone();
-                let offsets = layouts.adt(ty).offsets;
+                let offsets = layouts.adt(ty).offsets.clone();
                 let field_members = |this: &mut Self, layouts: &mut Layouts, fields: &[ebe_sema::scope::FieldDef], offsets: &[u64]| {
                     let mut members = Vec::new();
                     for (i, field) in fields.iter().enumerate() {

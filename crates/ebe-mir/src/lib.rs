@@ -23,3 +23,15 @@ pub fn lower(body: &hir::Body, env: &Env, source: &Source) -> (Body, Vec<Diagnos
     diags.extend(analysis::analyze(&mut mir));
     (mir, diags)
 }
+
+/// Lower a type-checked function body reusing pre-fetched `LangItems` across bodies in one file.
+pub fn lower_with_lang(
+    body: &hir::Body,
+    env: &Env,
+    source: &Source,
+    lang: Option<&LangItems>,
+) -> (Body, Vec<Diagnostic>) {
+    let (mut mir, mut diags) = build::lower_body_with_lang(body, env, source, lang);
+    diags.extend(analysis::analyze(&mut mir));
+    (mir, diags)
+}

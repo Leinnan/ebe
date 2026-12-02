@@ -1156,26 +1156,54 @@ pub fn lower(file: &ast::SourceFile) -> ItemTree {
             }
         }
     }
-    // An import is used when its name appears anywhere outside the `use` items.
-    let mentioned: std::collections::HashSet<String> = file
-        .syntax()
-        .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == ebe_syntax::SyntaxKind::IDENT)
-        .filter(|t| !t.parent_ancestors().any(|n| n.kind() == ebe_syntax::SyntaxKind::USE))
-        .map(|t| t.text().to_string())
-        .collect();
-    for import in &cx.tree.uses {
-        let name = import.alias.as_ref().or(import.path.last());
-        if let Some(name) = name
-            && !mentioned.contains(name)
-        {
-            let data = crate::ty::DiagData { name: Some(name.clone()), span: Some(import.span), items: Vec::new() };
-            cx.tree.diagnostics.push(
-                Diagnostic::warning(import.span, format!("unused import `{name}`"))
-                    .with_code(crate::ty::Code::UnusedImport)
-                    .with_data(data),
-            );
+    // An import is used when its name appears anywhere outside the `use` items. Walk the
+    // lossless `GreenNode` directly (skipping `USE` subtrees) with early exit once every
+    // imported name has been seen, avoiding red-tree allocation and `String` cloning for
+    // every identifier in function bodies.
+    if !cx.tree.uses.is_empty() {
+        let mut missing: std::collections::HashSet<&str> = cx
+            .tree
+            .uses
+            .iter()
+            .filter_map(|import| import.alias.as_deref().or_else(|| import.path.last().map(String::as_str)))
+            .collect();
+        if !missing.is_empty() {
+            fn scan_green(node: &ebe_syntax::GreenNodeData, missing: &mut std::collections::HashSet<&str>) {
+                use ebe_syntax::{SyntaxKind, NodeOrToken};
+                for child in node.children() {
+                    if missing.is_empty() {
+                        return;
+                    }
+                    match child {
+                        NodeOrToken::Node(sub) => {
+                            if sub.kind() != SyntaxKind::USE.into() {
+                                scan_green(sub, missing);
+                            }
+                        }
+                        NodeOrToken::Token(tok) => {
+                            if tok.kind() == SyntaxKind::IDENT.into() {
+                                missing.remove(tok.text());
+                            }
+                        }
+                    }
+                }
+            }
+            scan_green(&file.syntax().green(), &mut missing);
+        }
+        if !missing.is_empty() {
+            for import in &cx.tree.uses {
+                let name = import.alias.as_ref().or(import.path.last());
+                if let Some(name) = name
+                    && missing.contains(name.as_str())
+                {
+                    let data = crate::ty::DiagData { name: Some(name.clone()), span: Some(import.span), items: Vec::new() };
+                    cx.tree.diagnostics.push(
+                        Diagnostic::warning(import.span, format!("unused import `{name}`"))
+                            .with_code(crate::ty::Code::UnusedImport)
+                            .with_data(data),
+                    );
+                }
+            }
         }
     }
     assign_keys(&mut cx.tree);

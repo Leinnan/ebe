@@ -40,12 +40,17 @@ pub(crate) enum Read {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum Interface {
     File(FileId),
+    FileMeta(FileId),
+    FileTraits(FileId),
     Package(String),
+    PackageList,
+    GlobalImpls,
 }
 
 impl Read {
-    /// These results are covered by an interface hash. Imports and declaration spans
-    /// carry file metadata, so they always need a separate check on a changed snapshot.
+    /// These results are covered by a coarse fingerprint so unchanged snapshots validate
+    /// in O(1). When that fingerprint changes, `Group::matches` falls back to evaluating
+    /// the individual reads.
     fn interface(&self) -> Option<Interface> {
         match self {
             Self::Type(pkg, _)
@@ -61,14 +66,13 @@ impl Read {
             Self::Impl(id) => Some(Interface::File(id.file)),
             Self::FileImpls(file) => Some(Interface::File(*file)),
             Self::PrimitiveMethod(..) => Some(Interface::Package(crate::scope::CORE.to_string())),
-            Self::FilePackage(_)
-            | Self::Definitions(_)
-            | Self::Import(..)
-            | Self::PackageExists(_)
-            | Self::Scope(_)
-            | Self::Scopes
-            | Self::Impls(..)
-            | Self::MethodTraits(..) => None,
+            Self::FilePackage(file)
+            | Self::Definitions(file)
+            | Self::Import(file, _) => Some(Interface::FileMeta(*file)),
+            Self::PackageExists(_) => Some(Interface::PackageList),
+            Self::Impls(..) => Some(Interface::GlobalImpls),
+            Self::MethodTraits(file, _) => Some(Interface::FileTraits(*file)),
+            Self::Scope(_) | Self::Scopes => None,
         }
     }
 }

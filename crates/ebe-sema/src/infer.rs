@@ -11,9 +11,17 @@ pub enum VarKind {
     Float,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot {
+    vars_len: usize,
+    undo_len: usize,
+}
+
 #[derive(Default)]
 pub struct InferTable {
     vars: Vec<(VarKind, Option<Ty>)>,
+    undo: Vec<(u32, Option<Ty>)>,
+    snapshot_depth: u32,
 }
 
 impl InferTable {
@@ -22,39 +30,83 @@ impl InferTable {
         Ty::Infer(self.vars.len() as u32 - 1)
     }
 
-    /// The state of every variable, to go back to after a unification that was only a try.
-    pub fn snapshot(&self) -> Vec<(VarKind, Option<Ty>)> {
-        self.vars.clone()
+    /// Save the current state so a speculative unification can be undone without cloning the
+    /// entire variable table.
+    pub fn snapshot(&mut self) -> Snapshot {
+        self.snapshot_depth += 1;
+        Snapshot { vars_len: self.vars.len(), undo_len: self.undo.len() }
     }
 
     /// Forget everything bound and every variable made since `snapshot`.
-    pub fn restore(&mut self, snapshot: Vec<(VarKind, Option<Ty>)>) {
-        self.vars = snapshot;
+    pub fn restore(&mut self, snapshot: Snapshot) {
+        while self.undo.len() > snapshot.undo_len {
+            let (var, prev) = self.undo.pop().unwrap();
+            self.vars[var as usize].1 = prev;
+        }
+        self.vars.truncate(snapshot.vars_len);
+        self.snapshot_depth -= 1;
     }
 
-    /// Follow bound variables at the top level only.
-    pub fn shallow(&self, ty: &Ty) -> Ty {
+    fn set_binding(&mut self, var: u32, val: Ty) {
+        let prev = self.vars[var as usize].1.replace(val);
+        if self.snapshot_depth > 0 {
+            self.undo.push((var, prev));
+        }
+    }
+
+    /// Follow bound variables at the top level without cloning.
+    pub fn shallow_ref<'a>(&'a self, ty: &'a Ty) -> &'a Ty {
         let mut cur = ty;
         loop {
             match cur {
                 Ty::Infer(v) => match &self.vars[*v as usize].1 {
                     Some(bound) => cur = bound,
-                    None => return cur.clone(),
+                    None => return cur,
                 },
-                _ => return cur.clone(),
+                _ => return cur,
             }
         }
     }
 
+    /// Follow bound variables at the top level only.
+    pub fn shallow(&self, ty: &Ty) -> Ty {
+        self.shallow_ref(ty).clone()
+    }
+
     /// Fully substitute bound variables.
     pub fn resolve(&self, ty: &Ty) -> Ty {
-        self.shallow(ty).map_parts(&mut |t| self.resolve(t))
+        let head = self.shallow_ref(ty);
+        if !head.has_infer() {
+            return head.clone();
+        }
+        head.map_parts(&mut |t| self.resolve(t))
+    }
+
+    /// Fully substitute bound variables, turning any remaining unbound variable into `()`.
+    pub fn resolve_or_unit(&self, ty: &Ty) -> Ty {
+        let head = self.shallow_ref(ty);
+        match head {
+            Ty::Infer(_) => Ty::Unit,
+            other if !other.has_infer() => other.clone(),
+            other => other.map_parts(&mut |t| self.resolve_or_unit(t)),
+        }
     }
 
     fn occurs(&self, var: u32, ty: &Ty) -> bool {
-        let mut found = false;
-        self.resolve(ty).walk(&mut |t| found |= *t == Ty::Infer(var));
-        found
+        match self.shallow_ref(ty) {
+            Ty::Infer(v) => *v == var,
+            Ty::Adt(_, targs) => targs.iter().any(|t| self.occurs(var, t)),
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => self.occurs(var, t),
+            Ty::FnPtr(ps, r) => ps.iter().any(|t| self.occurs(var, t)) || self.occurs(var, r),
+            Ty::Proj(p) => {
+                self.occurs(var, &p.self_ty) || p.trait_ref.args.iter().any(|t| self.occurs(var, t))
+            }
+            Ty::Dyn(d) => {
+                d.trait_ref.args.iter().any(|t| self.occurs(var, t))
+                    || d.assoc.iter().any(|t| self.occurs(var, t))
+            }
+            _ => false,
+        }
     }
 
     fn bind(&mut self, var: u32, ty: Ty) -> bool {
@@ -71,14 +123,29 @@ impl InferTable {
         if !ok || self.occurs(var, &ty) {
             return false;
         }
-        self.vars[var as usize].1 = Some(ty);
+        self.set_binding(var, ty);
         true
     }
 
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
-        let a = self.shallow(a);
-        let b = self.shallow(b);
-        match (&a, &b) {
+        // Avoid cloning `a` and `b` when neither is a bound inference variable.
+        let a_owned;
+        let a = match a {
+            Ty::Infer(_) => {
+                a_owned = self.shallow(a);
+                &a_owned
+            }
+            _ => a,
+        };
+        let b_owned;
+        let b = match b {
+            Ty::Infer(_) => {
+                b_owned = self.shallow(b);
+                &b_owned
+            }
+            _ => b,
+        };
+        match (a, b) {
             (Ty::Infer(x), Ty::Infer(y)) => {
                 if x == y {
                     return true;
@@ -129,13 +196,13 @@ impl InferTable {
     /// Settle the type of a literal that is still open on its default, `i32` or `f64`.
     /// Returns what `ty` is afterwards.
     pub fn default_literal(&mut self, ty: &Ty) -> Ty {
-        if let Ty::Infer(v) = self.shallow(ty) {
+        if let Ty::Infer(v) = *self.shallow_ref(ty) {
             let default = match self.vars[v as usize].0 {
                 VarKind::Int => Ty::Int(IntTy::I32),
                 VarKind::Float => Ty::Float(FloatTy::F64),
                 VarKind::General => return Ty::Infer(v),
             };
-            self.vars[v as usize].1 = Some(default.clone());
+            self.set_binding(v, default.clone());
             return default;
         }
         self.shallow(ty)
@@ -145,7 +212,7 @@ impl InferTable {
     /// the type it would default to (`i32`, `f64`) rather than as an unknown.
     pub fn for_display(&self, ty: &Ty) -> Ty {
         fn go(table: &InferTable, ty: &Ty) -> Ty {
-            match ty {
+            match table.shallow_ref(ty) {
                 Ty::Infer(v) => match table.vars[*v as usize].0 {
                     VarKind::Int => Ty::Int(IntTy::I32),
                     VarKind::Float => Ty::Float(FloatTy::F64),
@@ -154,7 +221,7 @@ impl InferTable {
                 other => other.map_parts(&mut |t| go(table, t)),
             }
         }
-        go(self, &self.resolve(ty))
+        go(self, ty)
     }
 
     /// Give every unbound literal variable its default type.
@@ -162,8 +229,8 @@ impl InferTable {
         for i in 0..self.vars.len() {
             if self.vars[i].1.is_none() {
                 match self.vars[i].0 {
-                    VarKind::Int => self.vars[i].1 = Some(Ty::Int(IntTy::I32)),
-                    VarKind::Float => self.vars[i].1 = Some(Ty::Float(FloatTy::F64)),
+                    VarKind::Int => self.set_binding(i as u32, Ty::Int(IntTy::I32)),
+                    VarKind::Float => self.set_binding(i as u32, Ty::Float(FloatTy::F64)),
                     VarKind::General => {}
                 }
             }

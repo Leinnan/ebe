@@ -260,7 +260,9 @@ impl<'a> Checker<'a> {
                 for marker in markers {
                     let Some(trait_ref) = env.marker_ref(*marker) else { continue };
                     let bound = Bound { ty: ty.clone(), trait_ref, assoc_eq: Vec::new() };
-                    let origin = format!(", which a `{word}` closure asks of `{name}`, a variable it captures");
+                    let origin = BoundOrigin::Text(format!(
+                        ", which a `{word}` closure asks of `{name}`, a variable it captures"
+                    ));
                     self.obligations.push(Obligation::Bound { bound, span, origin });
                 }
             }
@@ -320,7 +322,7 @@ impl<'a> Checker<'a> {
             trait_ref: d.trait_ref.clone(),
             assoc_eq: d.assoc.iter().cloned().enumerate().map(|(i, t)| (i as u32, t)).collect(),
         };
-        let origin = format!(", which it has to for a `{shown}`");
+        let origin = BoundOrigin::Text(format!(", which it has to for a `{shown}`"));
         self.obligations.push(Obligation::Bound { bound, span: self.espan(id), origin });
         // the pointer as it was moves aside; this expression is now the wider one
         let span = self.espan(id);
@@ -538,7 +540,7 @@ impl<'a> Checker<'a> {
                         self.obligations.push(Obligation::Bound {
                             bound,
                             span: self.espan(id),
-                            origin: String::new(),
+                            origin: BoundOrigin::Empty,
                         });
                     }
                     cur = holder;
@@ -592,28 +594,41 @@ impl<'a> Checker<'a> {
     /// Whether a value of type `ty` stands for another value it gives access to: whether
     /// the type implements `Deref`. Nothing is settled by asking.
     pub(super) fn derefs(&mut self, ty: &Ty) -> bool {
+        if !matches!(ty, Ty::Adt(..) | Ty::Param(_) | Ty::Proj(_)) {
+            return false;
+        }
+        let cacheable = !ty.has_infer();
+        if cacheable && let Some(&cached) = self.derefs_cache.get(ty) {
+            return cached;
+        }
         let env = self.env;
         let Some(deref) = self.resolver.core_type("Deref") else { return false };
-        match ty {
+        let result = match ty {
             Ty::Adt(..) => {
                 let Some(head) = crate::scope::head_key(ty) else { return false };
                 let viewer = env.owner_of(self.file);
+                let mut found = false;
                 for imp in env.impls_for(deref, &head, viewer) {
                     let snapshot = self.infer.snapshot();
                     let vars: Vec<Ty> = imp.generics.iter().map(|_| self.fresh()).collect();
                     let fits = self.infer.unify(&imp.self_ty.subst(&vars), ty);
                     self.infer.restore(snapshot);
                     if fits {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
-                false
+                found
             }
             Ty::Param(_) | Ty::Proj(_) => {
                 self.assumed.iter().any(|b| b.ty == *ty && b.trait_ref.trait_id == deref)
             }
             _ => false,
+        };
+        if cacheable {
+            self.derefs_cache.insert(ty.clone(), result);
         }
+        result
     }
 
     /// What a value of a type that implements `Deref` gives access to, as a place: `*b`

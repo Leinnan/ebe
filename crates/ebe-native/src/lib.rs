@@ -274,17 +274,44 @@ fn pkg_config_search(dir: &Path, cfg: &Native) -> Option<std::ffi::OsString> {
 }
 
 /// Ask `pkg-config` for the compiler (`--cflags`) or linker (`--libs`) arguments of the
-/// system libraries a package needs.
+/// system libraries a package needs. Cached in memory per daemon process, keyed by the
+/// `pkg-config` executable's stamp and the stamps of any matching `.pc` files in the search path.
 fn pkg_config(package: &str, dir: &Path, cfg: &Native, what: &str) -> Result<Vec<String>, String> {
     let modules = &cfg.pkg_config;
     if let Some(bad) = modules.iter().find(|m| m.is_empty() || m.starts_with('-')) {
         return Err(format!("`{bad}` in `pkg_config` of package `{package}` is not a library name"));
     }
     let program = pkg_config_program();
+    let search = pkg_config_search(dir, cfg);
+    let effective_search = search.clone().or_else(|| std::env::var_os("PKG_CONFIG_PATH"));
+    let prog_stamp = resolve_compiler(&program).and_then(|p| file_stamp(&p).ok());
+    let mut pc_stamps: Vec<(PathBuf, FileStamp)> = Vec::new();
+    if let Some(ref paths) = effective_search {
+        for d in std::env::split_paths(paths) {
+            for m in modules {
+                let pc = d.join(format!("{m}.pc"));
+                if let Ok(s) = file_stamp(&pc) {
+                    pc_stamps.push((pc, s));
+                }
+            }
+        }
+    }
+    type Key = (String, Option<std::ffi::OsString>, String, Vec<String>);
+    type Entry = (FileStamp, Vec<(PathBuf, FileStamp)>, Vec<String>);
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<Key, Entry>>> = std::sync::OnceLock::new();
+    let key: Key = (program.clone(), effective_search, what.to_string(), modules.clone());
+    if let Some(stamp) = prog_stamp
+        && let Some((cached_prog, cached_pcs, words)) =
+            CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && *cached_prog == stamp
+        && *cached_pcs == pc_stamps
+    {
+        return Ok(words.clone());
+    }
     let wanted = modules.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
     let mut command = Command::new(&program);
     command.arg(what).args(modules);
-    if let Some(search) = pkg_config_search(dir, cfg) {
+    if let Some(search) = search {
         command.env("PKG_CONFIG_PATH", search);
     }
     let out = command.output().map_err(|e| {
@@ -304,7 +331,15 @@ fn pkg_config(package: &str, dir: &Path, cfg: &Native, what: &str) -> Result<Vec
             String::from_utf8_lossy(&out.stderr).trim_end()
         ));
     }
-    Ok(shell_words(&String::from_utf8_lossy(&out.stdout)))
+    let words = shell_words(&String::from_utf8_lossy(&out.stdout));
+    if let Some(stamp) = prog_stamp {
+        CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (stamp, pc_stamps, words.clone()));
+    }
+    Ok(words)
 }
 
 /// Split the output of `pkg-config` into arguments: words are separated by blanks, and a
@@ -394,8 +429,7 @@ pub fn ensure_all(root: &Path, inputs: Vec<NativePackage>, env: &NativeEnv) -> R
         .collect()
 }
 
-fn stamp(fp: &mut Fingerprint, path: &Path) -> std::io::Result<()> {
-    let stamp = file_stamp(path)?;
+fn feed_stamp(fp: &mut Fingerprint, path: &Path, stamp: &FileStamp) {
     fp.bytes(path.as_os_str().as_encoded_bytes())
         .bytes(&stamp.device.to_le_bytes())
         .bytes(&stamp.inode.to_le_bytes())
@@ -404,6 +438,11 @@ fn stamp(fp: &mut Fingerprint, path: &Path) -> std::io::Result<()> {
         .bytes(&stamp.modified.1.to_le_bytes())
         .bytes(&stamp.changed.0.to_le_bytes())
         .bytes(&stamp.changed.1.to_le_bytes());
+}
+
+fn stamp(fp: &mut Fingerprint, path: &Path) -> std::io::Result<()> {
+    let s = file_stamp(path)?;
+    feed_stamp(fp, path, &s);
     Ok(())
 }
 
@@ -437,6 +476,14 @@ fn archive_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 fn archive_fingerprint(base: &Hash, headers: &[PathBuf]) -> Result<Hash, String> {
+    archive_fingerprint_with(base, headers, None)
+}
+
+fn archive_fingerprint_with(
+    base: &Hash,
+    headers: &[PathBuf],
+    known: Option<&HashMap<PathBuf, FileStamp>>,
+) -> Result<Hash, String> {
     let mut fp = Fingerprint::new("native dependencies");
     fp.hash(base);
     // The headers of a platform SDK (a thousand for a program on Cocoa) change only when the
@@ -445,7 +492,14 @@ fn archive_fingerprint(base: &Hash, headers: &[PathBuf]) -> Result<Hash, String>
     for path in headers {
         match sdk_of(path) {
             Some(sdk) => sdks.entry(sdk).or_default().push(path),
-            None => stamp(&mut fp, path).map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?,
+            None => {
+                if let Some(s) = known.and_then(|map| map.get(path)) {
+                    feed_stamp(&mut fp, path, s);
+                } else {
+                    stamp(&mut fp, path)
+                        .map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+                }
+            }
         }
     }
     for (sdk, paths) in sdks {
@@ -454,7 +508,12 @@ fn archive_fingerprint(base: &Hash, headers: &[PathBuf]) -> Result<Hash, String>
             continue;
         }
         for path in paths {
-            stamp(&mut fp, path).map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+            if let Some(s) = known.and_then(|map| map.get(path)) {
+                feed_stamp(&mut fp, path, s);
+            } else {
+                stamp(&mut fp, path)
+                    .map_err(|error| format!("cannot stat native input {}: {error}", path.display()))?;
+            }
         }
     }
     Ok(fp.finish())
@@ -531,27 +590,60 @@ fn depfile_path(bytes: Vec<u8>) -> PathBuf {
 
 fn is_native_input(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "c" | "cc" | "cpp" | "cxx" | "m" | "mm" | "h" | "hh" | "hpp" | "hxx" | "inl" | "inc" | "def" | "s" | "tcc"
-    )
+    const EXTS: [&str; 15] = [
+        "c", "cc", "cpp", "cxx", "m", "mm", "h", "hh", "hpp", "hxx", "inl", "inc", "def", "s", "tcc",
+    ];
+    EXTS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            // hidden directories hold build output and version control data, not sources
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
-                continue;
+    let mut entries: Vec<(PathBuf, bool)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let ft = e.file_type().ok();
+            let is_dir = match ft {
+                Some(ft) if ft.is_dir() => true,
+                Some(ft) if ft.is_symlink() => e.path().is_dir(),
+                Some(_) => false,
+                None => e.path().is_dir(),
+            };
+            if is_dir && name.to_str().is_some_and(|n| n.starts_with('.')) {
+                return None;
             }
+            Some((e.path(), is_dir))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, is_dir) in entries {
+        if is_dir {
             walk(&path, out);
         } else if is_native_input(&path) {
             out.push(path);
         }
     }
+}
+
+fn resolve_compiler(cc: &str) -> Option<PathBuf> {
+    if Path::new(cc).components().count() != 1 {
+        return Some(PathBuf::from(cc));
+    }
+    let path_env = std::env::var_os("PATH");
+    type Key = (String, Option<std::ffi::OsString>);
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<Key, Option<PathBuf>>>> = std::sync::OnceLock::new();
+    let key: Key = (cc.to_string(), path_env.clone());
+    if let Some(cached) = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+    let found = path_env.and_then(|path| {
+        // Windows finds `clang` as `clang.exe`.
+        let names = [cc.to_string(), format!("{cc}{}", std::env::consts::EXE_SUFFIX)];
+        std::env::split_paths(&path)
+            .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|file| file.is_file()))
+    });
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    found
 }
 
 pub fn file_name_safe(name: &str) -> String {
@@ -676,16 +768,7 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
             fp.bytes(value.as_encoded_bytes());
         }
     }
-    let compiler = if Path::new(&cc).components().count() == 1 {
-        std::env::var_os("PATH").and_then(|path| {
-            // Windows finds `clang` as `clang.exe`.
-            let names = [cc.clone(), format!("{cc}{}", std::env::consts::EXE_SUFFIX)];
-            std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>()).find(|file| file.is_file())
-        })
-    } else {
-        Some(PathBuf::from(&cc))
-    };
-    if let Some(compiler) = compiler {
+    if let Some(compiler) = resolve_compiler(&cc) {
         let _ = stamp(&mut fp, &compiler);
     }
     for list in [&cfg.sources, &cfg.include, &cfg.defines, &cfg.cflags] {
@@ -718,8 +801,12 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
         walk(d, &mut files);
         tracked.extend(files);
     }
+    let mut tracked_stamps: HashMap<PathBuf, FileStamp> = HashMap::with_capacity(tracked.len());
     for path in &tracked {
-        if stamp(&mut fp, path).is_err() {
+        if let Ok(s) = file_stamp(path) {
+            feed_stamp(&mut fp, path, &s);
+            tracked_stamps.insert(path.clone(), s);
+        } else {
             fp.bytes(path.as_os_str().as_encoded_bytes()).str("missing");
         }
     }
@@ -731,7 +818,8 @@ fn prepare(package: &str, dir: &Path, cfg: Native, family: PathBuf, env: &Native
     };
     let previous = read_inputs(&family.join("inputs"));
     if let Some(previous) = previous
-        && archive_fingerprint(&base, &previous.headers).ok() == Some(previous.fingerprint)
+        && archive_fingerprint_with(&base, &previous.headers, Some(&tracked_stamps)).ok()
+            == Some(previous.fingerprint)
     {
         let archive = archive_path(&family, package, &previous.fingerprint);
         if archive_stamp(&archive) == Some(previous.archive) {

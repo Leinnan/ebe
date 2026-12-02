@@ -22,11 +22,22 @@ pub struct CoreItems {
     pub send_closure: Option<DefId>,
     pub sync_closure: Option<DefId>,
     pub tuples: [Option<DefId>; 8],
+    pub lang_traits: [Option<DefId>; 9],
+    pub markers: [Option<DefId>; 2],
 }
 
 impl CoreItems {
     fn from_scope(scope: &PackageScope) -> Self {
         let get = |name: &str| scope.types.get(name).copied();
+        let get_trait = |name: &str| get(name).filter(|id| scope.traits.contains_key(id));
+        let mut lang_traits = [None; 9];
+        for (slot, which) in lang_traits.iter_mut().zip(LangTrait::ALL) {
+            *slot = get_trait(which.name());
+        }
+        let mut markers = [None; 2];
+        for (slot, which) in markers.iter_mut().zip(Marker::ALL) {
+            *slot = get_trait(which.name());
+        }
         Self {
             string: get("String"),
             vec: get("Vec"),
@@ -54,6 +65,8 @@ impl CoreItems {
                 get("Tuple7"),
                 get("Tuple8"),
             ],
+            lang_traits,
+            markers,
         }
     }
 
@@ -83,6 +96,17 @@ impl CoreItems {
             "Tuple6" => self.tuples[5],
             "Tuple7" => self.tuples[6],
             "Tuple8" => self.tuples[7],
+            "Eq" => self.lang_traits[0],
+            "Ord" => self.lang_traits[1],
+            "Hash" => self.lang_traits[2],
+            "Fmt" => self.lang_traits[3],
+            "Clone" => self.lang_traits[4],
+            "Drop" => self.lang_traits[5],
+            "AsStr" => self.lang_traits[6],
+            "AsSlice" => self.lang_traits[7],
+            "AsMutSlice" => self.lang_traits[8],
+            "Send" => self.markers[0],
+            "Sync" => self.markers[1],
             _ => return None,
         })
     }
@@ -94,6 +118,8 @@ impl CoreItems {
 pub struct Env {
     pub(super) scopes: HashMap<String, Arc<PackageScope>>,
     pub(super) file_pkg: HashMap<FileId, String>,
+    /// Direct O(1) lookup from `FileId.0` to its owning `PackageScope`.
+    file_scopes: Vec<Option<Arc<PackageScope>>>,
     /// All package paths that exist in the workspace (resolved or not).
     pub(super) packages: BTreeSet<String>,
     /// The impls of each trait, by the head of the type they are for.
@@ -105,6 +131,10 @@ pub struct Env {
     /// import in a test file closes it.
     cycles: Vec<(Vec<String>, bool)>,
     core_items: CoreItems,
+    packages_hash: [u8; 32],
+    owners_hash: [u8; 32],
+    impls_xor: [u8; 32],
+    global_impls_hash: [u8; 32],
     revision: u64,
 }
 
@@ -119,18 +149,47 @@ fn next_revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+fn xor_hash(acc: &mut [u8; 32], h: &[u8; 32]) {
+    for (a, b) in acc.iter_mut().zip(h.iter()) {
+        *a ^= *b;
+    }
+}
+
+fn combine_hashes(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(a);
+    hasher.update(b);
+    *hasher.finalize().as_bytes()
+}
+
 impl Env {
     pub fn new(packages: BTreeSet<String>) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        let _ = postcard::to_io(&packages, &mut hasher);
+        let packages_hash = *hasher.finalize().as_bytes();
+        let owners_hash = [0; 32];
+        let impls_xor = [0; 32];
+        let global_impls_hash = combine_hashes(&owners_hash, &impls_xor);
         Self {
             scopes: HashMap::new(),
             file_pkg: HashMap::new(),
+            file_scopes: Vec::new(),
             packages,
             impl_index: HashMap::new(),
             owners: HashMap::new(),
             cycles: Vec::new(),
             core_items: CoreItems::default(),
+            packages_hash,
+            owners_hash,
+            impls_xor,
+            global_impls_hash,
             revision: next_revision(),
         }
+    }
+
+    /// Hash over every package's traits, trait impls, and visibility owners.
+    pub fn global_impls_hash(&self) -> [u8; 32] {
+        self.global_impls_hash
     }
 
     /// Cached well-known `core` type and trait `DefId`s.
@@ -141,6 +200,11 @@ impl Env {
     /// Say which owners' impls the code of each owner sees.
     pub fn set_owners(&mut self, owners: HashMap<String, BTreeSet<String>>) {
         self.revision = next_revision();
+        let ordered: BTreeMap<&String, &BTreeSet<String>> = owners.iter().collect();
+        let mut hasher = blake3::Hasher::new();
+        let _ = postcard::to_io(&ordered, &mut hasher);
+        self.owners_hash = *hasher.finalize().as_bytes();
+        self.global_impls_hash = combine_hashes(&self.owners_hash, &self.impls_xor);
         self.owners = owners;
     }
 
@@ -174,10 +238,13 @@ impl Env {
 
     pub fn insert(&mut self, scope: Arc<PackageScope>) {
         self.revision = next_revision();
-        for f in &scope.files {
-            self.file_pkg.insert(*f, scope.path.clone());
-        }
         if let Some(old) = self.scopes.get(&scope.path) {
+            for f in &old.files {
+                if let Some(slot) = self.file_scopes.get_mut(f.0 as usize) {
+                    *slot = None;
+                }
+            }
+            xor_hash(&mut self.impls_xor, &old.impls_hash);
             let gone: BTreeSet<ImplId> = old.impls.keys().copied().collect();
             if !gone.is_empty() {
                 self.impl_index.retain(|_, ids| {
@@ -186,10 +253,32 @@ impl Env {
                 });
             }
         }
+        for f in &scope.files {
+            self.file_pkg.insert(*f, scope.path.clone());
+            let idx = f.0 as usize;
+            if idx < 1_000_000 {
+                if idx >= self.file_scopes.len() {
+                    self.file_scopes.resize(idx + 1, None);
+                }
+                self.file_scopes[idx] = Some(Arc::clone(&scope));
+            }
+        }
+        xor_hash(&mut self.impls_xor, &scope.impls_hash);
+        self.global_impls_hash = combine_hashes(&self.owners_hash, &self.impls_xor);
+        let mut touched: Vec<(DefId, HeadKey)> = Vec::new();
         for imp in scope.impls.values() {
             if let Some(head) = head_key(&imp.self_ty) {
-                let ids = self.impl_index.entry((imp.trait_ref.trait_id, head)).or_default();
+                let key = (imp.trait_ref.trait_id, head);
+                let ids = self.impl_index.entry(key.clone()).or_default();
+                let was_non_empty = !ids.is_empty();
                 ids.push(imp.id);
+                if was_non_empty {
+                    touched.push(key);
+                }
+            }
+        }
+        for key in touched {
+            if let Some(ids) = self.impl_index.get_mut(&key) {
                 ids.sort_unstable();
             }
         }
@@ -219,7 +308,16 @@ impl Env {
         read(|| Read::Scopes);
         self.scopes.values().map(Arc::as_ref)
     }
+    #[inline]
     fn file_scope(&self, file: FileId) -> Option<&PackageScope> {
+        if let Some(slot) = self.file_scopes.get(file.0 as usize) {
+            if let Some(scope) = slot {
+                return Some(scope);
+            }
+            if (file.0 as usize) < 1_000_000 {
+                return None;
+            }
+        }
         self.file_pkg.get(&file).and_then(|p| self.scopes.get(p)).map(|s| &**s)
     }
     pub fn adt(&self, id: DefId) -> Option<&AdtDef> {
@@ -431,6 +529,13 @@ impl Env {
         self.packages.contains(pkg)
     }
 
+    pub(super) fn package_prefix_len(&self, path: &[String]) -> usize {
+        (1..=path.len())
+            .rev()
+            .find(|&k| self.has_package(&path[..k].join("/")))
+            .unwrap_or(0)
+    }
+
     pub(super) fn has_scope(&self, pkg: &str) -> bool {
         read(|| Read::ScopeExists(pkg.to_string()));
         self.scopes.contains_key(pkg)
@@ -455,11 +560,17 @@ impl Env {
     }
 
     pub(crate) fn interface(&self, key: &Interface) -> Option<[u8; 32]> {
-        let scope = match key {
-            Interface::File(file) => self.file_scope(*file)?,
-            Interface::Package(name) => self.scopes.get(name)?,
-        };
-        Some(scope.interface_hash)
+        match key {
+            Interface::File(file) => Some(self.file_scope(*file)?.interface_hash),
+            Interface::FileMeta(file) => Some(self.file_scope(*file)?.meta_hash),
+            Interface::FileTraits(file) => {
+                let meta = self.file_scope(*file)?.meta_hash;
+                Some(combine_hashes(&meta, &self.global_impls_hash))
+            }
+            Interface::Package(name) => Some(self.scopes.get(name)?.interface_hash),
+            Interface::PackageList => Some(self.packages_hash),
+            Interface::GlobalImpls => Some(self.global_impls_hash),
+        }
     }
 
     pub(crate) fn hash_read(&self, key: &Read, hash: &mut blake3::Hasher) {
@@ -501,23 +612,58 @@ impl Env {
 
     /// Which of the traits the compiler turns to this is, if any.
     pub fn lang_trait(&self, trait_id: DefId) -> Option<LangTrait> {
-        LangTrait::ALL.into_iter().find(|t| self.core_type(t.name()) == Some(trait_id))
+        for (which, slot) in LangTrait::ALL.into_iter().zip(self.core_items.lang_traits) {
+            if slot == Some(trait_id) {
+                read(|| Read::Type(CORE.to_string(), which.name().to_string()));
+                return Some(which);
+            }
+        }
+        if self.file_scope(trait_id.file).is_some_and(|s| s.path == CORE) {
+            read(|| Read::Interface(CORE.to_string()));
+        }
+        None
     }
 
     /// Which of `Send` and `Sync` a trait is, if it is one of them.
     pub fn marker(&self, trait_id: DefId) -> Option<Marker> {
-        Marker::ALL.into_iter().find(|m| self.core_type(m.name()) == Some(trait_id))
+        for (which, slot) in Marker::ALL.into_iter().zip(self.core_items.markers) {
+            if slot == Some(trait_id) {
+                read(|| Read::Type(CORE.to_string(), which.name().to_string()));
+                return Some(which);
+            }
+        }
+        if self.file_scope(trait_id.file).is_some_and(|s| s.path == CORE) {
+            read(|| Read::Interface(CORE.to_string()));
+        }
+        None
     }
 
     /// `Send` or `Sync` as a bound.
     pub fn marker_ref(&self, which: Marker) -> Option<TraitRef> {
-        let trait_id = self.core_type(which.name()).filter(|id| self.trait_def(*id).is_some())?;
+        let idx = match which {
+            Marker::Send => 0,
+            Marker::Sync => 1,
+        };
+        read(|| Read::Type(CORE.to_string(), which.name().to_string()));
+        let trait_id = self.core_items.markers[idx]?;
         Some(TraitRef { trait_id, args: Vec::new() })
     }
 
     /// The trait of the core library the compiler knows by this name.
     pub fn lang_trait_id(&self, which: LangTrait) -> Option<DefId> {
-        self.core_type(which.name()).filter(|id| self.trait_def(*id).is_some())
+        let idx = match which {
+            LangTrait::Eq => 0,
+            LangTrait::Ord => 1,
+            LangTrait::Hash => 2,
+            LangTrait::Fmt => 3,
+            LangTrait::Clone => 4,
+            LangTrait::Drop => 5,
+            LangTrait::AsStr => 6,
+            LangTrait::AsSlice => 7,
+            LangTrait::AsMutSlice => 8,
+        };
+        read(|| Read::Type(CORE.to_string(), which.name().to_string()));
+        self.core_items.lang_traits[idx]
     }
 
     /// The method of a type's `impl AsStr`, which lends it the methods of `str`.
@@ -699,9 +845,14 @@ impl Env {
     /// The elements of a tuple type written `(a, b, ..)`.
     pub fn tuple_elems<'t>(&self, ty: &'t Ty) -> Option<&'t [Ty]> {
         let Ty::Adt(id, args) = ty else { return None };
+        if args.len() < 2 {
+            return None;
+        }
+        if args.len() <= 8 && self.core_items.tuples[args.len() - 1] == Some(*id) {
+            return Some(args.as_slice());
+        }
         let adt = self.adt(*id)?;
         let tuple = adt.in_core()
-            && args.len() >= 2
             && adt.name.strip_prefix("Tuple").is_some_and(|n| n.parse() == Ok(args.len()));
         tuple.then_some(args.as_slice())
     }
@@ -709,7 +860,19 @@ impl Env {
     /// What kind of closure a type is, if it is the type of a closure.
     pub fn closure_kind(&self, ty: &Ty) -> Option<ClosureKind> {
         let Ty::Adt(id, _) = ty else { return None };
-        ClosureKind::ALL.into_iter().find(|kind| self.core_type(kind.type_name()) == Some(*id))
+        let found = if self.core_items.closure == Some(*id) {
+            Some(ClosureKind::Plain)
+        } else if self.core_items.send_closure == Some(*id) {
+            Some(ClosureKind::Send)
+        } else if self.core_items.sync_closure == Some(*id) {
+            Some(ClosureKind::Sync)
+        } else {
+            None
+        };
+        if let Some(kind) = found {
+            read(|| Read::Type(CORE.to_string(), kind.type_name().to_string()));
+        }
+        found
     }
 
     /// Parameter and result types of a closure type `|A, B| -> R`.

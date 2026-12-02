@@ -97,7 +97,7 @@ impl Writer<'_, '_> {
                     ConstValue::SizeOf(of) => self.layouts.of(of).size as u128,
                     ConstValue::AlignOf(of) => self.layouts.of(of).align as u128,
                     ConstValue::OffsetOf(of, variant, index) => {
-                        let offsets = self.layouts.adt(of).offsets;
+                        let offsets = &self.layouts.adt(of).offsets;
                         let offset = offsets
                             .get(variant.unwrap_or(0) as usize)
                             .and_then(|fields| fields.get(*index as usize));

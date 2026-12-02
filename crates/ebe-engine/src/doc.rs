@@ -594,6 +594,9 @@ impl Session<'_> {
     /// Describe the packages `scope` names: the project's own (those of its `src/`), with
     /// those of its dependencies, the core library's, or all of them.
     pub(crate) fn docs(&mut self, scope_of_docs: DocScope) -> Docs {
+        if scope_of_docs.wants("core/core.ebe") {
+            self.require_all_core();
+        }
         let packages = self.packages();
         let env = &*packages.env;
         let mut own: Vec<(&PackageScope, Vec<(FileId, String)>)> = Vec::new();

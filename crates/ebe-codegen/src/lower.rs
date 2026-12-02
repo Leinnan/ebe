@@ -10,7 +10,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ebe_mir::{
@@ -36,6 +36,8 @@ struct Unit<'a> {
     module: ObjectModule,
     layouts: Layouts<'a>,
     funcs: HashMap<String, FuncId>,
+    inst_funcs: HashMap<Instance, FuncId>,
+    inst_rets: HashMap<Instance, Ty>,
     defined: HashSet<String>,
     strings: HashMap<Vec<u8>, DataId>,
     /// The files included with `include_str` and `include_bytes`, by the hash of their
@@ -153,6 +155,8 @@ pub fn compile(
         module,
         layouts: Layouts::new(env),
         funcs: HashMap::new(),
+        inst_funcs: HashMap::new(),
+        inst_rets: HashMap::new(),
         defined: fns.iter().map(|f| f.symbol.to_string()).collect(),
         strings: HashMap::new(),
         included,
@@ -182,10 +186,36 @@ pub fn compile(
     for f in fns.iter().filter(|f| f.patchable) {
         unit.define_thunk(f.symbol)?;
     }
-    let mut fbc = FunctionBuilderContext::new();
-    for f in fns {
-        unit.compile_fn(f, &mut fbc)?;
+    // Reuse Cranelift's Context and FunctionBuilderContext across functions and across units on
+    // persistent worker threads, resetting oversized contexts after unusually large functions.
+    // Taking ownership out of the TLS slot before compiling guarantees a panic never leaves a
+    // partially-filled Context or FunctionBuilderContext behind for subsequent jobs.
+    thread_local! {
+        static CLIF_SCRATCH: std::cell::RefCell<Option<(cranelift_codegen::Context, FunctionBuilderContext)>> =
+            const { std::cell::RefCell::new(None) };
     }
+    let (mut ctx, mut fbc) = CLIF_SCRATCH
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_else(|| (unit.module.make_context(), FunctionBuilderContext::new()));
+    let mut oversized = false;
+    let mut compile_res = Ok(());
+    for f in fns {
+        if f.body.blocks.len() > 2000 || f.body.locals.len() > 2000 {
+            oversized = true;
+        }
+        unit.module.clear_context(&mut ctx);
+        if let Err(e) = unit.compile_fn(f, &mut ctx, &mut fbc) {
+            compile_res = Err(e);
+            break;
+        }
+    }
+    unit.module.clear_context(&mut ctx);
+    if compile_res.is_ok() && !oversized {
+        CLIF_SCRATCH.with(|cell| {
+            *cell.borrow_mut() = Some((ctx, fbc));
+        });
+    }
+    compile_res?;
     let Unit { module, lines, paths, mut layouts, env, unwind, .. } = unit;
     let mut product = module.finish();
     if let Some(unwind) = unwind {
@@ -331,9 +361,13 @@ impl<'a> Unit<'a> {
     }
 
     fn func_for(&mut self, inst: &Instance) -> Result<FuncId, String> {
+        if let Some(&id) = self.inst_funcs.get(inst) {
+            return Ok(id);
+        }
         let symbol = inst.symbol(self.env);
-        if let Some(id) = self.funcs.get(&symbol) {
-            return Ok(*id);
+        if let Some(&id) = self.funcs.get(&symbol) {
+            self.inst_funcs.insert(inst.clone(), id);
+            return Ok(id);
         }
         let (params, ret) = inst.signature(self.env, self.lang);
         let sig = if self.is_extern(inst) || matches!(inst, Instance::CEntry(_)) {
@@ -346,7 +380,18 @@ impl<'a> Unit<'a> {
             if self.defined.contains(&symbol) { Linkage::Export } else { Linkage::Import };
         let id = self.module.declare_function(&symbol, linkage, &sig).map_err(err)?;
         self.funcs.insert(symbol, id);
+        self.inst_funcs.insert(inst.clone(), id);
+        self.inst_rets.insert(inst.clone(), ret);
         Ok(id)
+    }
+
+    fn ret_ty_for(&mut self, inst: &Instance) -> Ty {
+        if let Some(ret) = self.inst_rets.get(inst) {
+            return ret.clone();
+        }
+        let (_, ret) = inst.signature(self.env, self.lang);
+        self.inst_rets.insert(inst.clone(), ret.clone());
+        ret
     }
 
     fn string_data(&mut self, bytes: &[u8]) -> Result<DataId, String> {
@@ -466,12 +511,16 @@ impl<'a> Unit<'a> {
         Ok(())
     }
 
-    fn compile_fn(&mut self, f: &UnitFn, fbc: &mut FunctionBuilderContext) -> Result<(), String> {
+    fn compile_fn(
+        &mut self,
+        f: &UnitFn,
+        ctx: &mut cranelift_codegen::Context,
+        fbc: &mut FunctionBuilderContext,
+    ) -> Result<(), String> {
         let (params, ret) = body_sig(f.body);
         let sig = self.body_signature(f.body)?;
         let c_sig = if f.body.c_abi { Some(self.extern_sig(&params, &ret)?) } else { None };
         let func_id = self.bodies.get(f.symbol).copied().unwrap_or(self.funcs[f.symbol]);
-        let mut ctx = self.module.make_context();
         ctx.func.signature = sig;
         let config = self.module.target_config();
         let slots;
@@ -486,6 +535,8 @@ impl<'a> Unit<'a> {
                 sret: None,
                 scratch: Vec::new(),
                 c_sig,
+                func_refs: HashMap::new(),
+                data_gvs: HashMap::new(),
             };
             cx.lower(&params, &ret)?;
             cx.b.seal_all_blocks();
@@ -493,7 +544,7 @@ impl<'a> Unit<'a> {
             slots = cx.slots;
         }
         self.module
-            .define_function(func_id, &mut ctx)
+            .define_function(func_id, ctx)
             .map_err(|e| format!("code generation failed for `{}`: {e:?}", f.body.name))?;
         if self.unwind.is_some()
             && let Some(code) = ctx.compiled_code()
@@ -518,11 +569,11 @@ impl<'a> Unit<'a> {
             let mut locals = Vec::new();
             if let Some(frame) = code.buffer.frame_layout() {
                 for (i, local) in f.body.locals.iter().enumerate() {
-                    let (Some(name), Some(slot)) = (&local.name, slots.get(i)) else { continue };
+                    let (Some(name), Some(&LocalStorage::Slot(slot))) = (&local.name, slots.get(i)) else { continue };
                     if name.starts_with('_') || self.layouts.of(&local.ty).size == 0 {
                         continue;
                     }
-                    let offset = frame.stackslots[*slot].offset as i64 - frame.frame_to_fp_offset as i64;
+                    let offset = frame.stackslots[slot].offset as i64 - frame.frame_to_fp_offset as i64;
                     locals.push(crate::debug::LocalVar {
                         name: name.clone(),
                         ty: local.ty.clone(),
@@ -542,16 +593,103 @@ impl<'a> Unit<'a> {
                 locals,
             }));
         }
-        self.module.clear_context(&mut ctx);
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum LocalStorage {
+    Slot(ir::StackSlot),
+    Var(Variable, Type),
+}
+
+#[derive(Clone, Copy)]
+enum Dest {
+    Addr(Value),
+    Var(Variable, Type),
+}
+
+/// Mark every MIR local that must reside in a stack slot (because its address is taken or it is
+/// projected into without an initial deref).
+fn compute_addr_taken(body: &Body, is_c_entry: bool) -> Vec<bool> {
+    fn mark_place(needs_slot: &mut [bool], place: &Place, taking_addr: bool) {
+        let starts_deref = matches!(place.proj.first(), Some(Proj::Deref));
+        if (taking_addr || !place.proj.is_empty()) && !starts_deref {
+            needs_slot[place.local as usize] = true;
+        }
+    }
+    fn mark_op(needs_slot: &mut [bool], op: &Operand) {
+        if let Operand::Copy(p) | Operand::Move(p) = op {
+            mark_place(needs_slot, p, false);
+        }
+    }
+    let mut needs_slot = vec![false; body.locals.len()];
+    if is_c_entry {
+        for slot in needs_slot.iter_mut().take(body.arg_count as usize + 1) {
+            *slot = true;
+        }
+    }
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let Stmt::Assign(dest, rv) = stmt {
+                mark_place(&mut needs_slot, dest, false);
+                match rv {
+                    Rvalue::Use(op) | Rvalue::UnOp(_, op) | Rvalue::Cast(op, _, _) | Rvalue::Repeat(op, _) => {
+                        mark_op(&mut needs_slot, op);
+                    }
+                    Rvalue::DataPtr(op) => {
+                        if let Operand::Copy(p) | Operand::Move(p) = op {
+                            mark_place(&mut needs_slot, p, true);
+                        }
+                    }
+                    Rvalue::Ref(p) | Rvalue::Discriminant(p) | Rvalue::Len(p) => {
+                        mark_place(&mut needs_slot, p, true);
+                    }
+                    Rvalue::BinOp(_, a, b) | Rvalue::MakeSlice { ptr: a, len: b } => {
+                        mark_op(&mut needs_slot, a);
+                        mark_op(&mut needs_slot, b);
+                    }
+                    Rvalue::PtrOffset { ptr, offset, .. } => {
+                        mark_op(&mut needs_slot, ptr);
+                        mark_op(&mut needs_slot, offset);
+                    }
+                    Rvalue::Atomic { ptr, args, .. } => {
+                        mark_op(&mut needs_slot, ptr);
+                        for a in args {
+                            mark_op(&mut needs_slot, a);
+                        }
+                    }
+                    Rvalue::Int { args, .. } | Rvalue::Aggregate { fields: args, .. } | Rvalue::Array(args) => {
+                        for a in args {
+                            mark_op(&mut needs_slot, a);
+                        }
+                    }
+                }
+            }
+        }
+        match &block.term {
+            Term::Switch { value, .. } => mark_op(&mut needs_slot, value),
+            Term::Call { callee, args, dest, .. } => {
+                if let Callee::Ptr(op) | Callee::Value(op) = callee {
+                    mark_op(&mut needs_slot, op);
+                }
+                for a in args {
+                    mark_op(&mut needs_slot, a);
+                }
+                mark_place(&mut needs_slot, dest, false);
+            }
+            Term::Drop { place, .. } => mark_place(&mut needs_slot, place, true),
+            Term::Goto(_) | Term::Return | Term::Unreachable => {}
+        }
+    }
+    needs_slot
 }
 
 struct FnCx<'u, 'a, 'b> {
     unit: &'u mut Unit<'a>,
     b: FunctionBuilder<'b>,
     body: &'u Body,
-    slots: Vec<ir::StackSlot>,
+    slots: Vec<LocalStorage>,
     blocks: Vec<ir::Block>,
     sret: Option<Value>,
     /// Stack slots (with their sizes) for copies of structs passed to C in memory, reused
@@ -559,11 +697,70 @@ struct FnCx<'u, 'a, 'b> {
     scratch: Vec<(ir::StackSlot, u32)>,
     /// How a C entry receives its arguments and returns its result.
     c_sig: Option<CSig>,
+    /// Per-function cache of imported `FuncId -> FuncRef` to avoid duplicate IR ext_funcs.
+    func_refs: HashMap<FuncId, ir::FuncRef>,
+    /// Per-function cache of imported `DataId -> GlobalValue` to avoid duplicate IR globals.
+    data_gvs: HashMap<DataId, ir::GlobalValue>,
 }
 
 impl FnCx<'_, '_, '_> {
     fn flags() -> MemFlagsData {
         MemFlagsData::new()
+    }
+
+    fn func_ref(&mut self, id: FuncId) -> ir::FuncRef {
+        *self
+            .func_refs
+            .entry(id)
+            .or_insert_with(|| self.unit.module.declare_func_in_func(id, self.b.func))
+    }
+
+    fn data_gv(&mut self, id: DataId) -> ir::GlobalValue {
+        *self
+            .data_gvs
+            .entry(id)
+            .or_insert_with(|| self.unit.module.declare_data_in_func(id, self.b.func))
+    }
+
+    fn load_local(&mut self, local: u32, ty: Type) -> Value {
+        match self.slots[local as usize] {
+            LocalStorage::Var(var, _) => self.b.use_var(var),
+            LocalStorage::Slot(slot) => self.b.ins().stack_load(self.unit.ptr, ty, slot, 0),
+        }
+    }
+
+    fn store_local(&mut self, local: u32, val: Value) {
+        match self.slots[local as usize] {
+            LocalStorage::Var(var, dst_ty) => self.store_dest(Dest::Var(var, dst_ty), val),
+            LocalStorage::Slot(slot) => {
+                self.b.ins().stack_store(self.unit.ptr, val, slot, 0);
+            }
+        }
+    }
+
+    fn store_dest(&mut self, dest: Dest, val: Value) {
+        match dest {
+            Dest::Var(var, dst_ty) => {
+                let src_ty = self.b.func.dfg.value_type(val);
+                let val = if src_ty == dst_ty {
+                    val
+                } else if src_ty.bits() == dst_ty.bits() {
+                    self.b.ins().bitcast(dst_ty, Self::flags(), val)
+                } else if dst_ty.is_int() && src_ty.is_int() {
+                    if dst_ty.bits() < src_ty.bits() {
+                        self.b.ins().ireduce(dst_ty, val)
+                    } else {
+                        self.b.ins().uextend(dst_ty, val)
+                    }
+                } else {
+                    val
+                };
+                self.b.def_var(var, val);
+            }
+            Dest::Addr(addr) => {
+                self.b.ins().store(Self::flags(), val, addr, 0);
+            }
+        }
     }
 
     fn lower(&mut self, params: &[Ty], ret: &Ty) -> Result<(), String> {
@@ -580,7 +777,33 @@ impl FnCx<'_, '_, '_> {
             self.sret = Some(values[0]);
             next = 1;
         }
-        for local in &self.body.locals {
+        let addr_taken = compute_addr_taken(self.body, self.c_sig.is_some());
+        let mut zero_i8 = None;
+        let mut zero_i16 = None;
+        let mut zero_i32 = None;
+        let mut zero_i64 = None;
+        let mut zero_f32 = None;
+        let mut zero_f64 = None;
+        self.slots.reserve(self.body.locals.len());
+        for (i, local) in self.body.locals.iter().enumerate() {
+            if local.name.is_none()
+                && !addr_taken[i]
+                && let Some(clif_ty) = self.unit.scalar_type(&local.ty)
+            {
+                let var = self.b.declare_var(clif_ty);
+                let zero = match clif_ty {
+                    types::I8 => *zero_i8.get_or_insert_with(|| self.b.ins().iconst(types::I8, 0)),
+                    types::I16 => *zero_i16.get_or_insert_with(|| self.b.ins().iconst(types::I16, 0)),
+                    types::I32 => *zero_i32.get_or_insert_with(|| self.b.ins().iconst(types::I32, 0)),
+                    types::I64 => *zero_i64.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0)),
+                    types::F32 => *zero_f32.get_or_insert_with(|| self.b.ins().f32const(0.0)),
+                    types::F64 => *zero_f64.get_or_insert_with(|| self.b.ins().f64const(0.0)),
+                    other => self.b.ins().iconst(other, 0),
+                };
+                self.b.def_var(var, zero);
+                self.slots.push(LocalStorage::Var(var, clif_ty));
+                continue;
+            }
             let l = self.unit.layouts.of(&local.ty);
             let align_shift = l.align.max(1).trailing_zeros() as u8;
             let slot = self.b.create_sized_stack_slot(StackSlotData::new(
@@ -588,28 +811,29 @@ impl FnCx<'_, '_, '_> {
                 l.size.max(1) as u32,
                 align_shift,
             ));
-            self.slots.push(slot);
+            self.slots.push(LocalStorage::Slot(slot));
         }
         if let Some(sig) = self.c_sig.clone() {
             self.receive_c_args(&sig, params, &values[next..]);
         }
         let ebe_params = if self.c_sig.is_none() { params } else { &[] };
         for (i, pty) in ebe_params.iter().enumerate() {
-            let local = i + 1;
+            let local = (i + 1) as u32;
             match self.unit.pass(pty) {
                 Pass::Skip => {}
                 Pass::Scalar(_) => {
-                    self.b.ins().stack_store(self.unit.ptr, values[next], self.slots[local], 0);
+                    self.store_local(local, values[next]);
                     next += 1;
                 }
                 Pass::Indirect => {
-                    let dst = self.b.ins().stack_addr(self.unit.ptr, self.slots[local], 0);
+                    let dst = self.local_addr(local);
                     let size = self.unit.layouts.of(pty).size;
                     self.copy_bytes(dst, values[next], size);
                     next += 1;
                 }
             }
         }
+        self.blocks.reserve(self.body.blocks.len());
         for _ in &self.body.blocks {
             let block = self.b.create_block();
             self.blocks.push(block);
@@ -642,7 +866,7 @@ impl FnCx<'_, '_, '_> {
             match abi {
                 ArgAbi::Skip => {}
                 ArgAbi::Scalar(_) => {
-                    self.b.ins().stack_store(self.unit.ptr, values[next], self.slots[local as usize], 0);
+                    self.store_local(local, values[next]);
                     next += 1;
                 }
                 ArgAbi::Direct { pad, pieces } => {
@@ -672,7 +896,7 @@ impl FnCx<'_, '_, '_> {
                 self.b.ins().return_(&[]);
             }
             RetAbi::Scalar(p) => {
-                let v = self.b.ins().stack_load(self.unit.ptr, p.value_type, self.slots[0], 0);
+                let v = self.load_local(0, p.value_type);
                 self.b.ins().return_(&[v]);
             }
             RetAbi::Direct(pieces) => {
@@ -720,13 +944,27 @@ impl FnCx<'_, '_, '_> {
     }
 
     fn local_addr(&mut self, local: u32) -> Value {
-        self.b.ins().stack_addr(self.unit.ptr, self.slots[local as usize], 0)
+        match self.slots[local as usize] {
+            LocalStorage::Slot(slot) => self.b.ins().stack_addr(self.unit.ptr, slot, 0),
+            LocalStorage::Var(..) => unreachable!("promoted SSA temporary cannot have its address taken"),
+        }
     }
 
     fn place_addr(&mut self, place: &Place) -> (Value, Ty) {
-        let mut ty = self.body.locals[place.local as usize].ty.clone();
-        let mut addr = self.local_addr(place.local);
-        for proj in &place.proj {
+        let (mut addr, mut ty, projs) = if matches!(place.proj.first(), Some(Proj::Deref))
+            && let LocalStorage::Var(var, _) = self.slots[place.local as usize]
+        {
+            let ptr_ty = &self.body.locals[place.local as usize].ty;
+            let inner_ty = step_ty(ptr_ty, &Proj::Deref, self.unit.env);
+            (self.b.use_var(var), inner_ty, &place.proj[1..])
+        } else {
+            (
+                self.local_addr(place.local),
+                self.body.locals[place.local as usize].ty.clone(),
+                place.proj.as_slice(),
+            )
+        };
+        for proj in projs {
             match proj {
                 Proj::Field(i) => {
                     let off = self.unit.layouts.field_offset(&ty, None, *i);
@@ -740,7 +978,7 @@ impl FnCx<'_, '_, '_> {
                     addr = self.b.ins().load(self.unit.ptr, Self::flags(), addr, 0);
                 }
                 Proj::Index(l) => {
-                    let idx = self.b.ins().stack_load(self.unit.ptr, types::I64, self.slots[*l as usize], 0);
+                    let idx = self.load_local(*l, types::I64);
                     let (base, elem) = match &ty {
                         Ty::Array(elem, _) => (addr, (**elem).clone()),
                         Ty::Slice(elem, _) => {
@@ -770,13 +1008,13 @@ impl FnCx<'_, '_, '_> {
 
     fn func_addr(&mut self, inst: &Instance) -> Result<Value, String> {
         let id = self.unit.func_for(inst)?;
-        let fref = self.unit.module.declare_func_in_func(id, self.b.func);
+        let fref = self.func_ref(id);
         Ok(self.b.ins().func_addr(self.unit.ptr, fref))
     }
 
     fn data_addr(&mut self, bytes: &[u8]) -> Result<Value, String> {
         let id = self.unit.string_data(bytes)?;
-        let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+        let gv = self.data_gv(id);
         Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
     }
 
@@ -787,7 +1025,7 @@ impl FnCx<'_, '_, '_> {
             Operand::Const(Const::Include { hash, len, .. }) => (self.unit.included_data(hash)?, *len),
             _ => return Ok(None),
         };
-        let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+        let gv = self.data_gv(id);
         Ok(Some((self.b.ins().symbol_value(self.unit.ptr, gv), len)))
     }
 
@@ -795,6 +1033,11 @@ impl FnCx<'_, '_, '_> {
     fn scalar(&mut self, op: &Operand) -> Result<Value, String> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
+                if place.proj.is_empty()
+                    && let LocalStorage::Var(var, _) = self.slots[place.local as usize]
+                {
+                    return Ok(self.b.use_var(var));
+                }
                 let (addr, ty) = self.place_addr(place);
                 let Some(t) = self.unit.scalar_type(&ty) else {
                     return Err(format!(
@@ -837,31 +1080,31 @@ impl FnCx<'_, '_, '_> {
                 Const::TypeInfo(ty) => {
                     let symbol = Instance::TypeInfo(ty.clone()).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
-                    let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+                    let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::AppInfo(field) => {
                     let symbol = Instance::AppInfo(*field).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
-                    let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+                    let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::ConstData(def) => {
                     let symbol = Instance::ConstData(*def).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
-                    let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+                    let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::Vtable(ty, dynamic) => {
                     let symbol = Instance::Vtable(ty.clone(), dynamic.clone()).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
-                    let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+                    let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::StaticBlock(def) => {
                     let symbol = Instance::Static(*def).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
-                    let gv = self.unit.module.declare_data_in_func(id, self.b.func);
+                    let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
                 Const::Closure { def, targs, params, ret } => self.func_addr(&Instance::Closure {
@@ -1037,12 +1280,28 @@ impl FnCx<'_, '_, '_> {
     }
 
     fn assign(&mut self, dest: &Place, rvalue: &Rvalue) -> Result<(), String> {
-        let (daddr, dty) = self.place_addr(dest);
+        let (target, dty) = if dest.proj.is_empty()
+            && let LocalStorage::Var(var, dst_ty) = self.slots[dest.local as usize]
+        {
+            (Dest::Var(var, dst_ty), self.body.locals[dest.local as usize].ty.clone())
+        } else {
+            let (addr, ty) = self.place_addr(dest);
+            (Dest::Addr(addr), ty)
+        };
         let store = |cx: &mut Self, v: Value| {
-            cx.b.ins().store(Self::flags(), v, daddr, 0);
+            cx.store_dest(target, v);
         };
         match rvalue {
-            Rvalue::Use(op) => self.write(daddr, op)?,
+            Rvalue::Use(op) => match target {
+                Dest::Var(..) => {
+                    let op_ty = self.op_ty(op);
+                    if self.unit.scalar_type(&op_ty).is_some() {
+                        let v = self.scalar(op)?;
+                        self.store_dest(target, v);
+                    }
+                }
+                Dest::Addr(daddr) => self.write(daddr, op)?,
+            },
             Rvalue::Ref(place) => {
                 let (addr, _) = self.place_addr(place);
                 store(self, addr);
@@ -1071,9 +1330,12 @@ impl FnCx<'_, '_, '_> {
                 store(self, v);
             }
             Rvalue::Aggregate { ty, variant, fields } => {
+                let Dest::Addr(daddr) = target else {
+                    unreachable!("aggregate destination must be in memory");
+                };
                 if let Some(v) = variant {
                     let tag = self.b.ins().iconst(types::I32, *v as i64);
-                    store(self, tag);
+                    self.b.ins().store(Self::flags(), tag, daddr, 0);
                 }
                 for (i, f) in fields.iter().enumerate() {
                     let off = self.unit.layouts.field_offset(ty, *variant, i as u32);
@@ -1082,6 +1344,9 @@ impl FnCx<'_, '_, '_> {
                 }
             }
             Rvalue::Array(elems) => {
+                let Dest::Addr(daddr) = target else {
+                    unreachable!("array destination must be in memory");
+                };
                 let size = match &dty {
                     Ty::Array(elem, _) => self.unit.layouts.of(elem).size,
                     _ => 0,
@@ -1092,6 +1357,9 @@ impl FnCx<'_, '_, '_> {
                 }
             }
             Rvalue::Repeat(op, n) => {
+                let Dest::Addr(daddr) = target else {
+                    unreachable!("repeat destination must be in memory");
+                };
                 let size = self.unit.layouts.of(&self.op_ty(op)).size;
                 if size > 0 && *n > 0 {
                     // write the first element, then copy it forward in a loop
@@ -1147,6 +1415,9 @@ impl FnCx<'_, '_, '_> {
                 store(self, v);
             }
             Rvalue::MakeSlice { ptr, len } => {
+                let Dest::Addr(daddr) = target else {
+                    unreachable!("slice destination must be in memory");
+                };
                 let p = self.scalar(ptr)?;
                 let n = self.scalar(len)?;
                 self.b.ins().store(Self::flags(), p, daddr, 0);
@@ -1308,10 +1579,13 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// Lower call arguments according to the calling convention.
-    fn call_args(&mut self, args: &[Operand], ret: &Ty, dest: Value) -> Result<Vec<Value>, String> {
+    fn call_args(&mut self, args: &[Operand], ret: &Ty, dest: Dest) -> Result<Vec<Value>, String> {
         let mut values = Vec::with_capacity(args.len() + 1);
         if matches!(self.unit.pass(ret), Pass::Indirect) {
-            values.push(dest);
+            let Dest::Addr(daddr) = dest else {
+                unreachable!("indirect call return must have a memory destination");
+            };
+            values.push(daddr);
         }
         for arg in args {
             let ty = self.op_ty(arg);
@@ -1324,10 +1598,10 @@ impl FnCx<'_, '_, '_> {
         Ok(values)
     }
 
-    fn finish_call(&mut self, inst: ir::Inst, ret: &Ty, dest: Value) {
+    fn finish_call(&mut self, inst: ir::Inst, ret: &Ty, dest: Dest) {
         if self.unit.scalar_type(ret).is_some() {
             let v = self.b.inst_results(inst)[0];
-            self.b.ins().store(Self::flags(), v, dest, 0);
+            self.store_dest(dest, v);
         }
     }
 
@@ -1399,12 +1673,12 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// Call an `extern "C"` function, following the platform's C calling convention.
-    fn call_extern(&mut self, inst: &Instance, args: &[Operand], dest: Value) -> Result<(), String> {
+    fn call_extern(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<(), String> {
         let (params, ret) = inst.signature(self.unit.env, self.unit.lang);
         let sig = self.unit.extern_sig(&params, &ret)?;
         let values = self.c_args(&sig, args, dest)?;
         let id = self.unit.func_for(inst)?;
-        let fref = self.unit.module.declare_func_in_func(id, self.b.func);
+        let fref = self.func_ref(id);
         let variadic = matches!(inst, Instance::Fn(f, _) if self.unit.env.fn_sig(*f).is_some_and(|s| s.variadic));
         let call = if variadic && args.len() > sig.args.len() {
             self.call_variadic(&sig, fref, &args[sig.args.len()..], values)?
@@ -1416,7 +1690,7 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// Call through a pointer of a C-shaped type, following C's calling convention.
-    fn call_c_pointer(&mut self, f: &Operand, params: &[Ty], ret: &Ty, args: &[Operand], dest: Value) -> Result<(), String> {
+    fn call_c_pointer(&mut self, f: &Operand, params: &[Ty], ret: &Ty, args: &[Operand], dest: Dest) -> Result<(), String> {
         let sig = self.unit.extern_sig(params, ret)?;
         let values = self.c_args(&sig, args, dest)?;
         let call_conv = self.unit.module.isa().default_call_conv();
@@ -1428,10 +1702,13 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// The values a C call passes: the arguments as `sig` places them.
-    fn c_args(&mut self, sig: &CSig, args: &[Operand], dest: Value) -> Result<Vec<Value>, String> {
+    fn c_args(&mut self, sig: &CSig, args: &[Operand], dest: Dest) -> Result<Vec<Value>, String> {
         let mut values = Vec::with_capacity(args.len() + 1);
         if sig.ret == RetAbi::Sret {
-            values.push(dest);
+            let Dest::Addr(daddr) = dest else {
+                unreachable!("sret C call must have a memory destination");
+            };
+            values.push(daddr);
         }
         let mut copies = 0;
         for (arg, abi) in args.iter().zip(&sig.args) {
@@ -1467,17 +1744,20 @@ impl FnCx<'_, '_, '_> {
     }
 
     /// Store the result of a C call in `dest`.
-    fn c_results(&mut self, sig: &CSig, call: ir::Inst, dest: Value) {
+    fn c_results(&mut self, sig: &CSig, call: ir::Inst, dest: Dest) {
         match &sig.ret {
             RetAbi::Void | RetAbi::Sret => {}
             RetAbi::Scalar(_) => {
                 let v = self.b.inst_results(call)[0];
-                self.b.ins().store(Self::flags(), v, dest, 0);
+                self.store_dest(dest, v);
             }
             RetAbi::Direct(pieces) => {
+                let Dest::Addr(daddr) = dest else {
+                    unreachable!("direct aggregate C return must have a memory destination");
+                };
                 let results = self.b.inst_results(call).to_vec();
                 for (piece, value) in pieces.iter().zip(results) {
-                    self.store_piece(dest, piece, value);
+                    self.store_piece(daddr, piece, value);
                 }
             }
         }
@@ -1542,14 +1822,14 @@ impl FnCx<'_, '_, '_> {
         Ok(self.b.ins().call_indirect(sigref, addr, &values))
     }
 
-    fn call_instance(&mut self, inst: &Instance, args: &[Operand], dest: Value) -> Result<(), String> {
+    fn call_instance(&mut self, inst: &Instance, args: &[Operand], dest: Dest) -> Result<(), String> {
         if self.unit.is_extern(inst) {
             return self.call_extern(inst, args, dest);
         }
-        let (_, ret) = inst.signature(self.unit.env, self.unit.lang);
-        let values = self.call_args(args, &ret, dest)?;
         let id = self.unit.func_for(inst)?;
-        let fref = self.unit.module.declare_func_in_func(id, self.b.func);
+        let ret = self.unit.ret_ty_for(inst);
+        let values = self.call_args(args, &ret, dest)?;
+        let fref = self.func_ref(id);
         let call = self.b.ins().call(fref, &values);
         self.finish_call(call, &ret, dest);
         Ok(())
@@ -1581,7 +1861,7 @@ impl FnCx<'_, '_, '_> {
                     self.b.ins().return_(&[]);
                 }
                 Pass::Scalar(t) => {
-                    let v = self.b.ins().stack_load(self.unit.ptr, t, self.slots[0], 0);
+                    let v = self.load_local(0, t);
                     self.b.ins().return_(&[v]);
                 }
                 Pass::Indirect => {
@@ -1594,13 +1874,19 @@ impl FnCx<'_, '_, '_> {
             },
             Term::Unreachable => self.trap(),
             Term::Call { callee, args, dest, target } => {
-                let (daddr, _) = self.place_addr(dest);
+                let call_dest = if dest.proj.is_empty()
+                    && let LocalStorage::Var(var, dst_ty) = self.slots[dest.local as usize]
+                {
+                    Dest::Var(var, dst_ty)
+                } else {
+                    Dest::Addr(self.place_addr(dest).0)
+                };
                 match callee {
                     Callee::Fn(id, targs) => {
-                        self.call_instance(&Instance::Fn(*id, targs.clone()), args, daddr)?;
+                        self.call_instance(&Instance::Fn(*id, targs.clone()), args, call_dest)?;
                     }
                     Callee::Glue(kind, ty) => {
-                        self.call_instance(&Instance::Glue(*kind, ty.clone()), args, daddr)?;
+                        self.call_instance(&Instance::Glue(*kind, ty.clone()), args, call_dest)?;
                     }
                     Callee::TraitFn(..) => {
                         return Err("internal error: a call of a trait method was left undecided".into());
@@ -1610,7 +1896,7 @@ impl FnCx<'_, '_, '_> {
                             return Err("internal error: call through a non-function value".into());
                         };
                         if matches!(callee, Callee::Value(_)) && ebe_sema::scope::c_shaped(self.unit.env, &params, &fret) {
-                            self.call_c_pointer(f, &params, &fret, args, daddr)?;
+                            self.call_c_pointer(f, &params, &fret, args, call_dest)?;
                             match target {
                                 Some(t) => {
                                     self.b.ins().jump(self.blocks[*t as usize], &[]);
@@ -1622,9 +1908,9 @@ impl FnCx<'_, '_, '_> {
                         let sig = self.unit.abi_sig(&params, &fret);
                         let sigref = self.b.import_signature(sig);
                         let callee = self.scalar(f)?;
-                        let values = self.call_args(args, &fret, daddr)?;
+                        let values = self.call_args(args, &fret, call_dest)?;
                         let call = self.b.ins().call_indirect(sigref, callee, &values);
-                        self.finish_call(call, &fret, daddr);
+                        self.finish_call(call, &fret, call_dest);
                     }
                 }
                 match target {
@@ -1639,7 +1925,7 @@ impl FnCx<'_, '_, '_> {
                 if needs_drop(&ty, self.unit.env) {
                     let inst = Instance::Glue(Glue::Drop, ty);
                     let id = self.unit.func_for(&inst)?;
-                    let fref = self.unit.module.declare_func_in_func(id, self.b.func);
+                    let fref = self.func_ref(id);
                     self.b.ins().call(fref, &[addr]);
                 }
                 self.b.ins().jump(self.blocks[*target as usize], &[]);

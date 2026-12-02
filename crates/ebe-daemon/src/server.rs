@@ -169,7 +169,6 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
     };
     let own = ebe_engine::state_dir(&root, &build_id);
     mark_used(&own);
-    remove_stale_builds(&root, &build_id);
     let log_path = background.then(|| own.join("daemon.log"));
     let mut log = if let Some(path) = &log_path {
         rotate_log(path);
@@ -190,18 +189,25 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
     };
     let opened = opening.elapsed();
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        // Compilation runs in `spawn_blocking` / `par::map`; a few async workers suffice
+        // for socket accept, LSP forwarding and timers without spawning 16+ 16 MiB stacks
+        // on daemon startup.
+        .worker_threads(2)
         .enable_all()
-        // requests are compiled on these threads, and the compiler recurses along the nesting
-        // of the source, as far as the parser's limit
+        // requests are compiled on blocking threads, and the compiler recurses along the
+        // nesting of the source, as far as the parser's limit
         .thread_stack_size(16 << 20)
         .build()
         .map_err(|e| e.to_string())?;
     let bound = transport::bind(&socket)?;
+    let stale_root = root.clone();
+    let stale_id = build_id.clone();
     let result = (|| {
         if let Some(log) = &log {
             redirect_log(log)?;
         }
         runtime.block_on(async {
+            tokio::task::spawn_blocking(move || remove_stale_builds(&stale_root, &stale_id));
             let listener = Listener::new(bound).map_err(|e| e.to_string())?;
             Ok::<_, String>(serve(engine.clone(), listener, opened, log_path.clone()).await)
         })

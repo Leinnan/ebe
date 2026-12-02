@@ -12,38 +12,50 @@
 use std::io::Write;
 use std::path::Path;
 
-/// Write an archive of `members` (their contents, in order) to `path`.
+/// Write an archive of `members` (their contents, in order) to `path`, streaming through a
+/// buffered writer without allocating a contiguous copy of all objects.
 pub fn write(path: &Path, members: &[impl AsRef<[u8]>]) -> std::io::Result<()> {
-    let mut out = Vec::with_capacity(8 + members.iter().map(|m| m.as_ref().len() + 80).sum::<usize>());
-    out.extend_from_slice(b"!<arch>\n");
+    let file = std::fs::File::create(path)?;
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+    out.write_all(b"!<arch>\n")?;
+    let mut pos: usize = 8;
+    let zeros = [0u8; 16];
     for (index, code) in members.iter().enumerate() {
         let code = code.as_ref();
         let name = format!("{index}.o");
         if cfg!(target_os = "macos") {
             // `#1/<n>`: the name is the first `n` bytes of the member
             let mut n = name.len() + 1;
-            while (out.len() + 60 + n) % 8 != 0 {
+            while !(pos + 60 + n).is_multiple_of(8) {
                 n += 1;
             }
-            header(&mut out, &format!("#1/{n}"), n + code.len());
-            out.extend_from_slice(name.as_bytes());
-            out.resize(out.len() + n - name.len(), 0);
+            write_header(&mut out, &format!("#1/{n}"), n + code.len())?;
+            out.write_all(name.as_bytes())?;
+            let pad = n - name.len();
+            if pad <= zeros.len() {
+                out.write_all(&zeros[..pad])?;
+            } else {
+                out.write_all(&vec![0u8; pad])?;
+            }
+            pos += 60 + n;
         } else {
-            header(&mut out, &format!("{name}/"), code.len());
+            write_header(&mut out, &format!("{name}/"), code.len())?;
+            pos += 60;
         }
-        out.extend_from_slice(code);
-        if out.len() % 2 != 0 {
-            out.push(b'\n');
+        out.write_all(code)?;
+        pos += code.len();
+        if !pos.is_multiple_of(2) {
+            out.write_all(b"\n")?;
+            pos += 1;
         }
     }
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(&out)
+    out.flush()
 }
 
-fn header(out: &mut Vec<u8>, name: &str, size: usize) {
+fn write_header(out: &mut impl Write, name: &str, size: usize) -> std::io::Result<()> {
     let text = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644);
     debug_assert_eq!(text.len(), 60);
-    out.extend_from_slice(text.as_bytes());
+    out.write_all(text.as_bytes())
 }
 
 /// Arguments for the C compiler driver that link every member of each archive.

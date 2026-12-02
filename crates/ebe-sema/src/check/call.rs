@@ -178,13 +178,12 @@ impl<'a> Checker<'a> {
 
     /// Using a function with type arguments: they have to meet its bounds.
     pub(super) fn require_bounds(&mut self, sig: &FnSig, targs: &[Ty], span: Span) {
-        for bound in &sig.bounds {
-            let origin = format!(
-                ", which `{}` asks of `{}`",
-                sig.name,
-                self.env.display(&bound.ty, &sig.generics)
-            );
-            self.obligations.push(Obligation::Bound { bound: bound.subst(targs), span, origin });
+        for (idx, bound) in sig.bounds.iter().enumerate() {
+            self.obligations.push(Obligation::Bound {
+                bound: bound.subst(targs),
+                span,
+                origin: BoundOrigin::Fn { id: sig.id, bound_index: idx as u32 },
+            });
         }
     }
 

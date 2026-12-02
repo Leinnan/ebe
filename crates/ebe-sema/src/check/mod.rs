@@ -110,7 +110,23 @@ pub fn no_includes(_: &str) -> Result<IncludeFile, String> {
     Err("files cannot be included here".to_string())
 }
 
+/// Type-check one file for CLI builds and diagnostics (omits IDE reference/type tables).
 pub fn check_file(file: FileId, source: &ast::SourceFile, env: &Env, include: IncludeReader) -> FileCheck {
+    check_file_with(file, source, env, include, false)
+}
+
+/// Type-check one file including IDE reference and expression-type tables.
+pub fn check_file_for_ide(file: FileId, source: &ast::SourceFile, env: &Env, include: IncludeReader) -> FileCheck {
+    check_file_with(file, source, env, include, true)
+}
+
+fn check_file_with(
+    file: FileId,
+    source: &ast::SourceFile,
+    env: &Env,
+    include: IncludeReader,
+    collect_ide: bool,
+) -> FileCheck {
     let mut out = FileCheck::default();
     let Some(scope) = env.scope_for_file(file) else { return out };
     check_impls(file, env, &mut out.diagnostics);
@@ -122,19 +138,20 @@ pub fn check_file(file: FileId, source: &ast::SourceFile, env: &Env, include: In
     for (position, def_ast) in def_asts(source).into_iter().enumerate() {
         let Some(&index) = keys.and_then(|keys| keys.get(position)) else { continue };
         let id = DefId { file, index };
+        let check_test_isolation = !test_file && !env.is_test_code(id);
         let (bodies, diags, refs) = match def_ast {
             DefAst::Fn(f) => {
                 let (Some(sig), Some(body)) = (env.fn_sig(id), f.body()) else { continue };
-                Checker::new(env, scope, file, sig, include).check_fn(&f, &body)
+                Checker::new(env, scope, file, sig, include, collect_ide, check_test_isolation).check_fn(&f, &body)
             }
             // the value a static starts as is the body of a function that returns it
             DefAst::Static(s) => {
                 let (Some(sig), Some(value)) = (env.static_sig(id), s.value()) else { continue };
-                Checker::new(env, scope, file, &sig.init, include).check_static(&value, sig, sp(s.syntax()))
+                Checker::new(env, scope, file, &sig.init, include, collect_ide, check_test_isolation).check_static(&value, sig, sp(s.syntax()))
             }
             _ => continue,
         };
-        if let Some(body) = bodies.first() {
+        if collect_ide && let Some(body) = bodies.first() {
             out.types.extend(
                 body.exprs
                     .iter()
@@ -144,23 +161,9 @@ pub fn check_file(file: FileId, source: &ast::SourceFile, env: &Env, include: In
         }
         out.bodies.extend(bodies);
         out.diagnostics.extend(diags);
-        // A program is built without test code, so only tests may use it.
-        if !test_file && !env.is_test_code(id) {
-            for r in &refs {
-                let target = match &r.symbol {
-                    Symbol::Def(d) | Symbol::Variant(d, _) | Symbol::Field(d, _, _) => *d,
-                    _ => continue,
-                };
-                if target != id && env.is_test_code(target) {
-                    out.diagnostics.push(Diagnostic::error(
-                        r.span,
-                        "this is test code, written in a `_test.ebe` file or as a `#[test]`, \
-                         and only tests can use it: programs are built without it",
-                    ));
-                }
-            }
+        if collect_ide {
+            out.refs.extend(refs);
         }
-        out.refs.extend(refs);
     }
     // errors about names reached through an import that a cycle cut off; the cycle itself
     // is reported at its imports
@@ -322,6 +325,31 @@ pub(super) struct PendingRef {
     decl: bool,
 }
 
+/// Lazy description of why a trait bound was required, formatted only when the bound fails.
+pub(super) enum BoundOrigin {
+    Empty,
+    Text(String),
+    Fn { id: DefId, bound_index: u32 },
+}
+
+impl BoundOrigin {
+    pub(super) fn format(&self, env: &Env) -> String {
+        match self {
+            BoundOrigin::Empty => String::new(),
+            BoundOrigin::Text(s) => s.clone(),
+            BoundOrigin::Fn { id, bound_index } => {
+                if let Some(sig) = env.fn_sig(*id)
+                    && let Some(bound) = sig.bounds.get(*bound_index as usize)
+                {
+                    format!(", which `{}` asks of `{}`", sig.name, env.display(&bound.ty, &sig.generics))
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+}
+
 pub(super) enum Obligation {
     Numeric(Ty, Span),
     Integer(Ty, Span),
@@ -348,7 +376,7 @@ pub(super) enum Obligation {
     Atomic(AtomicOp, Ty, Span),
     Int(IntOp, Ty, Span),
     /// A type argument has to implement a trait; `origin` says who asks.
-    Bound { bound: Bound, span: Span, origin: String },
+    Bound { bound: Bound, span: Span, origin: BoundOrigin },
     LitRange(i128, Ty, Span),
     /// An argument passed in the `...` of a C function.
     Variadic(Ty, Span),
@@ -455,6 +483,9 @@ pub(super) struct Checker<'a> {
     /// Where the body of each closure, by its index, changes a variable it captured: a
     /// `sync` closure may not.
     closure_writes: HashMap<u32, Vec<(LocalId, Span, String)>>,
+    derefs_cache: HashMap<Ty, bool>,
+    collect_ide: bool,
+    check_test_isolation: bool,
 }
 
 /// A place read through a method of a trait: the call, the reference given to it, the
@@ -481,7 +512,15 @@ pub(super) struct Lifted {
 }
 
 impl<'a> Checker<'a> {
-    fn new(env: &'a Env, scope: &'a PackageScope, file: FileId, sig: &'a FnSig, include: IncludeReader<'a>) -> Self {
+    fn new(
+        env: &'a Env,
+        scope: &'a PackageScope,
+        file: FileId,
+        sig: &'a FnSig,
+        include: IncludeReader<'a>,
+        collect_ide: bool,
+        check_test_isolation: bool,
+    ) -> Self {
         let self_ty = sig.self_ty.clone();
         let mut bounds = sig.bounds.clone();
         if let Some(trait_id) = sig.trait_decl {
@@ -547,6 +586,9 @@ impl<'a> Checker<'a> {
             index_calls: HashMap::new(),
             pointer_derefs: HashMap::new(),
             closure_writes: HashMap::new(),
+            derefs_cache: HashMap::new(),
+            collect_ide,
+            check_test_isolation,
         }
     }
 

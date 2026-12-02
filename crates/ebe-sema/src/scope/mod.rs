@@ -526,6 +526,10 @@ pub struct PackageScope {
     pub diagnostics: Vec<(FileId, Diagnostic)>,
     /// Hash of everything other code can observe. Body edits never change it.
     pub interface_hash: [u8; 32],
+    /// Hash of file metadata (package path, imports, and definition spans/docs).
+    pub meta_hash: [u8; 32],
+    /// Hash of traits and trait impls declared in this package.
+    pub impls_hash: [u8; 32],
 }
 
 

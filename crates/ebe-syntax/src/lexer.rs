@@ -10,7 +10,7 @@ pub struct Token {
 
 pub fn lex(text: &str) -> Vec<Token> {
     let mut lexer = Lexer { bytes: text.as_bytes(), text, pos: 0, after_dot: false };
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(text.len() / 4 + 8);
     while lexer.pos < lexer.bytes.len() {
         let start = lexer.pos;
         let kind = lexer.next_kind();

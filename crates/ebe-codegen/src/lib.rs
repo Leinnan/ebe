@@ -340,6 +340,12 @@ pub fn link_with(
     if cfg!(target_os = "linux") && !wasm && inputs.kind == LinkKind::Executable {
         rest.push("-rdynamic".to_string());
     }
+    if cfg!(target_os = "linux")
+        && !wasm
+        && let Some(flag) = linux_fast_linker()
+    {
+        driver.push(flag.to_string());
+    }
     if cfg!(windows) && inputs.kind == LinkKind::Executable {
         // The main thread gets 8 MiB, as on Linux, instead of Windows' usual 1 MiB.
         let gnu = Path::new(&cc).file_stem().is_some_and(|s| s.to_string_lossy().contains("gcc"));
@@ -389,4 +395,21 @@ pub fn link_with(
         return Err(format!("linking failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end()));
     }
     Ok(())
+}
+
+/// On Linux, prefer `mold` or `lld` when available on `PATH` (unless `EBE_LD` overrides it).
+fn linux_fast_linker() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || std::env::var_os("EBE_LD").is_some() {
+        return None;
+    }
+    static DETECTED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let path = std::env::var_os("PATH")?;
+        for (bin, flag) in [("mold", "-fuse-ld=mold"), ("ld.lld", "-fuse-ld=lld")] {
+            if std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()) {
+                return Some(flag);
+            }
+        }
+        None
+    })
 }

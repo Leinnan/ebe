@@ -6,7 +6,7 @@ mod kind;
 mod lexer;
 mod parser;
 
-pub use rowan::{GreenNode, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent};
+pub use rowan::{GreenNode, GreenNodeData, NodeOrToken, TextRange, TextSize, TokenAtOffset, WalkEvent};
 
 pub use crate::ast::AstNode;
 pub use crate::encode::{decode_green, encode_green};
@@ -69,6 +69,33 @@ impl Parse {
 pub fn parse(text: &str) -> Parse {
     let (green, errors) = parser::parse_source(text);
     Parse { green, errors }
+}
+
+/// Runs `f` with a thread-local `rowan::NodeCache` so repeated tokens and small green nodes are
+/// interned across files. Resets periodically to keep long-lived daemon memory bounded.
+pub(crate) fn with_node_cache<R>(f: impl FnOnce(&mut rowan::NodeCache) -> R) -> R {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static CACHE: RefCell<rowan::NodeCache> = RefCell::new(rowan::NodeCache::default());
+        static USES: Cell<usize> = const { Cell::new(0) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let n = USES.with(|u| {
+            let next = u.get() + 1;
+            if next >= 2048 {
+                u.set(0);
+                next
+            } else {
+                u.set(next);
+                next
+            }
+        });
+        if n >= 2048 {
+            *cache = rowan::NodeCache::default();
+        }
+        f(&mut cache)
+    })
 }
 
 /// Unescape the contents between quotes (no surrounding quotes) into bytes.

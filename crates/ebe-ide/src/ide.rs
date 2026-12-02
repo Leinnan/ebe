@@ -328,7 +328,7 @@ fn builtin_doc(name: &str) -> &'static str {
 
 impl Ide<'_, '_> {
     fn refs(&mut self, logical: &str) -> Vec<IdeRef> {
-        self.checked(logical).map(|c| c.0.refs.clone()).unwrap_or_default()
+        self.ide_info(logical).map(|i| i.refs.clone()).unwrap_or_default()
     }
 }
 
@@ -1291,7 +1291,7 @@ impl Ide<'_, '_> {
         if let Some(receiver) = before.strip_suffix('.') {
             // members of the value in front of the dot: the widest expression ending there
             let end = receiver.trim_end().len() as u32;
-            let types = self.checked(&logical).map(|c| c.0.types.clone()).unwrap_or_default();
+            let types = self.ide_info(&logical).map(|i| i.types.clone()).unwrap_or_default();
             let ty = types
                 .iter()
                 .filter(|(span, _)| span.1 == end)

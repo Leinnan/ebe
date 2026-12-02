@@ -117,9 +117,10 @@ pub fn connect(root: &Path, channel: Channel) -> Result<StdStream, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last_spawn: Option<Instant> = None;
     let mut started: Option<Child> = None;
-    // A daemon that was just started is usually there within tens of milliseconds, so the
-    // first looks come quickly and the later ones do not keep a core busy.
-    let mut pause = Duration::from_millis(1);
+    // A daemon that was just started is usually listening within 5-25 ms, so poll finely
+    // at first before backing off so we do not sleep past readiness.
+    const PAUSES_US: [u64; 10] = [500, 1000, 1000, 1500, 2000, 2000, 4000, 8000, 16000, 30000];
+    let mut pause_idx = 0usize;
     while Instant::now() < deadline {
         if let Ok(mut stream) = transport::connect(&socket) {
             if greet(&mut stream, &version, channel).unwrap_or(false) {
@@ -149,8 +150,10 @@ pub fn connect(root: &Path, channel: Channel) -> Result<StdStream, String> {
             started = Some(spawn_daemon(root)?);
             last_spawn = Some(Instant::now());
         }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_micros(PAUSES_US[pause_idx]));
+        if pause_idx + 1 < PAUSES_US.len() {
+            pause_idx += 1;
+        }
     }
     let log = ebe_engine::state_dir(root, &version).join("daemon.log");
     Err(format!(

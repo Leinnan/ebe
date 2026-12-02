@@ -6,7 +6,8 @@
 use rowan::{GreenNode, GreenNodeBuilder, NodeOrToken};
 
 pub fn encode_green(green: &GreenNode) -> Vec<u8> {
-    let mut out = Vec::new();
+    let text_len: usize = green.text_len().into();
+    let mut out = Vec::with_capacity(text_len.saturating_mul(3).max(64));
     encode_node(green, &mut out);
     out
 }
@@ -29,13 +30,15 @@ fn encode_node(node: &rowan::GreenNodeData, out: &mut Vec<u8>) {
 }
 
 pub fn decode_green(bytes: &[u8]) -> Option<GreenNode> {
-    let mut builder = GreenNodeBuilder::new();
-    let mut pos = 0;
-    decode_element(bytes, &mut pos, &mut builder, true)?;
-    if pos != bytes.len() {
-        return None;
-    }
-    Some(builder.finish())
+    crate::with_node_cache(|cache| {
+        let mut builder = GreenNodeBuilder::with_cache(cache);
+        let mut pos = 0;
+        decode_element(bytes, &mut pos, &mut builder, true)?;
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(builder.finish())
+    })
 }
 
 fn read_u16(bytes: &[u8], pos: &mut usize) -> Option<u16> {
@@ -53,7 +56,7 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 fn decode_element(
     bytes: &[u8],
     pos: &mut usize,
-    builder: &mut GreenNodeBuilder<'static>,
+    builder: &mut GreenNodeBuilder<'_>,
     must_be_node: bool,
 ) -> Option<()> {
     let tag = *bytes.get(*pos)?;

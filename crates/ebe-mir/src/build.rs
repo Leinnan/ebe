@@ -54,6 +54,11 @@ impl Source {
         Source { label: label.to_string(), line_starts }
     }
 
+    /// Construct from precomputed line start byte offsets (avoiding materialising a full-file string).
+    pub fn from_line_starts(label: &str, line_starts: Vec<u32>) -> Source {
+        Source { label: label.to_string(), line_starts }
+    }
+
     /// The lines of the file that `span` covers, for the debug information of a body.
     fn lines(&self, span: Span) -> Lines {
         let first = self.line_starts.partition_point(|start| *start <= span.0).max(1) - 1;
@@ -120,7 +125,7 @@ struct Builder<'a> {
     env: &'a Env,
     hir: &'a hir::Body,
     source: &'a Source,
-    lang: Option<LangItems>,
+    lang: Option<&'a LangItems>,
     locals: Vec<LocalDecl>,
     blocks: Vec<Block>,
     cur: BlockIdx,
@@ -138,12 +143,22 @@ struct Builder<'a> {
 }
 
 pub fn lower_body(hir: &hir::Body, env: &Env, source: &Source) -> (Body, Vec<Diagnostic>) {
+    let lang = LangItems::find(env);
+    lower_body_with_lang(hir, env, source, lang.as_ref())
+}
+
+pub fn lower_body_with_lang(
+    hir: &hir::Body,
+    env: &Env,
+    source: &Source,
+    lang: Option<&LangItems>,
+) -> (Body, Vec<Diagnostic>) {
     let mut b = Builder {
         const_data: std::collections::HashSet::new(),
         env,
         hir,
         source,
-        lang: LangItems::find(env),
+        lang,
         locals: Vec::new(),
         blocks: Vec::new(),
         cur: 0,
@@ -453,7 +468,7 @@ impl<'a> Builder<'a> {
             default: ok,
         });
         self.start(fail);
-        match self.lang.clone() {
+        match self.lang {
             Some(lang) => {
                 let never = self.raw_local(Ty::Never);
                 let at = self.here();
@@ -471,7 +486,7 @@ impl<'a> Builder<'a> {
 
     /// Build a closure value: its code, and the variables it captures moved to the heap.
     fn make_closure(&mut self, index: u32, captures: &[hir::LocalId], ty: &Ty, dest: &Place) {
-        let Some(lang) = self.lang.clone() else {
+        let Some(lang) = self.lang else {
             self.error(self.span, "closures need the core library, which is not available");
             return;
         };
@@ -633,7 +648,7 @@ impl<'a> Builder<'a> {
             default: fail,
         });
         self.start(fail);
-        match self.lang.clone() {
+        match self.lang {
             Some(lang) => {
                 let never = self.raw_local(Ty::Never);
                 let at = self.here();
@@ -1139,7 +1154,7 @@ impl<'a> Builder<'a> {
                 }
                 let resume = self.cur;
                 self.start(fail);
-                match self.lang.clone() {
+                match self.lang {
                     Some(lang) => {
                         let never = self.raw_local(Ty::Never);
                         let at = self.here();
@@ -1190,7 +1205,7 @@ impl<'a> Builder<'a> {
             }
             ExprKind::Static(id) => {
                 // where the value is: the core library makes it on the first use
-                let (Some(sig), Some(lang)) = (self.env.static_sig(*id), self.lang.clone()) else {
+                let (Some(sig), Some(lang)) = (self.env.static_sig(*id), self.lang) else {
                     self.diags.push(Diagnostic::error(span, "internal error: a static without the core library"));
                     return;
                 };
@@ -1746,13 +1761,13 @@ impl<'a> Builder<'a> {
         dest: &Place,
         span: Span,
     ) {
-        let Some(lang) = self.lang.clone() else {
+        let Some(lang) = self.lang else {
             self.error(span, "formatting needs the core library, which is not available");
             return;
         };
         let string_ty = Ty::Adt(lang.string, Vec::new());
         if matches!(kind, FormatKind::AssertEq | FormatKind::AssertNe) {
-            self.lower_assert_cmp(kind == FormatKind::AssertNe, args, dest, span, &lang);
+            self.lower_assert_cmp(kind == FormatKind::AssertNe, args, dest, span, lang);
             return;
         }
         let mut args = args;
@@ -1801,7 +1816,7 @@ impl<'a> Builder<'a> {
             }
             if let Some(arg) = args.get(i) {
                 if let Some(spec) = specs.get(i).filter(|s| !s.is_plain()) {
-                    self.format_with_spec(spec, *arg, sref, &lang, span);
+                    self.format_with_spec(spec, *arg, sref, lang, span);
                     continue;
                 }
                 let glue = if specs.get(i).is_some_and(|s| s.debug) { Glue::Debug } else { Glue::Fmt };

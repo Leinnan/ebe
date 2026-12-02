@@ -68,7 +68,9 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 7] = [
+    pub const COUNT: usize = 7;
+
+    pub const ALL: [Stage; Self::COUNT] = [
         Stage::Syntax,
         Stage::Items,
         Stage::Packages,
@@ -77,6 +79,10 @@ impl Stage {
         Stage::Instances,
         Stage::Links,
     ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 
     fn table(self) -> TableDefinition<'static, &'static str, &'static [u8]> {
         TableDefinition::new(match self {
@@ -95,7 +101,7 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 
 /// Bump when the on-disk format of any table changes.
-const SCHEMA_VERSION: u32 = 20;
+const SCHEMA_VERSION: u32 = 23;
 
 /// Identity and change timestamps from a single metadata read. On Windows `device` and
 /// `inode` are zero and `changed` is the creation time.
@@ -381,6 +387,25 @@ impl Cache {
         table.get(key).ok()?.map(|v| v.value().to_vec())
     }
 
+    /// Open a single read transaction to serve multiple lookups without repeating
+    /// transaction setup.
+    pub fn read_session(&self) -> Option<ReadSession> {
+        Some(ReadSession { txn: self.db().begin_read().ok()? })
+    }
+
+    /// Look up an entry and decode its payload in place when its fingerprint matches `expected`.
+    pub fn get_if<T>(
+        &self,
+        stage: Stage,
+        key: &str,
+        expected: Hash,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        let txn = self.db().begin_read().ok()?;
+        let table = txn.open_table(stage.table()).ok()?;
+        get_if_from_table(&table, key, expected, decode)
+    }
+
     /// Look up an entry; returns its fingerprint and payload.
     pub fn get(&self, stage: Stage, key: &str) -> Option<(Hash, Vec<u8>)> {
         let txn = self.db().begin_read().ok()?;
@@ -412,13 +437,18 @@ impl Cache {
             return Ok(());
         }
         let txn = self.begin()?;
+        let mut buf: Vec<u8> = Vec::new();
         for stage in Stage::ALL {
+            if !entries.iter().any(|e| e.stage == stage) {
+                continue;
+            }
             let mut table = txn.open_table(stage.table()).map_err(err)?;
             for e in entries.iter().filter(|e| e.stage == stage) {
-                let mut value = Vec::with_capacity(32 + e.payload.len());
-                value.extend_from_slice(&e.fingerprint);
-                value.extend_from_slice(&e.payload);
-                table.insert(e.key.as_str(), value.as_slice()).map_err(err)?;
+                buf.clear();
+                buf.reserve(32 + e.payload.len());
+                buf.extend_from_slice(&e.fingerprint);
+                buf.extend_from_slice(&e.payload);
+                table.insert(e.key.as_str(), buf.as_slice()).map_err(err)?;
             }
         }
         txn.commit().map_err(err)
@@ -506,15 +536,26 @@ impl Cache {
     }
 
     pub fn put_files(&self, records: &[(String, FileRecord)]) -> Result<(), String> {
-        if records.is_empty() {
+        self.put_files_and_id(records, None)
+    }
+
+    /// Write file records and optionally advance `next_file_id` in one transaction.
+    pub fn put_files_and_id(&self, records: &[(String, FileRecord)], next_file_id: Option<u32>) -> Result<(), String> {
+        if records.is_empty() && next_file_id.is_none() {
             return Ok(());
         }
         let txn = self.begin()?;
         {
-            let mut table = txn.open_table(FILES).map_err(err)?;
-            for (path, record) in records {
-                let bytes = postcard::to_stdvec(record).map_err(err)?;
-                table.insert(path.as_str(), bytes.as_slice()).map_err(err)?;
+            if !records.is_empty() {
+                let mut table = txn.open_table(FILES).map_err(err)?;
+                for (path, record) in records {
+                    let bytes = postcard::to_stdvec(record).map_err(err)?;
+                    table.insert(path.as_str(), bytes.as_slice()).map_err(err)?;
+                }
+            }
+            if let Some(id) = next_file_id {
+                let mut meta = txn.open_table(META).map_err(err)?;
+                meta.insert("next_file_id", id.to_le_bytes().as_slice()).map_err(err)?;
             }
         }
         txn.commit().map_err(err)
@@ -536,6 +577,58 @@ impl Cache {
         }
         txn.commit().map_err(err)
     }
+}
+
+/// A single `redb` read transaction reused across many stage lookups.
+pub struct ReadSession {
+    txn: redb::ReadTransaction,
+}
+
+impl ReadSession {
+    pub fn stage(&self, stage: Stage) -> Option<StageReader> {
+        Some(StageReader { table: self.txn.open_table(stage.table()).ok()? })
+    }
+
+    pub fn get_if<T>(
+        &self,
+        stage: Stage,
+        key: &str,
+        expected: Hash,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        let table = self.txn.open_table(stage.table()).ok()?;
+        get_if_from_table(&table, key, expected, decode)
+    }
+}
+
+/// A single opened stage table within a `ReadSession`.
+pub struct StageReader {
+    table: redb::ReadOnlyTable<&'static str, &'static [u8]>,
+}
+
+impl StageReader {
+    pub fn get_if<T>(
+        &self,
+        key: &str,
+        expected: Hash,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        get_if_from_table(&self.table, key, expected, decode)
+    }
+}
+
+fn get_if_from_table<T>(
+    table: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    key: &str,
+    expected: Hash,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let guard = table.get(key).ok()??;
+    let bytes = guard.value();
+    if bytes.len() < 32 || bytes[..32] != expected {
+        return None;
+    }
+    decode(&bytes[32..])
 }
 
 impl Drop for Cache {

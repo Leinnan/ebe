@@ -45,44 +45,66 @@ impl<'a> Layouts<'a> {
     }
 
     pub fn of(&mut self, ty: &Ty) -> Layout {
+        // Fast-path every O(1) type without hashing or allocating a HashMap key.
+        match ty {
+            Ty::Int(i) => {
+                let bytes = (i.bits() / 8) as u64;
+                return Layout { size: bytes, align: bytes };
+            }
+            Ty::Float(FloatTy::F32) | Ty::Char => return Layout { size: 4, align: 4 },
+            Ty::Float(FloatTy::F64) => return Layout { size: 8, align: 8 },
+            Ty::Bool => return Layout { size: 1, align: 1 },
+            Ty::Ref(inner, _) | Ty::Ptr(inner) => {
+                let p = ptr_size();
+                return if matches!(**inner, Ty::Dyn(_)) {
+                    Layout { size: 2 * p, align: p }
+                } else {
+                    Layout { size: p, align: p }
+                };
+            }
+            Ty::FnPtr(..) => {
+                let p = ptr_size();
+                return Layout { size: p, align: p };
+            }
+            Ty::Str | Ty::Slice(..) => {
+                let p = ptr_size();
+                return Layout { size: 2 * p, align: p };
+            }
+            Ty::Unit | Ty::Never | Ty::Error | Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Dyn(_) => {
+                return Layout { size: 0, align: 1 };
+            }
+            Ty::Array(..) | Ty::Adt(..) => {}
+        }
         if let Some(l) = self.cache.get(ty) {
             return *l;
         }
         let layout = match ty {
-            Ty::Int(i) => {
-                let bytes = (i.bits() / 8) as u64;
-                Layout { size: bytes, align: bytes }
-            }
-            Ty::Float(FloatTy::F32) | Ty::Char => Layout { size: 4, align: 4 },
-            Ty::Float(FloatTy::F64) => Layout { size: 8, align: 8 },
-            Ty::Bool => Layout { size: 1, align: 1 },
-            // a pointer to a `dyn` value: the address of the value and of its method table
-            _ if ty.is_fat_pointer() => Layout { size: 2 * ptr_size(), align: ptr_size() },
-            Ty::Ref(..) | Ty::Ptr(_) | Ty::FnPtr(..) => Layout { size: ptr_size(), align: ptr_size() },
-            Ty::Str | Ty::Slice(..) => Layout { size: 2 * ptr_size(), align: ptr_size() },
             Ty::Array(elem, n) => {
                 let e = self.of(elem);
                 Layout { size: e.size * n, align: e.align.max(1) }
             }
             Ty::Adt(..) => self.adt(ty).layout,
-            Ty::Unit | Ty::Never | Ty::Error | Ty::Param(_) | Ty::Infer(_) | Ty::Proj(_) | Ty::Dyn(_) => {
-                Layout { size: 0, align: 1 }
-            }
+            _ => unreachable!(),
         };
         self.cache.insert(ty.clone(), layout);
         layout
     }
 
-    pub fn adt(&mut self, ty: &Ty) -> AdtLayout {
-        if let Some(l) = self.adts.get(ty) {
-            return l.clone();
+    pub fn adt(&mut self, ty: &Ty) -> &AdtLayout {
+        static EMPTY: std::sync::OnceLock<AdtLayout> = std::sync::OnceLock::new();
+        let empty = || EMPTY.get_or_init(|| AdtLayout {
+            layout: Layout { size: 0, align: 1 },
+            offsets: vec![Vec::new()],
+        });
+        if self.adts.contains_key(ty) {
+            return &self.adts[ty];
         }
         let Ty::Adt(id, targs) = ty else {
-            return AdtLayout { layout: Layout { size: 0, align: 1 }, offsets: vec![Vec::new()] };
+            return empty();
         };
         let env = self.env;
         let Some(def) = env.adt(*id) else {
-            return AdtLayout { layout: Layout { size: 0, align: 1 }, offsets: vec![Vec::new()] };
+            return empty();
         };
         let place_fields = |this: &mut Self, start: u64, fields: &[ebe_sema::scope::FieldDef]| {
             let mut offset = start;
@@ -118,8 +140,7 @@ impl<'a> Layouts<'a> {
                 AdtLayout { layout: Layout { size: align_up(size, align), align }, offsets: all }
             }
         };
-        self.adts.insert(ty.clone(), result.clone());
-        result
+        self.adts.entry(ty.clone()).or_insert(result)
     }
 
     /// The scalars a value is made of, with their byte offsets, for passing it to C. `None`

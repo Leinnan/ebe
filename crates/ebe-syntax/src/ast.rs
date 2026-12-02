@@ -16,7 +16,7 @@ fn child<N: AstNode>(parent: &SyntaxNode) -> Option<N> {
     parent.children().find_map(N::cast)
 }
 
-fn children<N: AstNode>(parent: &SyntaxNode) -> impl Iterator<Item = N> {
+fn children<N: AstNode + 'static>(parent: &SyntaxNode) -> impl Iterator<Item = N> + use<N> {
     parent.children().filter_map(N::cast)
 }
 
@@ -498,7 +498,7 @@ impl GenericParam {
     }
     /// The traits after the colon of `T: A + B`.
     pub fn bounds(&self) -> impl Iterator<Item = TypeBound> {
-        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| l.bounds().collect::<Vec<_>>())
+        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| children::<TypeBound>(&l.0))
     }
 }
 
@@ -548,7 +548,7 @@ impl WherePred {
         child(&self.0)
     }
     pub fn bounds(&self) -> impl Iterator<Item = TypeBound> {
-        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| l.bounds().collect::<Vec<_>>())
+        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| children::<TypeBound>(&l.0))
     }
 }
 
@@ -576,7 +576,7 @@ impl Trait {
     }
     /// The traits after the colon of `trait Ord: Eq`.
     pub fn supertraits(&self) -> impl Iterator<Item = TypeBound> {
-        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| l.bounds().collect::<Vec<_>>())
+        child::<TypeBoundList>(&self.0).into_iter().flat_map(|l| children::<TypeBound>(&l.0))
     }
     pub fn where_clause(&self) -> Option<WhereClause> {
         child(&self.0)
@@ -602,7 +602,7 @@ impl AssocType {
     }
     /// What a trait says of the type after `:`.
     pub fn bounds(&self) -> impl Iterator<Item = TypeBound> {
-        child::<TypeBoundList>(&self.0).into_iter().flat_map(|list| list.bounds().collect::<Vec<_>>())
+        child::<TypeBoundList>(&self.0).into_iter().flat_map(|list| children::<TypeBound>(&list.0))
     }
 }
 
@@ -633,7 +633,7 @@ impl Struct {
         child(&self.0)
     }
     pub fn fields(&self) -> impl Iterator<Item = Field> {
-        child::<FieldList>(&self.0).into_iter().flat_map(|l| l.fields().collect::<Vec<_>>())
+        child::<FieldList>(&self.0).into_iter().flat_map(|l| children::<Field>(&l.0))
     }
 }
 
@@ -660,9 +660,7 @@ impl Enum {
         child(&self.0)
     }
     pub fn variants(&self) -> impl Iterator<Item = Variant> {
-        child::<VariantList>(&self.0)
-            .into_iter()
-            .flat_map(|l| children::<Variant>(&l.0).collect::<Vec<_>>())
+        child::<VariantList>(&self.0).into_iter().flat_map(|l| children::<Variant>(&l.0))
     }
 }
 
@@ -910,15 +908,19 @@ pub fn parse_literal(kind: SyntaxKind, text: &str) -> Result<LiteralKind, String
         TRUE_KW => Ok(LiteralKind::Bool(true)),
         FALSE_KW => Ok(LiteralKind::Bool(false)),
         INT => {
-            let clean: String = text.chars().filter(|c| *c != '_').collect();
-            let (digits, radix) = if let Some(rest) = clean.strip_prefix("0x") {
-                (rest.to_string(), 16)
-            } else if let Some(rest) = clean.strip_prefix("0b") {
-                (rest.to_string(), 2)
-            } else if let Some(rest) = clean.strip_prefix("0o") {
-                (rest.to_string(), 8)
+            let clean: std::borrow::Cow<'_, str> = if text.contains('_') {
+                std::borrow::Cow::Owned(text.chars().filter(|c| *c != '_').collect())
             } else {
-                (clean.clone(), 10)
+                std::borrow::Cow::Borrowed(text)
+            };
+            let (digits, radix) = if let Some(rest) = clean.strip_prefix("0x") {
+                (rest, 16)
+            } else if let Some(rest) = clean.strip_prefix("0b") {
+                (rest, 2)
+            } else if let Some(rest) = clean.strip_prefix("0o") {
+                (rest, 8)
+            } else {
+                (clean.as_ref(), 10)
             };
             let split = digits
                 .char_indices()
@@ -931,12 +933,16 @@ pub fn parse_literal(kind: SyntaxKind, text: &str) -> Result<LiteralKind, String
             Ok(LiteralKind::Int { value, suffix })
         }
         FLOAT => {
-            let clean: String = text.chars().filter(|c| *c != '_').collect();
+            let clean: std::borrow::Cow<'_, str> = if text.contains('_') {
+                std::borrow::Cow::Owned(text.chars().filter(|c| *c != '_').collect())
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
             let (num, suffix) = match clean.strip_suffix("f32") {
                 Some(n) => (n, Some("f32".to_string())),
                 None => match clean.strip_suffix("f64") {
                     Some(n) => (n, Some("f64".to_string())),
-                    None => (clean.as_str(), None),
+                    None => (clean.as_ref(), None),
                 },
             };
             let value: f64 = num.parse().map_err(|_| "invalid float literal".to_string())?;
@@ -1000,7 +1006,7 @@ impl StructExpr {
     pub fn fields(&self) -> impl Iterator<Item = StructExprField> {
         child::<StructExprFieldList>(&self.0)
             .into_iter()
-            .flat_map(|l| children::<StructExprField>(&l.0).collect::<Vec<_>>())
+            .flat_map(|l| children::<StructExprField>(&l.0))
     }
 }
 
@@ -1058,15 +1064,14 @@ impl IfExpr {
     }
     pub fn then_branch(&self) -> Option<BlockExpr> {
         let else_tok = token(&self.0, ELSE_KW);
-        let blocks: Vec<SyntaxNode> = self
-            .0
+        self.0
             .children()
             .filter(|c| match &else_tok {
                 Some(e) => c.text_range().end() <= e.text_range().start(),
                 None => true,
             })
-            .collect();
-        blocks.into_iter().rev().find_map(BlockExpr::cast)
+            .filter_map(BlockExpr::cast)
+            .last()
     }
     pub fn else_branch(&self) -> Option<ElseBranch> {
         let else_tok = token(&self.0, ELSE_KW)?;
@@ -1094,9 +1099,7 @@ impl MatchExpr {
         child(&self.0)
     }
     pub fn arms(&self) -> impl Iterator<Item = MatchArm> {
-        child::<MatchArmList>(&self.0)
-            .into_iter()
-            .flat_map(|l| children::<MatchArm>(&l.0).collect::<Vec<_>>())
+        child::<MatchArmList>(&self.0).into_iter().flat_map(|l| children::<MatchArm>(&l.0))
     }
 }
 
@@ -1198,8 +1201,10 @@ impl WhileExpr {
         child(&self.0)
     }
     pub fn cond(&self) -> Option<Expr> {
-        let exprs: Vec<Expr> = children(&self.0).collect();
-        if exprs.len() >= 2 { exprs.into_iter().next() } else { None }
+        let mut exprs = children(&self.0);
+        let first = exprs.next()?;
+        exprs.next()?;
+        Some(first)
     }
     pub fn body(&self) -> Option<BlockExpr> {
         self.0.children().filter_map(BlockExpr::cast).last()
@@ -1248,8 +1253,10 @@ impl ForExpr {
         child(&self.0)
     }
     pub fn iterable(&self) -> Option<Expr> {
-        let exprs: Vec<Expr> = children(&self.0).collect();
-        if exprs.len() >= 2 { exprs.into_iter().next() } else { None }
+        let mut exprs = children(&self.0);
+        let first = exprs.next()?;
+        exprs.next()?;
+        Some(first)
     }
     pub fn body(&self) -> Option<BlockExpr> {
         self.0.children().filter_map(BlockExpr::cast).last()
@@ -1348,13 +1355,12 @@ impl BinExpr {
             .find(|t| !t.kind().is_trivia())
     }
     pub fn op(&self) -> Option<BinaryOp> {
-        let toks: Vec<SyntaxToken> = self
+        let mut toks = self
             .0
             .children_with_tokens()
             .filter_map(|e| e.into_token())
-            .filter(|t| !t.kind().is_trivia())
-            .collect();
-        let first = toks.first()?;
+            .filter(|t| !t.kind().is_trivia());
+        let first = toks.next()?;
         Some(match first.kind() {
             PLUS => BinaryOp::Add,
             MINUS => BinaryOp::Sub,
@@ -1365,16 +1371,22 @@ impl BinExpr {
             PIPE => BinaryOp::BitOr,
             CARET => BinaryOp::BitXor,
             SHL => BinaryOp::Shl,
-            GT if toks.len() >= 3 && toks[1].kind() == GT && toks[2].kind() == EQ => {
-                BinaryOp::AssignOp(ArithOp::Shr)
-            }
-            GT if toks.len() >= 2 && toks[1].kind() == EQ => BinaryOp::Ge,
-            GT if toks.len() >= 2 => BinaryOp::Shr,
+            GT => match toks.next().map(|t| t.kind()) {
+                Some(GT) => {
+                    if toks.next().is_some_and(|t| t.kind() == EQ) {
+                        BinaryOp::AssignOp(ArithOp::Shr)
+                    } else {
+                        BinaryOp::Shr
+                    }
+                }
+                Some(EQ) => BinaryOp::Ge,
+                Some(_) => BinaryOp::Shr,
+                None => BinaryOp::Gt,
+            },
             EQ2 => BinaryOp::Eq,
             NEQ => BinaryOp::Ne,
             LT => BinaryOp::Lt,
             LE => BinaryOp::Le,
-            GT => BinaryOp::Gt,
             GE => BinaryOp::Ge,
             AMP2 => BinaryOp::And,
             PIPE2 => BinaryOp::Or,
@@ -1401,7 +1413,7 @@ impl CallExpr {
         child(&self.0)
     }
     pub fn args(&self) -> impl Iterator<Item = Expr> {
-        self.arg_list().into_iter().flat_map(|l| l.args().collect::<Vec<_>>())
+        self.arg_list().into_iter().flat_map(|l| children::<Expr>(&l.0))
     }
 }
 
@@ -1425,7 +1437,7 @@ impl MethodCallExpr {
         child(&self.0)
     }
     pub fn args(&self) -> impl Iterator<Item = Expr> {
-        self.arg_list().into_iter().flat_map(|l| l.args().collect::<Vec<_>>())
+        self.arg_list().into_iter().flat_map(|l| children::<Expr>(&l.0))
     }
 }
 

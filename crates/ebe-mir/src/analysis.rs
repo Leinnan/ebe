@@ -15,40 +15,76 @@ use crate::mir::*;
 
 #[derive(Clone, PartialEq)]
 struct State {
-    init: Vec<bool>,
-    uninit: Vec<bool>,
-    /// The local was moved out (as opposed to never initialised); only for diagnostics.
-    moved: Vec<bool>,
+    words: usize,
+    /// Three packed bitsets stored back-to-back in one allocation:
+    /// `[0..words]` = init, `[words..2*words]` = uninit, `[2*words..3*words]` = moved.
+    bits: Vec<u64>,
 }
 
 impl State {
+    fn new_all_uninit(n: usize) -> Self {
+        let words = n.div_ceil(64);
+        let mut bits = vec![0u64; words * 3];
+        if words > 0 {
+            for w in &mut bits[words..2 * words] {
+                *w = !0u64;
+            }
+            let rem = n % 64;
+            if rem != 0 {
+                bits[2 * words - 1] = (1u64 << rem) - 1;
+            }
+        }
+        State { words, bits }
+    }
+
+    #[inline]
+    fn is_init(&self, l: LocalIdx) -> bool {
+        let i = l as usize;
+        (self.bits[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    fn is_uninit(&self, l: LocalIdx) -> bool {
+        let i = l as usize;
+        (self.bits[self.words + (i >> 6)] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    fn is_moved(&self, l: LocalIdx) -> bool {
+        let i = l as usize;
+        (self.bits[2 * self.words + (i >> 6)] & (1u64 << (i & 63))) != 0
+    }
+
     fn join(&mut self, other: &State) -> bool {
         let mut changed = false;
-        for i in 0..self.init.len() {
-            for (a, b) in [
-                (&mut self.init[i], other.init[i]),
-                (&mut self.uninit[i], other.uninit[i]),
-                (&mut self.moved[i], other.moved[i]),
-            ] {
-                if b && !*a {
-                    *a = true;
-                    changed = true;
-                }
+        for (a, &b) in self.bits.iter_mut().zip(&other.bits) {
+            let next = *a | b;
+            if next != *a {
+                *a = next;
+                changed = true;
             }
         }
         changed
     }
 
+    #[inline]
     fn set_init(&mut self, l: LocalIdx) {
-        self.init[l as usize] = true;
-        self.uninit[l as usize] = false;
-        self.moved[l as usize] = false;
+        let i = l as usize;
+        let w = i >> 6;
+        let mask = 1u64 << (i & 63);
+        self.bits[w] |= mask;
+        self.bits[self.words + w] &= !mask;
+        self.bits[2 * self.words + w] &= !mask;
     }
 
+    #[inline]
     fn set_moved(&mut self, l: LocalIdx) {
-        self.init[l as usize] = false;
-        self.uninit[l as usize] = true;
-        self.moved[l as usize] = true;
+        let i = l as usize;
+        let w = i >> 6;
+        let mask = 1u64 << (i & 63);
+        self.bits[w] &= !mask;
+        self.bits[self.words + w] |= mask;
+        self.bits[2 * self.words + w] |= mask;
     }
 }
 
@@ -106,43 +142,43 @@ fn rvalue_uses(rv: &Rvalue, out: &mut Vec<(LocalIdx, UseKind)>) {
     }
 }
 
-/// Uses performed by a statement, and the whole local it initialises, if any.
-fn stmt_effects(stmt: &Stmt) -> (Vec<(LocalIdx, UseKind)>, Option<LocalIdx>) {
-    let mut uses = Vec::new();
+/// Uses performed by a statement (appended into `uses`), and the whole local it initialises, if any.
+fn stmt_effects(stmt: &Stmt, uses: &mut Vec<(LocalIdx, UseKind)>) -> Option<LocalIdx> {
+    uses.clear();
     match stmt {
         Stmt::Assign(dest, rv) => {
-            rvalue_uses(rv, &mut uses);
+            rvalue_uses(rv, uses);
             if dest.proj.is_empty() {
-                (uses, Some(dest.local))
+                Some(dest.local)
             } else {
-                place_uses(dest, &mut uses);
-                (uses, None)
+                place_uses(dest, uses);
+                None
             }
         }
         Stmt::Forget(l) => {
             uses.push((*l, UseKind::Move));
-            (uses, None)
+            None
         }
     }
 }
 
-fn term_effects(term: &Term) -> (Vec<(LocalIdx, UseKind)>, Option<LocalIdx>) {
-    let mut uses = Vec::new();
+fn term_effects(term: &Term, uses: &mut Vec<(LocalIdx, UseKind)>) -> Option<LocalIdx> {
+    uses.clear();
     match term {
         Term::Switch { value, .. } => {
-            operand_uses(value, &mut uses);
-            (uses, None)
+            operand_uses(value, uses);
+            None
         }
         Term::Call { callee, args, dest, .. } => {
             if let Callee::Ptr(op) | Callee::Value(op) = callee {
-                operand_uses(op, &mut uses);
+                operand_uses(op, uses);
             }
-            args.iter().for_each(|a| operand_uses(a, &mut uses));
+            args.iter().for_each(|a| operand_uses(a, uses));
             if dest.proj.is_empty() {
-                (uses, Some(dest.local))
+                Some(dest.local)
             } else {
-                place_uses(dest, &mut uses);
-                (uses, None)
+                place_uses(dest, uses);
+                None
             }
         }
         Term::Drop { place, .. } => {
@@ -151,11 +187,11 @@ fn term_effects(term: &Term) -> (Vec<(LocalIdx, UseKind)>, Option<LocalIdx>) {
                 // local is gone either way.
                 uses.push((place.local, UseKind::Move));
             } else {
-                place_uses(place, &mut uses);
+                place_uses(place, uses);
             }
-            (uses, None)
+            None
         }
-        Term::Goto(_) | Term::Return | Term::Unreachable => (uses, None),
+        Term::Goto(_) | Term::Return | Term::Unreachable => None,
     }
 }
 
@@ -177,62 +213,95 @@ enum DropDecision {
     Flag,
 }
 
+fn collect_move_sites(body: &Body) -> Vec<(LocalIdx, Span)> {
+    let mut move_sites = Vec::new();
+    let mut uses = Vec::new();
+    for block in &body.blocks {
+        for (stmt, &span) in block.stmts.iter().zip(&block.spans) {
+            stmt_effects(stmt, &mut uses);
+            move_sites.extend(
+                uses.iter().filter(|(_, kind)| *kind == UseKind::Move).map(|(l, _)| (*l, span)),
+            );
+        }
+        let whole_drop = matches!(&block.term, Term::Drop { place, .. } if place.proj.is_empty());
+        if !whole_drop {
+            term_effects(&block.term, &mut uses);
+            move_sites.extend(
+                uses.iter()
+                    .filter(|(_, kind)| *kind == UseKind::Move)
+                    .map(|(l, _)| (*l, block.term_span)),
+            );
+        }
+    }
+    move_sites
+}
+
 pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
     let n = body.locals.len();
-    let mut entry = State { init: vec![false; n], uninit: vec![true; n], moved: vec![false; n] };
+    let mut entry = State::new_all_uninit(n);
     for l in 1..=body.arg_count {
         entry.set_init(l);
     }
 
     // --- fixpoint ---------------------------------------------------------------------------
-    let mut in_states: Vec<Option<State>> = vec![None; body.blocks.len()];
+    let n_blocks = body.blocks.len();
+    let mut in_states: Vec<Option<State>> = vec![None; n_blocks];
     in_states[0] = Some(entry);
-    let mut work: Vec<BlockIdx> = vec![0];
-    while let Some(b) = work.pop() {
-        let mut state = in_states[b as usize].clone().expect("visited block has a state");
-        let block = &body.blocks[b as usize];
+    let mut work: std::collections::VecDeque<BlockIdx> = std::collections::VecDeque::with_capacity(n_blocks);
+    let mut in_work = vec![0u64; n_blocks.div_ceil(64)];
+    work.push_back(0);
+    in_work[0] |= 1;
+    let mut uses: Vec<(LocalIdx, UseKind)> = Vec::with_capacity(16);
+    let mut state = State::new_all_uninit(n);
+    while let Some(b) = work.pop_front() {
+        let bi = b as usize;
+        in_work[bi >> 6] &= !(1u64 << (bi & 63));
+        let existing = in_states[bi].as_ref().expect("visited block has a state");
+        state.bits.copy_from_slice(&existing.bits);
+        let block = &body.blocks[bi];
         for stmt in &block.stmts {
-            let (uses, init) = stmt_effects(stmt);
+            let init = stmt_effects(stmt, &mut uses);
             apply(&mut state, &uses, init);
         }
-        let (uses, init) = term_effects(&block.term);
+        let init = term_effects(&block.term, &mut uses);
         apply(&mut state, &uses, init);
-        for succ in block.term.successors() {
-            match &mut in_states[succ as usize] {
-                Some(existing) => {
-                    if existing.join(&state) {
-                        work.push(succ);
-                    }
-                }
+        block.term.for_each_successor(|succ| {
+            let si = succ as usize;
+            let changed = match &mut in_states[si] {
+                Some(existing) => existing.join(&state),
                 slot @ None => {
                     *slot = Some(state.clone());
-                    work.push(succ);
+                    true
+                }
+            };
+            if changed {
+                let word = &mut in_work[si >> 6];
+                let mask = 1u64 << (si & 63);
+                if (*word & mask) == 0 {
+                    *word |= mask;
+                    work.push_back(succ);
                 }
             }
-        }
+        });
     }
 
     // --- diagnostics and drop decisions -----------------------------------------------------
-    // every place a named value is moved away from, to point at from a later use
-    let mut move_sites: Vec<(LocalIdx, Span)> = Vec::new();
-    for block in &body.blocks {
-        let stmts = block.stmts.iter().zip(&block.spans).map(|(s, span)| (stmt_effects(s).0, *span));
-        let whole_drop = matches!(&block.term, Term::Drop { place, .. } if place.proj.is_empty());
-        let term = (!whole_drop).then(|| (term_effects(&block.term).0, block.term_span));
-        for (uses, span) in stmts.chain(term) {
-            move_sites.extend(
-                uses.iter().filter(|(_, kind)| *kind == UseKind::Move).map(|(l, _)| (*l, span)),
-            );
-        }
-    }
+    // Computed lazily only if an actual use-of-moved-value diagnostic is emitted.
+    let mut move_sites: Option<Vec<(LocalIdx, Span)>> = None;
     let mut diags = Vec::new();
     let mut reported: HashSet<(LocalIdx, Span)> = HashSet::new();
     let mut decisions: HashMap<BlockIdx, DropDecision> = HashMap::new();
     let mut flagged: BTreeSet<LocalIdx> = BTreeSet::new();
+    let mut has_dead_drop = false;
+    let mut has_unreachable = false;
     let zero_sized = |ty: &Ty| matches!(ty, Ty::Unit | Ty::Never | Ty::Error);
 
     for (b, block) in body.blocks.iter().enumerate() {
-        let Some(mut state) = in_states[b].clone() else { continue };
+        let Some(existing) = in_states[b].as_ref() else {
+            has_unreachable = true;
+            continue;
+        };
+        state.bits.copy_from_slice(&existing.bits);
         let mut check = |state: &State, uses: &[(LocalIdx, UseKind)], span: Span, is_drop: bool| {
             for (l, kind) in uses {
                 // The implicit drop at scope exit is not a user-visible use.
@@ -240,15 +309,16 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
                     continue;
                 }
                 let i = *l as usize;
-                if !state.uninit[i] || zero_sized(&body.locals[i].ty) {
+                if !state.is_uninit(*l) || zero_sized(&body.locals[i].ty) {
                     continue;
                 }
                 if !reported.insert((*l, span)) {
                     continue;
                 }
                 let name = body.locals[i].name.clone();
-                let moved = state.moved[i];
-                let msg = match (name, state.moved[i], state.init[i]) {
+                let moved = state.is_moved(*l);
+                let init = state.is_init(*l);
+                let msg = match (name, moved, init) {
                     (Some(n), true, false) => format!("use of moved value `{n}`"),
                     (Some(n), true, true) => format!(
                         "use of possibly moved value `{n}`: it is moved on another path or in a previous loop iteration"
@@ -259,12 +329,13 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
                 };
                 let mut diag = Diagnostic::error(span, msg);
                 if moved {
+                    let sites = move_sites.get_or_insert_with(|| collect_move_sites(body));
                     // the move that reaches this use: the last one written before it, or the
                     // use itself when a loop brings the moved value back around
-                    let before = move_sites.iter().filter(|(local, at)| local == l && at.0 < span.0);
+                    let before = sites.iter().filter(|(local, at)| local == l && at.0 < span.0);
                     match before.max_by_key(|(_, at)| at.0) {
                         Some((_, at)) => diag = diag.with_note(*at, "the value was moved here"),
-                        None if move_sites.contains(&(*l, span)) => {
+                        None if sites.contains(&(*l, span)) => {
                             diag = diag
                                 .with_note(span, "the value was moved here, the previous time around the loop");
                         }
@@ -275,30 +346,54 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
             }
         };
         for (stmt, span) in block.stmts.iter().zip(&block.spans) {
-            let (uses, init) = stmt_effects(stmt);
+            let init = stmt_effects(stmt, &mut uses);
             let is_forget = matches!(stmt, Stmt::Forget(_));
             check(&state, &uses, *span, is_forget);
             apply(&mut state, &uses, init);
         }
-        let (uses, _) = term_effects(&block.term);
+        term_effects(&block.term, &mut uses);
         let whole_drop = matches!(&block.term, Term::Drop { place, .. } if place.proj.is_empty());
         check(&state, &uses, block.term_span, whole_drop);
         if let Term::Drop { place, .. } = &block.term
-            && place.proj.is_empty() {
-                let i = place.local as usize;
-                let decision = match (state.init[i], state.uninit[i]) {
-                    (true, false) => DropDecision::Live,
-                    (true, true) => {
-                        flagged.insert(place.local);
-                        DropDecision::Flag
-                    }
-                    _ => DropDecision::Dead,
-                };
-                decisions.insert(b as BlockIdx, decision);
-            }
+            && place.proj.is_empty()
+        {
+            let decision = match (state.is_init(place.local), state.is_uninit(place.local)) {
+                (true, false) => DropDecision::Live,
+                (true, true) => {
+                    flagged.insert(place.local);
+                    DropDecision::Flag
+                }
+                _ => {
+                    has_dead_drop = true;
+                    DropDecision::Dead
+                }
+            };
+            decisions.insert(b as BlockIdx, decision);
+        }
     }
 
     // --- elaboration ------------------------------------------------------------------------
+    if flagged.is_empty() {
+        if has_unreachable || has_dead_drop {
+            for b in 0..n_blocks {
+                if in_states[b].is_none() {
+                    let block = &mut body.blocks[b];
+                    block.stmts.clear();
+                    block.spans.clear();
+                    block.term = Term::Unreachable;
+                } else if has_dead_drop
+                    && let Term::Drop { place, target } = &body.blocks[b].term
+                    && place.proj.is_empty()
+                    && decisions.get(&(b as BlockIdx)).copied().unwrap_or(DropDecision::Dead)
+                        == DropDecision::Dead
+                {
+                    body.blocks[b].term = Term::Goto(*target);
+                }
+            }
+        }
+        return diags;
+    }
+
     let mut flags: BTreeMap<LocalIdx, LocalIdx> = BTreeMap::new();
     for l in &flagged {
         body.locals.push(LocalDecl { ty: Ty::Bool, name: None, span: body.locals[*l as usize].span });
@@ -308,7 +403,6 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
         Stmt::Assign(Place::local(flag), Rvalue::Use(Operand::Const(Const::Bool(value))))
     };
 
-    let n_blocks = body.blocks.len();
     for b in 0..n_blocks {
         if in_states[b].is_none() {
             let block = &mut body.blocks[b];
@@ -331,15 +425,16 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
             }
         }
         for (stmt, sp) in old_stmts.into_iter().zip(old_spans) {
-            let (uses, init) = stmt_effects(&stmt);
+            let init = stmt_effects(&stmt, &mut uses);
             stmts.push(stmt);
             spans.push(sp);
-            for (l, kind) in uses {
+            for &(l, kind) in &uses {
                 if kind == UseKind::Move
-                    && let Some(flag) = flags.get(&l) {
-                        stmts.push(set_flag(*flag, false));
-                        spans.push(sp);
-                    }
+                    && let Some(flag) = flags.get(&l)
+                {
+                    stmts.push(set_flag(*flag, false));
+                    spans.push(sp);
+                }
             }
             if let Some(flag) = init.and_then(|l| flags.get(&l)) {
                 stmts.push(set_flag(*flag, true));
@@ -348,15 +443,16 @@ pub fn analyze(body: &mut Body) -> Vec<Diagnostic> {
         }
         // terminator
         let term = body.blocks[b].term.clone();
-        let (uses, init) = term_effects(&term);
+        let init = term_effects(&term, &mut uses);
         let is_whole_drop = matches!(&term, Term::Drop { place, .. } if place.proj.is_empty());
         if !is_whole_drop {
-            for (l, kind) in &uses {
-                if *kind == UseKind::Move
-                    && let Some(flag) = flags.get(l) {
-                        stmts.push(set_flag(*flag, false));
-                        spans.push(span);
-                    }
+            for &(l, kind) in &uses {
+                if kind == UseKind::Move
+                    && let Some(flag) = flags.get(&l)
+                {
+                    stmts.push(set_flag(*flag, false));
+                    spans.push(span);
+                }
             }
         }
         let mut new_term = term.clone();

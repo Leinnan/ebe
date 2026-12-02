@@ -31,8 +31,22 @@ fn shard_count(instances: usize) -> u64 {
     (instances / PER_SHARD).clamp(1, MOST).next_power_of_two().min(MOST) as u64
 }
 
+/// Consistent bucket assignment (Lamping & Veach jump consistent hash) so crossing a
+/// `shard_count` threshold moves only ~`1/N` of items instead of remapping ~50% of all
+/// shards at once.
+fn jump_consistent_hash(mut key: u64, num_buckets: u64) -> u64 {
+    let mut b: i64 = -1;
+    let mut j: i64 = 0;
+    while j < num_buckets as i64 {
+        b = j;
+        key = key.wrapping_mul(2862933555777941757).wrapping_add(1);
+        j = (((b + 1) as f64) * (((1i64 << 31) as f64) / (((key >> 33) + 1) as f64))) as i64;
+    }
+    b as u64
+}
+
 /// The generated functions and data that share an object file.
-type Shard = (Vec<Item>, Vec<Static>);
+type Shard = (Vec<Item>, Vec<Arc<mono::MadeStatic>>);
 
 /// Bump to invalidate cached object code after a code generator change.
 const CODEGEN_VERSION: &str = "19";
@@ -67,7 +81,7 @@ fn archive_path<'a>(dir: &Path, group: &str, members: impl Iterator<Item = &'a U
     let mut fp = Fingerprint::new("object archive");
     fp.str(group);
     for unit in members {
-        fp.str(&unit.object.as_ref()?.file_name(&unit.base));
+        fp.str(&unit.file_name()?);
     }
     Some(dir.join(format!("{}.a", &ebe_cache::hex(&fp.finish())[..24])))
 }
@@ -499,8 +513,9 @@ impl Engine {
         let memoized = target == Target::Program && !patch && !options.hot;
         // what the native step answered while the memo was checked, for the first attempt
         let mut carried: Option<Carried> = None;
+        let mut scanned = false;
         if memoized {
-            match self.memoized_build(options, bins, &mut prepare_native) {
+            match self.memoized_build(options, bins, &mut prepare_native, &mut scanned) {
                 Ok(result) => return result,
                 Err(native) => carried = native,
             }
@@ -508,8 +523,18 @@ impl Engine {
         let mut built_from_native: Vec<NativeLib> = Vec::new();
         const MAX_ATTEMPTS: usize = 3;
         let mut plan = None;
-        for _ in 0..MAX_ATTEMPTS {
-            let mut s = self.refreshed_disk_session();
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut s = if attempt == 0 && scanned {
+                self.session(View::Disk)
+            } else {
+                self.refreshed_disk_session()
+            };
+            if options.hot {
+                s.require_core("core/hot");
+            }
+            if target == Target::Tests {
+                s.require_core(ebe_sema::scope::TESTING);
+            }
             result.revision = s.st.disk_revision;
             result.diagnostics = s.diagnostics();
             s.flush();
@@ -656,31 +681,33 @@ impl Engine {
         options: BuildOptions,
         bins: &Bins,
         prepare_native: &mut impl FnMut(&Path, &Workspace) -> Result<Vec<NativeLib>, String>,
+        scanned: &mut bool,
     ) -> Result<BuildResult, Option<Carried>> {
         // a daemon with the project in memory plans as fast as it would check this
-        if !self.session(View::Disk).st.mem.is_empty() || std::env::var("EBE_BUILD_MEMO").is_ok_and(|v| v == "0") {
+        if !self.session(View::Disk).st.mem_is_empty() || std::env::var("EBE_BUILD_MEMO").is_ok_and(|v| v == "0") {
             return Err(None);
         }
         let s = self.refreshed_disk_session();
+        *scanned = true;
         let Some((_, bytes)) = s.engine.cache.get(Stage::Links, &memo_key(options, bins)) else { return Err(None) };
         let Ok(memo) = postcard::from_bytes::<BuildMemo>(&bytes) else { return Err(None) };
         let revision = s.st.disk_revision;
         let ws = s.ws.clone();
-        drop(s);
-        let native = if native_configured(&ws) {
+        let (s, native) = if native_configured(&ws) {
+            drop(s);
             let started = Instant::now();
             let native = prepare_native(&self.root, &ws);
             let elapsed = started.elapsed();
-            match native {
+            let native = match native {
                 Ok(libs) if !libs.iter().any(|lib| lib.built.is_some() || lib.rust_built.is_some()) => libs,
                 // what was compiled, or the error, is the build's to report
                 other => return Err(Some((revision, other, elapsed))),
-            }
+            };
+            (self.refreshed_disk_session(), native)
         } else {
-            Vec::new()
+            (s, Vec::new())
         };
         let carried = || if native.is_empty() { None } else { Some((revision, Ok(native.clone()), Duration::ZERO)) };
-        let s = self.refreshed_disk_session();
         if s.st.disk_revision != revision || s.memo_inputs(options, bins, &native) != memo.inputs {
             return Err(carried());
         }
@@ -722,6 +749,11 @@ struct BuildMemo {
 /// Where the memo of a build of `bins` with `options` is kept, among the links.
 fn memo_key(options: BuildOptions, bins: &Bins) -> String {
     format!("memo\0{options:?}\0{bins:?}")
+}
+
+/// Where the stamps of the object/archive files left by a link are kept, among the links.
+fn object_files_key(link_key: &str) -> String {
+    format!("objects\0{link_key}")
 }
 
 impl Session<'_> {
@@ -770,7 +802,7 @@ impl Session<'_> {
         self.st.memos.insert(key, written);
         let stamp = |path: &Path| ebe_cache::file_stamp(path).ok();
         let mut extra: BTreeSet<PathBuf> = BTreeSet::new();
-        for entries in self.st.mem.iter().filter(|((stage, _), _)| *stage == Stage::Checked).map(|(_, v)| v) {
+        for entries in self.st.mem_stage(Stage::Checked).values() {
             for (_, value) in entries {
                 if let Ok(record) = value.clone().downcast::<crate::CheckedRecord>() {
                     extra.extend(record.value.includes.iter().map(|file| file.path.clone()));
@@ -1059,11 +1091,11 @@ impl Session<'_> {
             Target::Tests => self.find_tests(&env),
         };
 
-        // per-file results
+        // per-file results (only active packages — unused optional `core/*` subpackages are skipped)
         let mut checked = Vec::new();
-        for path in self.paths() {
-            if let Some((c, fp)) = self.checked(&path) {
-                checked.push((path, c, fp));
+        for path in &packages.active_paths {
+            if let Some((c, fp)) = self.checked(path) {
+                checked.push((path.clone(), c, fp));
             }
         }
         // the files the program includes, which the code generator reads by their hash
@@ -1319,11 +1351,16 @@ impl Session<'_> {
             None => BTreeSet::new(),
         };
         // the fingerprints of the MIR, each file's worked out once, on every core
-        par::map(&checked, |(_, c, _)| (!c.mir.is_empty()).then(|| c.mir_fingerprint(0)));
+        let unhashed: Vec<usize> = (0..checked.len())
+            .filter(|&i| !checked[i].1.mir.is_empty() && !checked[i].1.has_mir_fingerprints())
+            .collect();
+        if !unhashed.is_empty() {
+            par::map(&unhashed, |&i| checked[i].1.mir_fingerprint(0));
+        }
         let mut bodies: HashMap<DefId, &Body> = HashMap::new();
-        let mut fingerprints: HashMap<DefId, Hash> = HashMap::new();
+        let mut fingerprints: HashMap<DefId, (Hash, Hash)> = HashMap::new();
         let mut whole: Vec<&Body> = Vec::new();
-        for (path, c, _) in &checked {
+        for (path, c, file_fp) in &checked {
             // the tests of the core library are compiled whole, and of the rest of it what
             // they reach
             let own = match self.engine.scope {
@@ -1335,7 +1372,7 @@ impl Session<'_> {
                     || c.mir.first().and_then(|b| env.scope_of(b.def.file)).is_none_or(|scope| !others.contains(&scope.path)));
             for (index, body) in c.mir.iter().enumerate() {
                 bodies.insert(body.def, body);
-                fingerprints.insert(body.def, c.mir_fingerprint(index));
+                fingerprints.insert(body.def, (c.mir_fingerprint(index), *file_fp));
                 let wanted = target == Target::Tests || !env.is_test_code(body.def);
                 if own && wanted && body.generics.is_empty() {
                     whole.push(body);
@@ -1376,7 +1413,9 @@ impl Session<'_> {
         // what a hot build's patches are measured against: every generated function and static
         let item_fps: HashMap<String, Hash> = if options.hot {
             items.iter().map(|(symbol, item)| (symbol.clone(), code_hash(&item.made.body)))
-                .chain(statics.iter().map(|(symbol, data)| (symbol.clone(), serialized_hash(data))))
+                .chain(statics.iter().map(|(symbol, data)| {
+                    (symbol.clone(), *data.fingerprint.get_or_init(|| serialized_hash(&data.data)))
+                }))
                 .collect()
         } else {
             HashMap::new()
@@ -1509,15 +1548,40 @@ impl Session<'_> {
             });
         }
 
+        // Isolate `main` / test-runner `main` in its own tiny unit so adding or renaming a
+        // test or changing `main` never dirties a 256-item generic shard.
+        if let Some(main_item) = items.remove("main") {
+            let key = match &own_bin {
+                Some(own) => cache_key(&format!("{}:{own}:main", target.key())),
+                None => cache_key(&format!("{}:main", target.key())),
+            };
+            units.push(Unit::new(
+                Stage::Instances,
+                key,
+                vec![(main_item.symbol, Code::Made(main_item.made))],
+                Vec::new(),
+            ));
+        }
+
         // Each generated symbol belongs to exactly one shard, so the address of a type's
-        // description serves as its identity.
+        // description serves as its identity. User generics are grouped by owning `DefId` so
+        // editing one generic function dirties one shard instead of scattering across all 32;
+        // high-fanout `core` generics stay spread by full symbol for cold-build parallelism.
         let count = shard_count(items.len() + statics.len());
         let mut shards: BTreeMap<u64, Shard> = BTreeMap::new();
         for item in items.into_values() {
-            shards.entry(fnv(&item.symbol) % count).or_default().0.push(item);
+            let key = match &item.instance {
+                Instance::Fn(def, _) | Instance::Closure { def, .. }
+                    if env.scope_of(def.file).is_some_and(|s| s.owner != ebe_sema::scope::CORE) =>
+                {
+                    ((def.file.0 as u64) << 32) ^ (def.index as u64) ^ 0x9e37_79b9_7f4a_7c15
+                }
+                _ => fnv(&item.symbol),
+            };
+            shards.entry(jump_consistent_hash(key, count)).or_default().0.push(item);
         }
         for data in statics.into_values() {
-            shards.entry(fnv(&data.symbol) % count).or_default().1.push(data);
+            shards.entry(jump_consistent_hash(fnv(&data.data.symbol), count)).or_default().1.push(data);
         }
         for (shard, (members, data)) in shards {
             let key = match &own_bin {
@@ -1530,14 +1594,27 @@ impl Session<'_> {
         }
 
         let fingerprints = par::map(&units, |unit| unit.fingerprint(&codegen));
+        let mut obj_readers: Option<(Option<ebe_cache::StageReader>, Option<ebe_cache::StageReader>)> = None;
         for (unit, base) in units.iter_mut().zip(fingerprints) {
             unit.base = base;
-            unit.object = self.cached_object(unit.stage, &unit.key, base, &env);
+            let object = self.cached_object(unit.stage, &unit.key, base, &env, &mut obj_readers);
+            unit.set_object(object);
+        }
+        // Load persisted object/archive file stamps on the first plan after a daemon restart
+        // so untouched content-addressed archives on disk are reused without decoding every
+        // object from redb or rewriting them.
+        let patching = patch_plan.is_some();
+        if !patching && self.st.loaded_object_dirs.insert(objects.clone())
+            && let Some((_, bytes)) = self.engine.cache.get(Stage::Links, &object_files_key(&link_key))
+            && let Ok(files) = postcard::from_bytes::<Vec<(PathBuf, FileStamp)>>(&bytes)
+        {
+            for (path, stamp) in files {
+                self.st.object_files.entry(path).or_insert(stamp);
+            }
         }
         // An object file (or archive of them) this daemon wrote or checked, and that nothing
         // touched since, is what the link takes: it is neither read back nor its code taken
         // from the cache. A patch writes its objects elsewhere and needs their code.
-        let patching = patch_plan.is_some();
         let known = &self.st.object_files;
         let on_disk: Vec<Option<(PathBuf, FileStamp)>> = if patching {
             vec![None; units.len()]
@@ -1557,8 +1634,7 @@ impl Session<'_> {
             on_disk
         } else {
             par::map(&units, |unit| {
-                let object = unit.object.as_ref()?;
-                let path = objects.join(object.file_name(&unit.base));
+                let path = objects.join(unit.file_name()?);
                 let stamp = ebe_cache::file_stamp(&path).ok()?;
                 (known.get(&path) == Some(&stamp)).then_some((path, stamp))
             })
@@ -1566,13 +1642,15 @@ impl Session<'_> {
         for (unit, file) in units.iter_mut().zip(on_disk) {
             unit.file = file;
             if unit.file.is_none() && unit.object.as_ref().is_some_and(|object| object.value.is_none()) {
-                unit.object = self.stored_object(unit.stage, &unit.key, unit.base, &env);
+                let object = self.stored_object(unit.stage, &unit.key, unit.base, &env, &mut obj_readers);
+                unit.set_object(object);
             }
             if unit.object.is_some() {
                 unit.fns.clear();
                 unit.statics.clear();
             }
         }
+        drop(obj_readers);
         let hot_base = (options.hot && patch_plan.is_none()).then(|| {
             let mut fp = Fingerprint::new("inputs");
             hash_link_inputs(&mut fp, &inputs);
@@ -1626,28 +1704,56 @@ impl Session<'_> {
     }
 
     /// Object code from an earlier build, if its fingerprint still matches.
-    fn cached_object(&mut self, stage: Stage, key: &str, base: Hash, env: &Env) -> Option<Arc<Object>> {
+    fn cached_object(
+        &mut self,
+        stage: Stage,
+        key: &str,
+        base: Hash,
+        env: &Env,
+        readers: &mut Option<(Option<ebe_cache::StageReader>, Option<ebe_cache::StageReader>)>,
+    ) -> Option<Arc<Object>> {
         self.timed(|t| &mut t.cache_read, |s| {
             if let Some(object) = s.remembered_where(stage, key, base, |object: &Object| {
                 object.dependencies.matches(env)
             }) {
                 return Some(object);
             }
-            s.stored_object(stage, key, base, env)
+            s.stored_object(stage, key, base, env, readers)
         })
     }
 
     /// Object code from the persistent cache, if its fingerprint still matches.
-    fn stored_object(&mut self, stage: Stage, key: &str, base: Hash, env: &Env) -> Option<Arc<Object>> {
-        let (stored, bytes) = self.engine.cache.get(stage, key)?;
-        if stored != base {
-            return None;
-        }
-        let (dependencies, object) = postcard::take_from_bytes::<Dependencies>(&bytes).ok()?;
-        if !dependencies.matches(env) || object.is_empty() {
-            return None;
-        }
-        let object = Arc::new(Object::new(dependencies, object.to_vec()));
+    fn stored_object(
+        &mut self,
+        stage: Stage,
+        key: &str,
+        base: Hash,
+        env: &Env,
+        readers: &mut Option<(Option<ebe_cache::StageReader>, Option<ebe_cache::StageReader>)>,
+    ) -> Option<Arc<Object>> {
+        let (obj_reader, inst_reader) = readers.get_or_insert_with(|| {
+            let session = self.engine.cache.read_session();
+            let objs = session.as_ref().and_then(|s| s.stage(Stage::Objects));
+            let insts = session.as_ref().and_then(|s| s.stage(Stage::Instances));
+            (objs, insts)
+        });
+        let reader = match stage {
+            Stage::Objects => obj_reader.as_ref(),
+            Stage::Instances => inst_reader.as_ref(),
+            _ => None,
+        };
+        let decode = |bytes: &[u8]| {
+            let (dependencies, object) = postcard::take_from_bytes::<Dependencies>(bytes).ok()?;
+            if !dependencies.matches(env) || object.is_empty() {
+                return None;
+            }
+            Some(Object::new(dependencies, object.to_vec()))
+        };
+        let object = match reader {
+            Some(reader) => reader.get_if(key, base, decode)?,
+            None => self.engine.cache.get_if(stage, key, base, decode)?,
+        };
+        let object = Arc::new(object);
         self.st.counters.disk_hits += 1;
         self.remember(stage, key, base, object.clone());
         Some(object)
@@ -1685,8 +1791,17 @@ impl Session<'_> {
             self.st.framework_links.insert(plan.link_key.clone());
         }
         if let Some(files) = plan.object_files.take() {
+            if self.persist && let Ok(payload) = postcard::to_stdvec(&files) {
+                self.st.pending.push(ebe_cache::Entry {
+                    stage: Stage::Links,
+                    key: object_files_key(&plan.link_key),
+                    fingerprint: plan.link_fp,
+                    payload,
+                });
+            }
             self.st.object_files.retain(|path, _| !path.starts_with(&plan.objects));
             self.st.object_files.extend(files);
+            self.st.loaded_object_dirs.insert(plan.objects.clone());
         }
         // a patch is no link of the program: the next patch is measured against the same build
         if let Some(patch) = plan.patch.take() {
@@ -1743,13 +1858,15 @@ struct Unit {
     base: Hash,
     /// The object code: cached from an earlier build, or filled in by `LinkPlan::run`.
     object: Option<Arc<Object>>,
+    /// Cached `object.fingerprint(&self.base)` once `object` is populated.
+    object_fp: Option<Hash>,
     /// Its object file, as this daemon wrote or checked it and found it still: the link
     /// takes it as it is, without the code in memory.
     file: Option<(PathBuf, FileStamp)>,
     /// Symbol and code of every function to compile; empty when the object is cached.
     fns: Vec<(String, Code)>,
     /// The read-only data to write; empty when the object is cached.
-    statics: Vec<Static>,
+    statics: Vec<Arc<mono::MadeStatic>>,
     /// Its functions are called through slots that a patch can change (a hot build's own
     /// code), all but closures, which their callers make.
     patchable: bool,
@@ -1784,16 +1901,20 @@ impl Object {
     fn code(&self) -> &[u8] {
         self.value.as_deref().expect("object code in memory")
     }
-
-    /// The name of its file in the object directory, which says what it was made from.
-    fn file_name(&self, base: &Hash) -> String {
-        format!("{}.o", &ebe_cache::hex(&self.fingerprint(base))[..24])
-    }
 }
 
 impl Unit {
-    fn new(stage: Stage, key: String, fns: Vec<(String, Code)>, statics: Vec<Static>) -> Self {
-        Self { stage, key, base: [0; 32], object: None, file: None, fns, statics, patchable: false }
+    fn new(stage: Stage, key: String, fns: Vec<(String, Code)>, statics: Vec<Arc<mono::MadeStatic>>) -> Self {
+        Self { stage, key, base: [0; 32], object: None, object_fp: None, file: None, fns, statics, patchable: false }
+    }
+
+    fn set_object(&mut self, object: Option<Arc<Object>>) {
+        self.object_fp = object.as_ref().map(|obj| obj.fingerprint(&self.base));
+        self.object = object;
+    }
+
+    fn file_name(&self) -> Option<String> {
+        Some(format!("{}.o", &ebe_cache::hex(&self.object_fp?)[..24]))
     }
 
     fn name(&self) -> &str {
@@ -1809,7 +1930,7 @@ impl Unit {
         }
         fp.str("statics");
         for data in &self.statics {
-            fp.hash(&serialized_hash(data));
+            fp.hash(data.fingerprint.get_or_init(|| serialized_hash(&data.data)));
         }
         fp.finish()
     }
@@ -2010,18 +2131,19 @@ impl LinkPlan {
                         patchable: unit.patchable && ebe_sema::hir::closure_owner(code.body().def).is_none(),
                     })
                     .collect();
+            let statics: Vec<Static> = unit.statics.iter().map(|s| s.data.clone()).collect();
             let compile = || {
                 let _doing = crate::ice::enter(format!("compiling {}", unit.name()));
                 crate::ice::inject("codegen", unit.name());
                 let (object, dependencies) = Dependencies::record(env, || {
-                    ebe_codegen::compile_unit_with(options, unit.name(), &fns, &unit.statics, env, lang, paths, included)
+                    ebe_codegen::compile_unit_with(options, unit.name(), &fns, &statics, env, lang, paths, included)
                 });
                 object.map(|value| Object::new(dependencies, value))
             };
             crate::ice::catch(compile).unwrap_or_else(|ice| Err(ice.to_string()))
         });
         for (index, object) in order.into_iter().zip(objects) {
-            self.units[index].object = Some(Arc::new(object?));
+            self.units[index].set_object(Some(Arc::new(object?)));
         }
 
         self.codegen_time = codegen_start.elapsed();
@@ -2030,8 +2152,8 @@ impl LinkPlan {
         let mut fp = Fingerprint::new("link");
         fp.hash(&self.codegen).str(self.target.key()).hash(&self.app_fp);
         for unit in &self.units {
-            let object = unit.object.as_ref().expect("compiled object");
-            fp.hash(&object.fingerprint(&unit.base));
+            let object_fp = unit.object_fp.expect("compiled object");
+            fp.hash(&object_fp);
         }
         hash_link_inputs(&mut fp, &self.inputs);
         self.link_fp = fp.finish();
@@ -2091,7 +2213,7 @@ impl LinkPlan {
                 if let Some((path, stamp)) = &unit.file {
                     return Ok((path.clone(), *stamp));
                 }
-                let path = obj_dir.join(object.file_name(&unit.base));
+                let path = obj_dir.join(unit.file_name().expect("compiled object"));
                 let code = object.code();
                 let matches = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
                     meta.is_file() && meta.len() == code.len() as u64

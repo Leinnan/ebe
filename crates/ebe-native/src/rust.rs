@@ -18,13 +18,28 @@ use serde::{Deserialize, Serialize};
 use crate::{ARCHIVE_EXT, Cargo, NativeLib, archive_stamp, file_name_safe, shell_words, stamp};
 
 /// What the Rust archive of a family was built from, and what it needs at link time.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RustInputs {
     fingerprint: Hash,
     archive: FileStamp,
     libs: Vec<String>,
     frameworks: Vec<String>,
     flags: Vec<String>,
+}
+
+fn read_rust_inputs(path: &Path) -> Option<std::sync::Arc<RustInputs>> {
+    type Cache = HashMap<PathBuf, (FileStamp, std::sync::Arc<RustInputs>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let stamp = ebe_cache::file_stamp(path).ok()?;
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((seen, inputs)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && *seen == stamp
+    {
+        return Some(inputs.clone());
+    }
+    let inputs = std::sync::Arc::new(postcard::from_bytes::<RustInputs>(&std::fs::read(path).ok()?).ok()?);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (stamp, inputs.clone()));
+    Some(inputs)
 }
 
 /// The system libraries `rustc` says a static Rust library needs, sorted for the linker.
@@ -87,12 +102,20 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
     let rust_dir = family.join("rust");
     let metadata = rust_dir.join("inputs");
     let archive = rust_dir.join(format!("lib{}-rust-{}.{ARCHIVE_EXT}", file_name_safe(package), &ebe_cache::hex(&fingerprint)[..16]));
-    let previous: Option<RustInputs> = std::fs::read(&metadata).ok().and_then(|bytes| postcard::from_bytes(&bytes).ok());
+    let previous = read_rust_inputs(&metadata);
     if let Some(previous) = previous
         && previous.fingerprint == fingerprint
         && archive_stamp(&archive) == Some(previous.archive)
     {
-        add(lib, archive, LinkNeeds { libs: previous.libs, frameworks: previous.frameworks, flags: previous.flags });
+        add(
+            lib,
+            archive,
+            LinkNeeds {
+                libs: previous.libs.clone(),
+                frameworks: previous.frameworks.clone(),
+                flags: previous.flags.clone(),
+            },
+        );
         return Ok(());
     }
 
@@ -253,21 +276,35 @@ fn host_triple() -> Option<&'static str> {
 }
 
 /// `$CARGO`, or `cargo` on the `PATH`, or the one rustup installs in `~/.cargo/bin`; and
-/// whether it was the last, which is not on the `PATH`.
+/// whether it was the last, which is not on the `PATH`. Cached per `(CARGO, PATH)`.
 fn find_cargo() -> Option<(PathBuf, bool)> {
-    if let Some(cargo) = std::env::var_os("CARGO").filter(|c| !c.is_empty()) {
-        return Some((PathBuf::from(cargo), false));
+    let cargo_env = std::env::var_os("CARGO").filter(|c| !c.is_empty());
+    let path_env = std::env::var_os("PATH");
+    type Key = (Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    type Found = Option<(PathBuf, bool)>;
+    static CACHE: OnceLock<Mutex<HashMap<Key, Found>>> = OnceLock::new();
+    let key: Key = (cargo_env.clone(), path_env.clone());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
     }
-    let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
-    if let Some(path) = std::env::var_os("PATH")
-        && let Some(found) = std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
-    {
-        return Some((found, false));
-    }
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")))?;
-    Some((home.join("bin").join(name), true)).filter(|(file, _)| file.is_file())
+    let found = if let Some(cargo) = cargo_env {
+        Some((PathBuf::from(cargo), false))
+    } else {
+        let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+        if let Some(path) = path_env
+            && let Some(found) = std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|file| file.is_file())
+        {
+            Some((found, false))
+        } else {
+            let home = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")));
+            home.map(|h| (h.join("bin").join(name), true)).filter(|(file, _)| file.is_file())
+        }
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    found
 }
 
 /// What `rustc -vV` says, for the fingerprint: a new toolchain builds the archive anew. It is
@@ -294,14 +331,27 @@ fn toolchain(cargo: &Path) -> String {
 /// The files of a crate: everything but build output and hidden directories.
 fn crate_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    entries.sort();
-    for path in entries {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if path.is_dir() {
-            if !name.starts_with('.') && name != "target" {
-                crate_files(&path, out);
+    let mut entries: Vec<(PathBuf, bool)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let ft = e.file_type().ok();
+            let is_dir = match ft {
+                Some(ft) if ft.is_dir() => true,
+                Some(ft) if ft.is_symlink() => e.path().is_dir(),
+                Some(_) => false,
+                None => e.path().is_dir(),
+            };
+            if is_dir && name.to_str().is_some_and(|n| n.starts_with('.') || n == "target") {
+                return None;
             }
+            Some((e.path(), is_dir))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, is_dir) in entries {
+        if is_dir {
+            crate_files(&path, out);
         } else {
             out.push(path);
         }

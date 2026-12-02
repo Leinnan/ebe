@@ -478,9 +478,11 @@ impl<'a> Checker<'a> {
                 return self.err(span);
             }
         };
-        let ty = match &kind {
-            ast::LiteralKind::Int { .. } => return self.int_literal(l, false, span),
-            ast::LiteralKind::Float { suffix, .. } => match suffix.as_deref() {
+        let ty = match kind {
+            ast::LiteralKind::Int { value, suffix } => {
+                return self.int_literal_val(value, suffix.as_deref(), false, span);
+            }
+            ast::LiteralKind::Float { ref suffix, .. } => match suffix.as_deref() {
                 Some("f32") => Ty::Float(FloatTy::F32),
                 Some(_) => Ty::Float(FloatTy::F64),
                 None => self.infer.fresh(VarKind::Float),
@@ -495,9 +497,14 @@ impl<'a> Checker<'a> {
     }
 
     /// An integer literal, with the sign that precedes it.
-    pub(super) fn int_literal(&mut self, l: &ast::Literal, negative: bool, span: Span) -> ExprId {
-        let Ok(ast::LiteralKind::Int { value, suffix }) = l.kind() else { return self.err(span) };
-        let ty = match suffix.as_deref() {
+    pub(super) fn int_literal_val(
+        &mut self,
+        value: u128,
+        suffix: Option<&str>,
+        negative: bool,
+        span: Span,
+    ) -> ExprId {
+        let ty = match suffix {
             Some(s) => match IntTy::from_name(s) {
                 Some(i) => Ty::Int(i),
                 None => {
@@ -1430,9 +1437,9 @@ impl<'a> Checker<'a> {
         // `-128i8` is one literal: its magnitude alone does not fit the type
         if p.op() == Some(ast::UnaryOp::Neg)
             && let Some(ast::Expr::Literal(l)) = p.expr()
-            && let Ok(ast::LiteralKind::Int { .. }) = l.kind()
+            && let Ok(ast::LiteralKind::Int { value, suffix }) = l.kind()
         {
-            return self.int_literal(&l, true, span);
+            return self.int_literal_val(value, suffix.as_deref(), true, span);
         }
         let inner = self.expr_opt(p.expr(), span);
         let ty = self.ty(inner);

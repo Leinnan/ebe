@@ -13,6 +13,6 @@ pub mod target;
 pub mod traits;
 pub mod ty;
 
-pub use check::{FileCheck, IdeRef, IncludeFile, IncludeReader, Symbol, check_file, no_includes};
+pub use check::{FileCheck, IdeRef, IncludeFile, IncludeReader, Symbol, check_file, check_file_for_ide, no_includes};
 pub use scope::{Env, PackageInput, PackageScope, build_package, package_deps};
 pub use ty::{DefId, Diagnostic, FileId, Lit, Severity, Span, Ty};

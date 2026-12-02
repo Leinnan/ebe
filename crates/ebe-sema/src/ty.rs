@@ -396,19 +396,21 @@ impl Ty {
 
     /// Whether a `dyn` type is part of the type.
     pub fn has_dyn(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |t| found |= matches!(t, Ty::Dyn(_)));
-        found
+        self.any(&|t| matches!(t, Ty::Dyn(_)))
     }
 
     /// Replace generic parameters with the given arguments.
     pub fn subst(&self, args: &[Ty]) -> Ty {
-        if args.is_empty() {
+        if args.is_empty() || !self.has_param() {
             return self.clone();
         }
+        self.subst_inner(args)
+    }
+
+    fn subst_inner(&self, args: &[Ty]) -> Ty {
         match self {
             Ty::Param(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Error),
-            other => other.map_parts(&mut |t| t.subst(args)),
+            other => other.map_parts(&mut |t| t.subst_inner(args)),
         }
     }
 
@@ -446,21 +448,31 @@ impl Ty {
         }
     }
 
-    /// The types this one is directly made from.
-    fn parts(&self) -> Vec<&Ty> {
-        match self {
-            Ty::Adt(_, targs) => targs.iter().collect(),
-            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => vec![t],
-            Ty::FnPtr(ps, r) => ps.iter().chain(std::iter::once(&**r)).collect(),
-            Ty::Proj(p) => std::iter::once(&p.self_ty).chain(p.trait_ref.args.iter()).collect(),
-            Ty::Dyn(d) => d.trait_ref.args.iter().chain(d.assoc.iter()).collect(),
-            _ => Vec::new(),
-        }
-    }
-
     /// How deeply type constructors are nested: `i32` is 1, `Vec<Option<i32>>` is 3.
     pub fn depth(&self) -> usize {
-        self.parts().into_iter().map(Ty::depth).max().unwrap_or(0) + 1
+        let child_max = match self {
+            Ty::Adt(_, targs) => targs.iter().map(Ty::depth).max().unwrap_or(0),
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => t.depth(),
+            Ty::FnPtr(ps, r) => ps.iter().map(Ty::depth).max().unwrap_or(0).max(r.depth()),
+            Ty::Proj(p) => p
+                .trait_ref
+                .args
+                .iter()
+                .map(Ty::depth)
+                .max()
+                .unwrap_or(0)
+                .max(p.self_ty.depth()),
+            Ty::Dyn(d) => d
+                .trait_ref
+                .args
+                .iter()
+                .chain(d.assoc.iter())
+                .map(Ty::depth)
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        child_max + 1
     }
 
     pub fn walk(&self, f: &mut impl FnMut(&Ty)) {
@@ -481,29 +493,38 @@ impl Ty {
         }
     }
 
+    /// Short-circuiting predicate over `self` and all nested types.
+    fn any(&self, pred: &impl Fn(&Ty) -> bool) -> bool {
+        if pred(self) {
+            return true;
+        }
+        match self {
+            Ty::Adt(_, targs) => targs.iter().any(|t| t.any(pred)),
+            Ty::Ref(t, _) | Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t, _) => t.any(pred),
+            Ty::FnPtr(ps, r) => ps.iter().any(|t| t.any(pred)) || r.any(pred),
+            Ty::Proj(p) => p.self_ty.any(pred) || p.trait_ref.args.iter().any(|t| t.any(pred)),
+            Ty::Dyn(d) => {
+                d.trait_ref.args.iter().any(|t| t.any(pred)) || d.assoc.iter().any(|t| t.any(pred))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether an associated type that still has to be looked up is part of the type.
     pub fn has_proj(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |t| found |= matches!(t, Ty::Proj(_)));
-        found
+        self.any(&|t| matches!(t, Ty::Proj(_)))
     }
 
     pub fn has_param(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |t| found |= matches!(t, Ty::Param(_)));
-        found
+        self.any(&|t| matches!(t, Ty::Param(_)))
     }
 
     pub fn has_infer(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |t| found |= matches!(t, Ty::Infer(_)));
-        found
+        self.any(&|t| matches!(t, Ty::Infer(_)))
     }
 
     pub fn has_error(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |t| found |= matches!(t, Ty::Error));
-        found
+        self.any(&|t| matches!(t, Ty::Error))
     }
 }
 

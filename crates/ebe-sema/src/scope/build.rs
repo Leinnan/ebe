@@ -102,7 +102,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     for (file, tree) in &input.files {
         let table = imports.entry(*file).or_default();
         for u in &tree.uses {
-            let k = package_prefix_len(&u.path, &env.packages);
+            let k = env.package_prefix_len(&u.path);
             let mut import = Import { span: u.span, ..Import::default() };
             if k == 0 {
                 diags.push((
@@ -1327,8 +1327,12 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         test_files: input.test_files.clone(),
         diagnostics: diags.into_iter().filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE).collect(),
         interface_hash: [0; 32],
+        meta_hash: [0; 32],
+        impls_hash: [0; 32],
     };
     scope.interface_hash = interface_hash(&scope);
+    scope.meta_hash = meta_hash(&scope);
+    scope.impls_hash = impls_hash(&scope);
     scope
 }
 
@@ -1435,21 +1439,44 @@ enum ImplTarget {
 /// copy and never runs a destructor), concrete, and non-empty (C has no portable empty
 /// struct). Arrays are fine inside a struct but not on their own, where C would pass a
 fn interface_hash(scope: &PackageScope) -> [u8; 32] {
-    let bytes = postcard::to_stdvec(&(
-        &scope.path,
-        &scope.types,
-        &scope.values,
-        &scope.adts,
-        &scope.fns,
-        &scope.consts,
-        &scope.statics,
-        &scope.methods,
-        &scope.prim_methods,
-        &scope.owner,
-        &scope.traits,
-        &scope.impls,
-        &scope.test_files,
-    ))
-    .expect("interface serialises");
-    *blake3::hash(&bytes).as_bytes()
+    let mut hasher = blake3::Hasher::new();
+    let _ = postcard::to_io(
+        &(
+            &scope.path,
+            &scope.types,
+            &scope.values,
+            &scope.adts,
+            &scope.fns,
+            &scope.consts,
+            &scope.methods,
+            &scope.prim_methods,
+            &scope.owner,
+            &scope.traits,
+            &scope.impls,
+            &scope.test_files,
+        ),
+        &mut hasher,
+    );
+    // Hash statics without `ty_span` so editing lines above a `static` does not churn
+    // the package's interface hash.
+    let _ = postcard::to_io(&scope.statics.len(), &mut hasher);
+    for (id, sig) in &scope.statics {
+        let _ = postcard::to_io(
+            &(id, &sig.id, &sig.name, &sig.ty, sig.is_pub, sig.thread_local, &sig.init),
+            &mut hasher,
+        );
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn meta_hash(scope: &PackageScope) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let _ = postcard::to_io(&(&scope.path, &scope.imports, &scope.def_info), &mut hasher);
+    *hasher.finalize().as_bytes()
+}
+
+fn impls_hash(scope: &PackageScope) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let _ = postcard::to_io(&(&scope.path, &scope.traits, &scope.impls), &mut hasher);
+    *hasher.finalize().as_bytes()
 }

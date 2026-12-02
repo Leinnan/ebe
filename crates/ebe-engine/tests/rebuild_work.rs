@@ -63,26 +63,24 @@ fn each_kind_of_edit_costs_what_it_should() {
     assert_eq!(out, first);
     assert_eq!((c.parse, c.checked, c.plans, c.objects, c.instances, c.links), (0, 0, 0, 0, 0, 0), "no-op: {c:?}");
 
-    // a number inside one function: that file, its object and the link
+    // a number inside one function: that file, its object and the link (no package scope rebuilt)
     let (c, out) = rebuild(&ws, &engine, || edit(&ws, "src/part3/first.ebe", "+ 0 // edit:body", "+ 1 // edit:body"));
     assert_ne!(out, first);
-    assert_eq!((c.parse, c.checked, c.objects, c.instances, c.links), (1, 1, 1, 0, 1), "body edit: {c:?}");
+    assert_eq!((c.parse, c.packages, c.checked, c.objects, c.instances, c.links), (1, 0, 1, 1, 0, 1), "body edit: {c:?}");
 
-    // a function nobody calls, added at the top of the package everyone imports: the files
-    // that import it are checked again, but no other object is compiled again (definitions
-    // keep their IDs, and with them their symbols)
+    // a function nobody calls, added at the top of the package everyone imports: only
+    // that package's scope and file are rebuilt, not the packages that import it
     let (c, _) = rebuild(&ws, &engine, || {
         edit(&ws, "src/shared/shared.ebe", "// edit:api\n", "// edit:api\npub fn unused() -> i64 { 7 }\n")
     });
-    assert!(c.checked <= 1 + PACKAGES as u32, "interface edit: {c:?}");
-    assert_eq!((c.objects, c.links), (1, 1), "interface edit: {c:?}");
+    assert_eq!((c.packages, c.checked, c.objects, c.links), (1, 1, 1, 1), "interface edit: {c:?}");
     assert!(c.instances <= 1, "interface edit: {c:?}");
 
-    // the body of a generic function: the instances made from it, not the files that use it
+    // the body of a generic function: the instances made from it (in one shard), not the files that use it
     let (c, out) = rebuild(&ws, &engine, || edit(&ws, "src/shared/shared.ebe", "Pair { a: b, b: a }", "Pair { a, b }"));
     assert_ne!(out, first);
     assert_eq!((c.parse, c.checked, c.links), (1, 1, 1), "generic body edit: {c:?}");
-    assert!(c.objects <= 1 && c.instances >= 1, "generic body edit: {c:?}");
+    assert!(c.objects <= 1 && c.instances == 1, "generic body edit: {c:?}");
     let last = out;
     drop(engine);
 

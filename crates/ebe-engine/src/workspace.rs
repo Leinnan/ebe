@@ -515,10 +515,14 @@ pub fn read_manifest(root: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-/// Write the embedded core library to `target` so editors can open it. Files are only
-/// rewritten when their contents differ, which keeps modification times (and with them the
-/// cache) stable.
+/// Write the embedded core library to `target` so editors can open it. `target` is scoped to
+/// one compiler build id, so once a sentinel marks it complete, subsequent restarts skip
+/// reading every file back.
 pub fn materialise_core(target: &Path) -> Result<(), String> {
+    let sentinel = target.join(".ready");
+    if sentinel.is_file() {
+        return Ok(());
+    }
     let target = target.to_path_buf();
     let mut expected: BTreeSet<PathBuf> = BTreeSet::new();
     fn walk(dir: &Dir, target: &Path, expected: &mut BTreeSet<PathBuf>) -> Result<(), String> {
@@ -555,6 +559,7 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
             let _ = std::fs::remove_file(path);
         }
     }
+    let _ = std::fs::write(&sentinel, b"1");
     Ok(())
 }
 
@@ -646,6 +651,14 @@ fn relative(base: &Path, path: &Path) -> String {
     path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
+pub(crate) struct ScanOutcome {
+    pub changed: bool,
+    /// Manifest, file set, or scan errors changed (not merely existing file contents).
+    pub structure_changed: bool,
+    /// Existing files whose contents changed.
+    pub changed_files: Vec<String>,
+}
+
 /// Refresh the file table from disk, reading files whose metadata changed or whose last
 /// read failed.
 ///
@@ -656,25 +669,31 @@ pub(crate) fn scan(
     ws: &Workspace,
     cache: &Cache,
     settle: &dyn Fn(),
+    write_files: &dyn Fn(Vec<(String, FileRecord)>, Option<u32>),
     st: &mut State,
     scope: TestScope,
-) -> bool {
+) -> ScanOutcome {
     let mut errors = BTreeMap::new();
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let src = root.join("src");
     let mut files = Vec::new();
     collect(&src, &mut files, &mut errors);
     found.extend(files.into_iter().map(|p| (format!("src/{}", relative(&src, &p)), p)));
-    // the tests of the core library and of dependencies are left out unless they are run
-    let core = ws.core.clone();
-    let mut files = Vec::new();
-    collect(&core, &mut files, &mut errors);
-    found.extend(
-        files
-            .into_iter()
-            .map(|p| (format!("core/{}", relative(&core, &p)), p))
-            .filter(|(logical, _)| scope == TestScope::Core || !is_test_file(logical)),
-    );
+    // The embedded core library under `.ebe/builds/<build>/core` is immutable for this
+    // compiler build; once scanned into `st.files`, skip re-walking and re-statting it.
+    let skip_core = st.core_scanned && scope != TestScope::Core;
+    if !skip_core {
+        // the tests of the core library and of dependencies are left out unless they are run
+        let core = ws.core.clone();
+        let mut files = Vec::new();
+        collect(&core, &mut files, &mut errors);
+        found.extend(
+            files
+                .into_iter()
+                .map(|p| (format!("core/{}", relative(&core, &p)), p))
+                .filter(|(logical, _)| scope == TestScope::Core || !is_test_file(logical)),
+        );
+    }
     for dep in ws.deps.values() {
         let src = dep.root.join("src");
         let mut files = Vec::new();
@@ -689,16 +708,32 @@ pub(crate) fn scan(
 
     let mut updated: Vec<(String, FileRecord)> = Vec::new();
     let mut id_changed = false;
-    let present: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
+    let mut present: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
+    if skip_core {
+        present.extend(st.files.keys().filter(|path| path.starts_with("core/")).cloned());
+    }
     let before = st.files.len();
     st.files.retain(|path, _| present.contains(path));
     let removed = st.files.len() != before;
-    let mut changed = removed || st.scan_errors != errors;
+    let errors_changed = st.scan_errors != errors;
+    let mut changed = removed || errors_changed;
+    let mut structure_changed = removed || errors_changed;
+    let mut changed_files = Vec::new();
     st.scan_errors = errors;
     // What the cache records about files: after this daemon's first scan the file table
     // holds all of it, unless a file is gone or new.
     let new_files = found.iter().any(|(logical, _)| !st.files.contains_key(logical));
-    let persisted = if !st.files_scanned || removed || new_files { cache.files() } else { BTreeMap::new() };
+    if new_files {
+        structure_changed = true;
+    }
+    let persisted = if !st.files_scanned || removed || new_files {
+        if st.files_scanned {
+            settle();
+        }
+        cache.files()
+    } else {
+        BTreeMap::new()
+    };
     st.files_scanned = true;
     // a file that is gone takes what was cached about it (and any emptied packages) with it
     if persisted.keys().any(|path| !present.contains(path)) {
@@ -745,6 +780,7 @@ pub(crate) fn scan(
             && !st.files.contains_key(&logical) && stamp.as_ref().ok() == Some(&record.stamp)
         {
             changed = true;
+            structure_changed = true;
             st.files.insert(logical, FileEntry {
                 id: FileId(record.id), abs, stamp: Some(record.stamp),
                 hash: record.content_hash, text: None, error: None,
@@ -777,19 +813,31 @@ pub(crate) fn scan(
             }
             Err(error) => (None, None, [0; 32], Some(error)),
         };
-        changed |= st.files.get(&logical).is_none_or(|old| {
-            old.stamp != stamp || old.abs != abs || old.error != error
-        });
+        let entry_changed = match st.files.get(&logical) {
+            None => {
+                structure_changed = true;
+                true
+            }
+            Some(old) => {
+                if old.abs != abs || old.error != error {
+                    structure_changed = true;
+                }
+                if old.hash != hash {
+                    changed_files.push(logical.clone());
+                }
+                old.stamp != stamp || old.abs != abs || old.error != error
+            }
+        };
+        changed |= entry_changed;
         st.files.insert(logical, FileEntry { id: FileId(id), abs, stamp, hash, text, error });
     }
-    if let Err(e) = cache.put_files(&updated) {
-        eprintln!("ebe: {e}");
+    if !skip_core && st.files.iter().any(|(k, f)| k.starts_with("core/") && f.error.is_none()) {
+        st.core_scanned = true;
     }
-    if id_changed
-        && let Err(e) = cache.set_next_file_id(st.next_file_id) {
-            eprintln!("ebe: {e}");
-        }
-    changed
+    if !updated.is_empty() || id_changed {
+        write_files(updated, id_changed.then_some(st.next_file_id));
+    }
+    ScanOutcome { changed, structure_changed, changed_files }
 }
 
 pub(crate) fn read_source(path: &Path) -> Result<std::sync::Arc<str>, String> {

@@ -12,15 +12,17 @@ use crate::lexer::{Token, lex};
 
 pub(crate) fn parse_source(text: &str) -> (GreenNode, Vec<SyntaxError>) {
     let tokens = lex(text);
-    let mut p = Parser::new(text, &tokens);
-    p.builder.start_node(SOURCE_FILE.into());
-    p.starts.push(0);
-    while !p.at(EOF) {
-        item(&mut p);
-    }
-    p.eat_trivia();
-    p.builder.finish_node();
-    (p.builder.finish(), p.errors)
+    crate::with_node_cache(|cache| {
+        let mut p = Parser::new(text, &tokens, cache);
+        p.builder.start_node(SOURCE_FILE.into());
+        p.starts.push(0);
+        while !p.at(EOF) {
+            item(&mut p);
+        }
+        p.eat_trivia();
+        p.builder.finish_node();
+        (p.builder.finish(), p.errors)
+    })
 }
 
 /// How tall a syntax tree may grow, in nodes from the root to the deepest leaf. Everything
@@ -35,7 +37,9 @@ struct Parser<'a> {
     /// Start offset of each token.
     offsets: Vec<u32>,
     pos: usize,
-    builder: GreenNodeBuilder<'static>,
+    /// Index of the first non-trivia token at or after `pos` (or `tokens.len()` if none).
+    next_sig: usize,
+    builder: GreenNodeBuilder<'a>,
     errors: Vec<SyntaxError>,
     /// The heights of the finished children of the nodes being built, all in one list:
     /// those of the innermost node come last, from `starts.last()` on.
@@ -92,7 +96,7 @@ const STMT_RECOVERY: &[SyntaxKind] = &[
 ];
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, tokens: &'a [Token]) -> Self {
+    fn new(text: &'a str, tokens: &'a [Token], cache: &'a mut rowan::NodeCache) -> Self {
         let mut offsets = Vec::with_capacity(tokens.len() + 1);
         let mut off = 0;
         for t in tokens {
@@ -100,15 +104,20 @@ impl<'a> Parser<'a> {
             off += t.len;
         }
         offsets.push(off);
+        let mut next_sig = 0;
+        while next_sig < tokens.len() && tokens[next_sig].kind.is_trivia() {
+            next_sig += 1;
+        }
         Parser {
             text,
             tokens,
             offsets,
             pos: 0,
-            builder: GreenNodeBuilder::new(),
+            next_sig,
+            builder: GreenNodeBuilder::with_cache(cache),
             errors: Vec::new(),
-            heights: Vec::new(),
-            starts: Vec::new(),
+            heights: Vec::with_capacity(64),
+            starts: Vec::with_capacity(32),
             deep: None,
             nesting: 0,
             types: 0,
@@ -120,10 +129,14 @@ impl<'a> Parser<'a> {
 
     /// Index of the n-th significant token at or after `pos`.
     fn nth_index(&self, mut n: usize) -> Option<usize> {
-        if self.deep.is_some() {
+        if self.deep.is_some() || self.next_sig >= self.tokens.len() {
             return None;
         }
-        let mut i = self.pos;
+        if n == 0 {
+            return Some(self.next_sig);
+        }
+        let mut i = self.next_sig + 1;
+        n -= 1;
         while i < self.tokens.len() {
             if !self.tokens[i].kind.is_trivia() {
                 if n == 0 {
@@ -140,10 +153,16 @@ impl<'a> Parser<'a> {
         self.nth_index(n).map_or(EOF, |i| self.tokens[i].kind)
     }
 
+    #[inline]
     fn current(&self) -> SyntaxKind {
-        self.nth(0)
+        if self.deep.is_some() || self.next_sig >= self.tokens.len() {
+            EOF
+        } else {
+            self.tokens[self.next_sig].kind
+        }
     }
 
+    #[inline]
     fn at(&self, kind: SyntaxKind) -> bool {
         self.current() == kind
     }
@@ -154,37 +173,30 @@ impl<'a> Parser<'a> {
 
     /// True when the current token and the next one are adjacent `>` `>` (a shift operator).
     fn at_shr(&self) -> bool {
-        match (self.nth_index(0), self.nth_index(1)) {
-            (Some(a), Some(b)) => {
-                b == a + 1 && self.tokens[a].kind == GT && self.tokens[b].kind == GT
-            }
-            _ => false,
+        if self.deep.is_some() || self.next_sig + 1 >= self.tokens.len() {
+            return false;
         }
+        let a = self.next_sig;
+        self.tokens[a].kind == GT && self.tokens[a + 1].kind == GT
     }
 
     /// True at `>>=`: three adjacent tokens, for the reason given at `at_ge`.
     fn at_shr_assign(&self) -> bool {
-        match (self.nth_index(0), self.nth_index(1), self.nth_index(2)) {
-            (Some(a), Some(b), Some(c)) => {
-                b == a + 1
-                    && c == b + 1
-                    && self.tokens[a].kind == GT
-                    && self.tokens[b].kind == GT
-                    && self.tokens[c].kind == EQ
-            }
-            _ => false,
+        if self.deep.is_some() || self.next_sig + 2 >= self.tokens.len() {
+            return false;
         }
+        let a = self.next_sig;
+        self.tokens[a].kind == GT && self.tokens[a + 1].kind == GT && self.tokens[a + 2].kind == EQ
     }
 
     /// True when the current token is `>` directly followed by `=`. The lexer never joins
     /// them so that `Vec<i32>=` still closes the generic argument list.
     fn at_ge(&self) -> bool {
-        match (self.nth_index(0), self.nth_index(1)) {
-            (Some(a), Some(b)) => {
-                b == a + 1 && self.tokens[a].kind == GT && self.tokens[b].kind == EQ
-            }
-            _ => false,
+        if self.deep.is_some() || self.next_sig + 1 >= self.tokens.len() {
+            return false;
         }
+        let a = self.next_sig;
+        self.tokens[a].kind == GT && self.tokens[a + 1].kind == EQ
     }
 
     /// True at an identifier spelled `text`: a word that is only a keyword in one place.
@@ -203,13 +215,12 @@ impl<'a> Parser<'a> {
             ),
             None => {
                 // Point at the end of the last significant token.
-                let mut end = 0;
-                for (i, t) in self.tokens.iter().enumerate() {
-                    if !t.kind.is_trivia() {
-                        end = self.offsets[i] + t.len;
+                for i in (0..self.tokens.len()).rev() {
+                    if !self.tokens[i].kind.is_trivia() {
+                        return TextRange::empty(TextSize::from(self.offsets[i] + self.tokens[i].len));
                     }
                 }
-                TextRange::empty(TextSize::from(end))
+                TextRange::empty(TextSize::from(0))
             }
         }
     }
@@ -233,7 +244,7 @@ impl<'a> Parser<'a> {
         if self.deep.is_some() {
             return;
         }
-        while self.pos < self.tokens.len() && self.tokens[self.pos].kind.is_trivia() {
+        while self.pos < self.next_sig {
             self.push_token();
         }
     }
@@ -243,6 +254,12 @@ impl<'a> Parser<'a> {
         let start = self.offsets[self.pos] as usize;
         self.builder.token(t.kind.into(), &self.text[start..start + t.len as usize]);
         self.pos += 1;
+        if self.pos > self.next_sig {
+            self.next_sig = self.pos;
+            while self.next_sig < self.tokens.len() && self.tokens[self.next_sig].kind.is_trivia() {
+                self.next_sig += 1;
+            }
+        }
     }
 
     fn bump(&mut self) {

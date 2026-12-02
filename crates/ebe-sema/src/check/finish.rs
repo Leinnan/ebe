@@ -57,11 +57,11 @@ impl<'a> Checker<'a> {
             && let Some(trait_ref) = self.env.marker_ref(Marker::Sync)
         {
             let bound = Bound { ty: sig.ty.clone(), trait_ref, assoc_eq: Vec::new() };
-            let origin = format!(
+            let origin = BoundOrigin::Text(format!(
                 ", which a static has to be: every thread can use `{}` at once. Mark it \
                  `#[thread_local]` to give every thread a value of its own",
                 sig.name
-            );
+            ));
             self.obligations.push(Obligation::Bound { bound, span: sig.ty_span, origin });
         }
         self.finish(root, span)
@@ -284,6 +284,7 @@ impl<'a> Checker<'a> {
                     };
                     let viewer = env.owner_of(self.file);
                     if let Some(failed) = traits::unmet(env, &self.assumed, Some(viewer), &ty, &tr) {
+                        let origin = origin.format(env);
                         let msg = self.not_implemented(&ty, &tr, &failed, &origin);
                         self.error(span, msg);
                         continue;
@@ -296,6 +297,7 @@ impl<'a> Checker<'a> {
                     if let Some((index, found, wanted)) =
                         traits::assoc_mismatch(env, &self.assumed, Some(viewer), &asked)
                     {
+                        let origin = origin.format(env);
                         let name = env
                             .trait_def(asked.trait_ref.trait_id)
                             .and_then(|t| t.assoc_types.get(index as usize))
@@ -350,13 +352,7 @@ impl<'a> Checker<'a> {
         let assumed = std::mem::take(&mut self.assumed);
         let saw_proj = self.saw_proj;
         let zonk = |ty: &Ty| -> Ty {
-            fn clean(ty: &Ty) -> Ty {
-                match ty {
-                    Ty::Infer(_) => Ty::Unit,
-                    other => other.map_parts(&mut clean),
-                }
-            }
-            let ty = clean(&infer.resolve(ty));
+            let ty = infer.resolve_or_unit(ty);
             // an associated type of a type that only became known later
             if saw_proj && ty.has_proj() {
                 traits::normalize(env, &assumed, Some(viewer), &ty)
@@ -387,8 +383,12 @@ impl<'a> Checker<'a> {
                     local.span,
                     format!("cannot infer the type of `{}`; add a type annotation", local.name),
                 ));
+                local.ty = zonk(&resolved);
+            } else if saw_proj && resolved.has_proj() {
+                local.ty = traits::normalize(env, &assumed, Some(viewer), &resolved);
+            } else {
+                local.ty = resolved;
             }
-            local.ty = zonk(&local.ty);
             // a value of a type that may be a `dyn` type cannot be held: it has no size
             if matches!(local.ty, Ty::Dyn(_)) && local.span != (0, 0) {
                 self.diags.push(Diagnostic::error(
@@ -686,49 +686,71 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let generics = &self.sig.generics;
-        let shorthands = std::mem::take(&mut self.shorthands);
-        let refs = self
-            .refs
-            .into_iter()
-            .map(|r| match r.target {
-                RefTarget::Symbol(symbol) => {
-                    IdeRef { span: r.span, symbol, detail: None, decl: r.decl, shorthand: false }
+        // A program is built without test code, so only tests may use it.
+        if self.check_test_isolation {
+            let own_id = self.sig.id;
+            for r in &self.refs {
+                let target = match &r.target {
+                    RefTarget::Symbol(Symbol::Def(d) | Symbol::Variant(d, _) | Symbol::Field(d, _, _)) => *d,
+                    RefTarget::Field(adt, _, _, _) => *adt,
+                    _ => continue,
+                };
+                if target != own_id && env.is_test_code(target) {
+                    self.diags.push(Diagnostic::error(
+                        r.span,
+                        "this is test code, written in a `_test.ebe` file or as a `#[test]`, \
+                         and only tests can use it: programs are built without it",
+                    ));
                 }
-                RefTarget::Local(id) => {
-                    let local = body.local(id);
-                    let param = body.params.contains(&id);
-                    let detail = format!(
-                        "{}{}{}: {}",
-                        if param { "" } else { "let " },
-                        if local.mutable { "mut " } else { "" },
-                        local.name,
-                        env.display(&local.ty, generics)
-                    );
-                    IdeRef {
-                        span: r.span,
-                        symbol: Symbol::Local { decl: local.span, mutable: local.mutable, param },
-                        detail: Some(detail),
-                        decl: r.decl,
-                        shorthand: shorthands.contains(&r.span),
+            }
+        }
+
+        let refs = if self.collect_ide {
+            let generics = &self.sig.generics;
+            let shorthands = std::mem::take(&mut self.shorthands);
+            self.refs
+                .into_iter()
+                .map(|r| match r.target {
+                    RefTarget::Symbol(symbol) => {
+                        IdeRef { span: r.span, symbol, detail: None, decl: r.decl, shorthand: false }
                     }
-                }
-                RefTarget::Field(adt, variant, index, ty) => {
-                    let name = env
-                        .adt(adt)
-                        .and_then(|a| a.fields(variant).get(index as usize))
-                        .map_or(String::new(), |f| f.name.clone());
-                    let ty = zonk(&ty);
-                    IdeRef {
-                        span: r.span,
-                        symbol: Symbol::Field(adt, variant, index),
-                        detail: Some(format!("{name}: {}", env.display(&ty, generics))),
-                        decl: r.decl,
-                        shorthand: shorthands.contains(&r.span),
+                    RefTarget::Local(id) => {
+                        let local = body.local(id);
+                        let param = body.params.contains(&id);
+                        let detail = format!(
+                            "{}{}{}: {}",
+                            if param { "" } else { "let " },
+                            if local.mutable { "mut " } else { "" },
+                            local.name,
+                            env.display(&local.ty, generics)
+                        );
+                        IdeRef {
+                            span: r.span,
+                            symbol: Symbol::Local { decl: local.span, mutable: local.mutable, param },
+                            detail: Some(detail),
+                            decl: r.decl,
+                            shorthand: shorthands.contains(&r.span),
+                        }
                     }
-                }
-            })
-            .collect();
+                    RefTarget::Field(adt, variant, index, ty) => {
+                        let name = env
+                            .adt(adt)
+                            .and_then(|a| a.fields(variant).get(index as usize))
+                            .map_or(String::new(), |f| f.name.clone());
+                        let ty = zonk(&ty);
+                        IdeRef {
+                            span: r.span,
+                            symbol: Symbol::Field(adt, variant, index),
+                            detail: Some(format!("{name}: {}", env.display(&ty, generics))),
+                            decl: r.decl,
+                            shorthand: shorthands.contains(&r.span),
+                        }
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Every closure becomes a body of its own, compacted to only the expressions,
         // patterns and locals reachable from that closure (avoiding O(N * C) cloning).
         let mut bodies = Vec::with_capacity(1 + lifted.len());

@@ -208,6 +208,7 @@ impl FixCx<'_, '_> {
     /// other packages.
     fn importable(&mut self, path: &Path, name: &str) -> Vec<String> {
         let here = self.package_of(path);
+        self.require_all_core();
         let env = self.packages().env.clone();
         let mut out = Vec::new();
         for scope in env.scopes() {
@@ -234,6 +235,7 @@ impl FixCx<'_, '_> {
     /// The public traits of other packages with a method `name`, as paths to import.
     fn traits_with(&mut self, path: &Path, name: &str) -> Vec<String> {
         let here = self.package_of(path);
+        self.require_all_core();
         let env = self.packages().env.clone();
         let mut out = Vec::new();
         for scope in env.scopes() {

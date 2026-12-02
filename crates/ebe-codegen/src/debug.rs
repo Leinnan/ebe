@@ -208,7 +208,7 @@ impl Types<'_, '_> {
 
     fn adt(&mut self, unit: &mut Unit, ty: &Ty, adt: ebe_sema::ty::DefId, targs: &[Ty], size: u64) -> Option<UnitEntryId> {
         let def = self.env.adt(adt)?.clone();
-        let offsets = self.layouts.adt(ty).offsets;
+        let offsets = self.layouts.adt(ty).offsets.clone();
         match &def.kind {
             AdtKind::Struct(fields) => {
                 let id = self.structure(unit, self.root, self.name(ty), size);

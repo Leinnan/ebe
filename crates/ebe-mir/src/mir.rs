@@ -295,18 +295,26 @@ pub enum Term {
 }
 
 impl Term {
-    pub fn successors(&self) -> Vec<BlockIdx> {
+    pub fn for_each_successor(&self, mut f: impl FnMut(BlockIdx)) {
         match self {
-            Term::Goto(b) => vec![*b],
+            Term::Goto(b) => f(*b),
             Term::Switch { cases, default, .. } => {
-                let mut out: Vec<BlockIdx> = cases.iter().map(|c| c.1).collect();
-                out.push(*default);
-                out
+                for &(_, b) in cases {
+                    f(b);
+                }
+                f(*default);
             }
-            Term::Return | Term::Unreachable => Vec::new(),
-            Term::Call { target, .. } => target.iter().copied().collect(),
-            Term::Drop { target, .. } => vec![*target],
+            Term::Return | Term::Unreachable => {}
+            Term::Call { target: Some(b), .. } => f(*b),
+            Term::Call { target: None, .. } => {}
+            Term::Drop { target, .. } => f(*target),
         }
+    }
+
+    pub fn successors(&self) -> Vec<BlockIdx> {
+        let mut out = Vec::new();
+        self.for_each_successor(|b| out.push(b));
+        out
     }
 }
 
