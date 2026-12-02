@@ -631,9 +631,11 @@ fn watch_keeps_values_across_restarts() {
     // a field added to the kept struct starts as the new build makes it; the rest goes on
     p.write("src/main.ebe", &program("    lives: i32,\n", ", lives: 3", " lives {}\", game.score, game.lives); //"));
     wait_for(&lines, &mut seen, "keeping game");
-    let next = lines.recv_timeout(Duration::from_secs(30)).unwrap();
-    let score: i32 = next.strip_prefix("score ").and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
-    assert!(score > 5 && next.ends_with("lives 3"), "{next}\n{}", seen.join("\n"));
+    wait_for_program(&lines, &mut seen, " lives 3");
+    let score = seen.iter().find_map(|line| {
+        line.strip_prefix("score ")?.strip_suffix(" lives 3")?.parse::<i32>().ok()
+    });
+    assert!(score.is_some_and(|score| score > 5), "{}", seen.join("\n"));
 
     let pid = watch.id().to_string();
     assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());

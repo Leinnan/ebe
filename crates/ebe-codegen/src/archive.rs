@@ -6,8 +6,8 @@
 //! `--whole-archive`): every member is linked, exactly as the loose files were. Nothing
 //! looks a symbol up in them, so they have no symbol table.
 //!
-//! The format is the BSD one on macOS, with each member's code at an 8-byte boundary (the
-//! name is stored in front of the code and padded), and the System V one elsewhere.
+//! The format is Darwin's BSD variant on macOS, with the names and objects padded so
+//! each starts or ends on the required 8-byte boundary, and System V elsewhere.
 
 use std::io::Write;
 use std::path::Path;
@@ -19,34 +19,29 @@ pub fn write(path: &Path, members: &[impl AsRef<[u8]>]) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
     out.write_all(b"!<arch>\n")?;
     let mut pos: usize = 8;
-    let zeros = [0u8; 16];
+    let zeros = [0u8; 8];
+    let newlines = [b'\n'; 8];
     for (index, code) in members.iter().enumerate() {
         let code = code.as_ref();
         let name = format!("{index}.o");
         if cfg!(target_os = "macos") {
             // `#1/<n>`: the name is the first `n` bytes of the member
-            let mut n = name.len() + 1;
-            while !(pos + 60 + n).is_multiple_of(8) {
-                n += 1;
-            }
-            write_header(&mut out, &format!("#1/{n}"), n + code.len())?;
+            let name_end = pos + 60 + name.len() + 1;
+            let n = name_end.next_multiple_of(8) - (pos + 60);
+            let padded_code_size = code.len().next_multiple_of(8);
+            write_header(&mut out, &format!("#1/{n}"), n + padded_code_size)?;
             out.write_all(name.as_bytes())?;
-            let pad = n - name.len();
-            if pad <= zeros.len() {
-                out.write_all(&zeros[..pad])?;
-            } else {
-                out.write_all(&vec![0u8; pad])?;
-            }
-            pos += 60 + n;
+            out.write_all(&zeros[..n - name.len()])?;
+            out.write_all(code)?;
+            // Darwin counts the padding at the end of the object in the member size.
+            out.write_all(&newlines[..padded_code_size - code.len()])?;
+            pos += 60 + n + padded_code_size;
         } else {
             write_header(&mut out, &format!("{name}/"), code.len())?;
-            pos += 60;
-        }
-        out.write_all(code)?;
-        pos += code.len();
-        if !pos.is_multiple_of(2) {
-            out.write_all(b"\n")?;
-            pos += 1;
+            out.write_all(code)?;
+            if !code.len().is_multiple_of(2) {
+                out.write_all(b"\n")?;
+            }
         }
     }
     out.flush()
@@ -86,13 +81,22 @@ mod tests {
         let path = dir.join("t.a");
         super::write(&path, &[b"abc".to_vec(), b"defgh".to_vec()]).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.starts_with(b"!<arch>\n"));
-        // the members can be listed by the system's `ar`
-        let out = std::process::Command::new("ar").arg("t").arg(&path).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), ["0.o", "1.o"]);
-        let out = std::process::Command::new("ar").arg("p").arg(&path).arg("1.o").output().unwrap();
-        assert_eq!(out.stdout, b"defgh");
+        let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice()).unwrap();
+        let mut members = archive.members();
+        for (name, expected) in [(b"0.o", b"abc".as_slice()), (b"1.o", b"defgh".as_slice())] {
+            let member = members.next().unwrap().unwrap();
+            assert_eq!(member.name(), name);
+            let data = member.data(bytes.as_slice()).unwrap();
+            if cfg!(target_os = "macos") {
+                assert!(member.file_range().0.is_multiple_of(8));
+                assert_eq!(data.len(), expected.len().next_multiple_of(8));
+                assert!(data[expected.len()..].iter().all(|byte| *byte == b'\n'));
+            } else {
+                assert_eq!(data.len(), expected.len());
+            }
+            assert_eq!(&data[..expected.len()], expected);
+        }
+        assert!(members.next().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

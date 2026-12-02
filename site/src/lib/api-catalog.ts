@@ -62,7 +62,7 @@ export function loadCatalog(): { groups: CatalogGroup[]; entries: Map<string, Ca
       .map((category) => ({ category, entries: all.filter((e) => pick(e) && e.category === category) }))
       .filter((c) => c.entries.length > 0),
   });
-  const everyCategory = [...CORE_CATEGORIES, ...VENDOR_CATEGORIES] as const;
+  const everyCategory = [...new Set([...CORE_CATEGORIES, ...VENDOR_CATEGORIES])];
   const groups = [
     group('core', 'Core', CORE_CATEGORIES, (e) => e.summary.library === 'core' && !e.bindings),
     group('vendor', 'Vendor', VENDOR_CATEGORIES, (e) => e.summary.library !== 'core' && !e.bindings),

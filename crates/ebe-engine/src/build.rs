@@ -49,7 +49,7 @@ fn jump_consistent_hash(mut key: u64, num_buckets: u64) -> u64 {
 type Shard = (Vec<Item>, Vec<Arc<mono::MadeStatic>>);
 
 /// Bump to invalidate cached object code after a code generator change.
-const CODEGEN_VERSION: &str = "19";
+const CODEGEN_VERSION: &str = "20";
 
 #[derive(Clone, Copy)]
 pub(crate) struct LinkRecord {
@@ -88,8 +88,7 @@ fn archive_path<'a>(dir: &Path, group: &str, members: impl Iterator<Item = &'a U
 
 /// Whether a build links the C packages as shared libraries: a dev build of a program or
 /// its tests on macOS, not one that must run on its own (`ebe bundle`), nor when
-/// `EBE_SHARED_NATIVE=0` says not to. (On x86-64 Linux a variadic call made by Cranelift
-/// leaves `%al` as it happens to be, which a call through a shared library's GOT shows.)
+/// `EBE_SHARED_NATIVE=0` says not to.
 fn dev_shared_native(options: BuildOptions, target: Target) -> bool {
     cfg!(target_os = "macos")
         && !ebe_sema::target::current().is_wasm()
@@ -1135,24 +1134,33 @@ impl Session<'_> {
             .filter_map(|f| f.link_lib.clone())
             .collect();
         inputs.libs.extend(declared);
-        let shared = dev_shared_native(options, target);
+        // A package can refer to symbols supplied by another package or by the program.
+        // If any package cannot link on its own, use the normal archive link for all of them.
+        let shared_libraries = if dev_shared_native(options, target) {
+            native
+                .iter()
+                .map(|lib| match (&lib.archive, &lib.rust_archive) {
+                    (Some(archive), None) => dev_shared_library(lib, archive, options.backend).map(Some),
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        } else {
+            None
+        };
         // frameworks that only the C packages' shared libraries use, as far as is known
         let mut dylib_frameworks: Vec<String> = Vec::new();
-        for lib in native {
+        for (index, lib) in native.iter().enumerate() {
             // A dev build links a C package's shared library, which carries the frameworks
             // the package needs: the program's link reads none of them, which is most of the
             // time a link of a program on such a package takes. The system libraries stay:
             // the package's Ebe code may call them itself (as `tls` calls OpenSSL).
-            if shared
-                && lib.rust_archive.is_none()
-                && let Some(archive) = &lib.archive
-            {
-                let library = dev_shared_library(lib, archive, options.backend).map_err(BuildError::Other)?;
+            if let Some(library) = shared_libraries.as_ref().and_then(|libraries| libraries[index].as_ref()) {
                 let dir = library.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
                 if !inputs.flags.contains(&dir) {
                     inputs.flags.extend(["-Xlinker".to_string(), "-rpath".to_string(), "-Xlinker".to_string(), dir]);
                 }
-                inputs.archives.push(library);
+                inputs.archives.push(library.clone());
                 for name in &lib.libs {
                     if !inputs.libs.contains(name) {
                         inputs.libs.push(name.clone());

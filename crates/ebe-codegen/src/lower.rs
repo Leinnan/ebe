@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     self, AbiParam, ArgumentPurpose, AtomicRmwOp, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
@@ -11,7 +12,9 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget, default_libcall_names,
+};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ebe_mir::{
     Body, Callee, Const, Glue, GlueLang, Instance, Operand, Place, Proj, Rvalue, Static, Stmt,
@@ -38,6 +41,7 @@ struct Unit<'a> {
     funcs: HashMap<String, FuncId>,
     inst_funcs: HashMap<Instance, FuncId>,
     inst_rets: HashMap<Instance, Ty>,
+    variadic_thunks: HashMap<(FuncId, X64Varargs), FuncId>,
     defined: HashSet<String>,
     strings: HashMap<Vec<u8>, DataId>,
     /// The files included with `include_str` and `include_bytes`, by the hash of their
@@ -59,6 +63,12 @@ struct Unit<'a> {
     bodies: HashMap<String, FuncId>,
     /// How to unwind each function compiled so far, when this unit writes `.eh_frame` itself.
     unwind: Option<Vec<(FuncId, cranelift_codegen::isa::unwind::systemv::UnwindInfo)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum X64Varargs {
+    SysV { xmm_count: u8 },
+    Windows { xmm_mask: u8 },
 }
 
 /// What the debug information will say about a function, before its symbol is known.
@@ -157,6 +167,7 @@ pub fn compile(
         funcs: HashMap::new(),
         inst_funcs: HashMap::new(),
         inst_rets: HashMap::new(),
+        variadic_thunks: HashMap::new(),
         defined: fns.iter().map(|f| f.symbol.to_string()).collect(),
         strings: HashMap::new(),
         included,
@@ -486,15 +497,14 @@ impl<'a> Unit<'a> {
         let body = self.module.declare_func_in_data(self.bodies[symbol], &mut desc);
         desc.write_function_addr(0, body);
         self.module.define_data(slot, &desc).map_err(err)?;
-        let target = cranelift_module::ModuleRelocTarget::from(slot);
-        let reloc = |offset: u32, kind: cranelift_codegen::binemit::Reloc, addend: i64| cranelift_module::ModuleReloc {
+        let target = ModuleRelocTarget::from(slot);
+        let reloc = |offset: u32, kind: Reloc, addend: i64| ModuleReloc {
             offset,
             kind,
             name: target.clone(),
             addend,
         };
-        use cranelift_codegen::binemit::Reloc;
-        let (code, relocs): (Vec<u8>, Vec<cranelift_module::ModuleReloc>) = match self.module.isa().name() {
+        let (code, relocs): (Vec<u8>, Vec<ModuleReloc>) = match self.module.isa().name() {
             // adrp x16, slot@GOTPAGE; ldr x16, [x16, slot@GOTPAGEOFF]; ldr x16, [x16]; br x16
             "aarch64" => (
                 [0x9000_0010u32, 0xF940_0210, 0xF940_0210, 0xD61F_0200].iter().flat_map(|i| i.to_le_bytes()).collect(),
@@ -509,6 +519,46 @@ impl<'a> Unit<'a> {
         };
         self.module.define_function_bytes(self.funcs[symbol], 16, &code, &relocs).map_err(err)?;
         Ok(())
+    }
+
+    /// Cranelift places the ordinary arguments. The thunk supplies the extra register
+    /// state required by C varargs and jumps to the callee with the stack untouched.
+    fn variadic_thunk(&mut self, callee: FuncId, abi: X64Varargs) -> Result<FuncId, String> {
+        if let Some(&id) = self.variadic_thunks.get(&(callee, abi)) {
+            return Ok(id);
+        }
+        let (code, offset, kind) = match abi {
+            X64Varargs::SysV { xmm_count } => {
+                // mov al, xmm_count; jmp [rip + callee@GOTPCREL]
+                (vec![0xb0, xmm_count, 0xff, 0x25, 0, 0, 0, 0], 4, Reloc::X86GOTPCRel4)
+            }
+            X64Varargs::Windows { xmm_mask } => {
+                // movq rcx, xmm0; movq rdx, xmm1; movq r8, xmm2; movq r9, xmm3
+                let mirrors = [
+                    [0x66, 0x48, 0x0f, 0x7e, 0xc1],
+                    [0x66, 0x48, 0x0f, 0x7e, 0xca],
+                    [0x66, 0x49, 0x0f, 0x7e, 0xd0],
+                    [0x66, 0x49, 0x0f, 0x7e, 0xd9],
+                ];
+                let mut code = Vec::new();
+                for (slot, bytes) in mirrors.iter().enumerate() {
+                    if xmm_mask & (1 << slot) != 0 {
+                        code.extend_from_slice(bytes);
+                    }
+                }
+                // jmp callee; the COFF linker resolves imported functions through their stubs.
+                let offset = code.len() as u32 + 1;
+                code.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+                (code, offset, Reloc::X86CallPCRel4)
+            }
+        };
+        // The declaration only supplies an address. Each indirect call has its own signature.
+        let sig = self.module.make_signature();
+        let id = self.module.declare_anonymous_function(&sig).map_err(err)?;
+        let reloc = ModuleReloc { offset, kind, name: callee.into(), addend: -4 };
+        self.module.define_function_bytes(id, 16, &code, &[reloc]).map_err(err)?;
+        self.variadic_thunks.insert((callee, abi), id);
+        Ok(id)
     }
 
     fn compile_fn(
@@ -1678,11 +1728,11 @@ impl FnCx<'_, '_, '_> {
         let sig = self.unit.extern_sig(&params, &ret)?;
         let values = self.c_args(&sig, args, dest)?;
         let id = self.unit.func_for(inst)?;
-        let fref = self.func_ref(id);
         let variadic = matches!(inst, Instance::Fn(f, _) if self.unit.env.fn_sig(*f).is_some_and(|s| s.variadic));
-        let call = if variadic && args.len() > sig.args.len() {
-            self.call_variadic(&sig, fref, &args[sig.args.len()..], values)?
+        let call = if variadic {
+            self.call_variadic(&sig, id, &args[sig.args.len()..], values)?
         } else {
+            let fref = self.func_ref(id);
             self.b.ins().call(fref, &values)
         };
         self.c_results(&sig, call, dest);
@@ -1770,14 +1820,14 @@ impl FnCx<'_, '_, '_> {
     fn call_variadic(
         &mut self,
         sig: &CSig,
-        fref: cranelift_codegen::ir::FuncRef,
+        callee: FuncId,
         extra: &[Operand],
         mut values: Vec<Value>,
     ) -> Result<cranelift_codegen::ir::Inst, String> {
         let call_conv = self.unit.module.isa().default_call_conv();
         let mut call_sig = sig.signature(call_conv, self.unit.ptr);
         let apple_arm64 = self.unit.c_target == Some(CTarget::Aarch64Apple);
-        if apple_arm64 {
+        if apple_arm64 && !extra.is_empty() {
             // Apple's ABI puts every extra argument on the stack: fill the eight integer
             // registers the fixed arguments left free, so that the extras come after them
             let used = call_sig
@@ -1817,6 +1867,23 @@ impl FnCx<'_, '_, '_> {
             call_sig.params.push(AbiParam::new(types::I64));
             values.push(wide);
         }
+        let callee = match self.unit.c_target {
+            Some(CTarget::X64SysV) => {
+                let xmm_count = call_sig.params.iter().filter(|p| p.value_type.is_float()).count().min(8) as u8;
+                self.unit.variadic_thunk(callee, X64Varargs::SysV { xmm_count })?
+            }
+            Some(CTarget::X64Win) => {
+                let mut xmm_mask = 0;
+                for (slot, param) in call_sig.params.iter().take(4).enumerate() {
+                    if param.value_type.is_float() {
+                        xmm_mask |= 1 << slot;
+                    }
+                }
+                if xmm_mask == 0 { callee } else { self.unit.variadic_thunk(callee, X64Varargs::Windows { xmm_mask })? }
+            }
+            _ => callee,
+        };
+        let fref = self.func_ref(callee);
         let sigref = self.b.import_signature(call_sig);
         let addr = self.b.ins().func_addr(self.unit.ptr, fref);
         Ok(self.b.ins().call_indirect(sigref, addr, &values))

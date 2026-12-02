@@ -737,10 +737,15 @@ double sum_doubles(int count, ...) {
     va_end(args);
     return total;
 }
+
+double fixed_double(double value, ...) {
+    return value;
+}
 "#;
     let ebe = r#"
 extern "C" {
     fn sum_doubles(count: i32, ...) -> f64;
+    fn fixed_double(value: f64, ...) -> f64;
     fn snprintf(buf: *u8, size: usize, format: *u8, ...) -> i32;
 }
 
@@ -753,7 +758,9 @@ fn main() {
         room.push(0);
     }
     unchecked {
+        println("{} {}", sum_doubles(0), fixed_double(b));
         println("{}", sum_doubles(3, a, b, c));
+        println("{}", sum_doubles(10, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64, 9.0f64, 10.0f64));
         let n = snprintf(room.as_mut_slice().ptr(), 64, c"%.2f %.2f", a, b);
         println("{}", String::from_utf8_lossy(room.as_slice()[0..n as usize]));
     }
@@ -764,7 +771,7 @@ fn main() {
         &[("src/main.ebe", ebe), ("native/va_flt.c", c)],
     );
     let out = run_workspace(&ws);
-    assert_eq!(out.stdout, "4.5\n1.50 2.25\n", "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "0.0 2.25\n4.5\n55.0\n1.50 2.25\n", "stderr: {}", out.stderr);
 }
 
 #[test]

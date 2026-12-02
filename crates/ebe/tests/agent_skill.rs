@@ -40,10 +40,13 @@ fn text(out: &Output) -> String {
 #[test]
 fn the_skill_says_what_it_is_for() {
     let skill = skill();
-    let front = skill.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map(|(front, _)| front);
-    let front = front.expect("SKILL.md starts with front matter between `---` lines");
-    assert!(front.lines().any(|l| l == "name: ebe"), "{front}");
-    let description = front.lines().find_map(|l| l.strip_prefix("description: ")).expect("a description");
+    let lines: Vec<_> = skill.lines().collect();
+    let mut sections = lines.split(|line| *line == "---");
+    let before = sections.next().unwrap();
+    let front = sections.next().unwrap_or_default();
+    assert!(before.is_empty() && sections.next().is_some(), "SKILL.md starts with front matter between `---` lines");
+    assert!(front.contains(&"name: ebe"), "{front:?}");
+    let description = front.iter().find_map(|l| l.strip_prefix("description: ")).expect("a description");
     assert!(description.contains("not Rust") && description.len() < 1024, "{description}");
 }
 

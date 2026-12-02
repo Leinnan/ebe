@@ -16,7 +16,7 @@ export const CORE_CATEGORIES = [
   'Tooling & testing',
 ] as const;
 
-export const VENDOR_CATEGORIES = ['Graphics & windows', 'GUI', 'Audio & media', 'Games', 'Security'] as const;
+export const VENDOR_CATEGORIES = ['Graphics & windows', 'GUI', 'Audio & media', 'Games', 'Networking', 'Security'] as const;
 
 export type CoreCategory = (typeof CORE_CATEGORIES)[number];
 export type VendorCategory = (typeof VENDOR_CATEGORIES)[number];
@@ -74,6 +74,10 @@ export const PACKAGE_CATEGORIES: Record<string, ApiCategory> = {
   box3d: 'Games',
   'box3d/sys': 'Games',
   box3d_raylib: 'Games',
+  iroh: 'Networking',
+  'iroh/protocol': 'Networking',
+  'iroh/sys': 'Networking',
+  'iroh/ticket': 'Networking',
   tls: 'Security',
 };
 

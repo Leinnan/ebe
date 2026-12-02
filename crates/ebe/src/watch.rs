@@ -306,9 +306,10 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
                     if let Some(mut old) = program.take() {
                         old.stop();
                     }
+                    // The new program can consume the saved values as soon as it starts.
+                    let kept = state.kept();
                     let started_program = Program::start(&output, &options, &state)?;
                     let verb = if restarting { "restarted" } else { "started" };
-                    let kept = state.kept();
                     if kept.is_empty() {
                         say(&format!("{verb} {name} ({took})"));
                     } else {

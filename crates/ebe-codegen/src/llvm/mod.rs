@@ -211,43 +211,12 @@ fn emit_object(
             unit.module.verify().map_err(|error| error.to_string())?;
         }
     }
-    let object = machine
+    let buffer = machine
         .write_to_memory_buffer(&unit.module, FileType::Object)
-        .map(|buffer| buffer.as_slice().to_vec())
         .map_err(|error| error.to_string())?;
-    Ok(if c_target == CTarget::Wasm { wasm_sections_only(object) } else { object })
-}
-
-/// A WebAssembly object without what follows its last section. The buffer LLVM hands back
-/// can end in a NUL byte, which Mach-O and ELF readers ignore but a WebAssembly reader takes
-/// for the start of another section.
-fn wasm_sections_only(mut object: Vec<u8>) -> Vec<u8> {
-    fn uleb(bytes: &[u8], at: &mut usize) -> Option<usize> {
-        let (mut value, mut shift) = (0usize, 0);
-        loop {
-            let byte = *bytes.get(*at)?;
-            *at += 1;
-            value |= ((byte & 0x7f) as usize) << shift;
-            if byte < 0x80 {
-                return Some(value);
-            }
-            shift += 7;
-        }
-    }
-    // the magic number and the version, then sections of an id, a size and the contents
-    let mut end = 8;
-    let mut at = 8;
-    while at < object.len() {
-        at += 1;
-        let Some(size) = uleb(&object, &mut at) else { break };
-        if at + size > object.len() {
-            break;
-        }
-        at += size;
-        end = at;
-    }
-    object.truncate(end);
-    object
+    // Inkwell includes LLVM's one-byte buffer terminator in the slice.
+    let bytes = buffer.as_slice();
+    Ok(bytes[..bytes.len() - 1].to_vec())
 }
 
 struct Unit<'cx, 'env> {
