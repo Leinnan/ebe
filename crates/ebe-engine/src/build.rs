@@ -49,7 +49,7 @@ fn jump_consistent_hash(mut key: u64, num_buckets: u64) -> u64 {
 type Shard = (Vec<Item>, Vec<Arc<mono::MadeStatic>>);
 
 /// Bump to invalidate cached object code after a code generator change.
-const CODEGEN_VERSION: &str = "20";
+const CODEGEN_VERSION: &str = "21";
 
 #[derive(Clone, Copy)]
 pub(crate) struct LinkRecord {

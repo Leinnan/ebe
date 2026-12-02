@@ -316,6 +316,7 @@ mod tests {
     fn crlf_is_kept_in_multiline_tokens_and_between_them() {
         let src = "fn main() {\r\n    let text = \"one\r\ntwo\";\r\n}\r\n";
         assert_eq!(fmt(src), src);
+        assert_eq!(fmt("// one\r\n// two\r\n"), "// one\r\n// two\r\n");
     }
 
     #[test]
