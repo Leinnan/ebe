@@ -1158,6 +1158,13 @@ pub fn package_of(logical: &str) -> String {
     dir.strip_prefix("src/").unwrap_or(dir).to_string()
 }
 
+fn always_active_package(pkg: &str) -> bool {
+    !ebe_sema::scope::is_core_package(pkg)
+        || matches!(pkg, ebe_sema::scope::CORE | ebe_sema::scope::REFLECT)
+        // The Windows runtime in `core` calls through to `core/os`.
+        || (cfg!(windows) && ebe_sema::target::current().is_host() && pkg == "core/os")
+}
+
 /// The dependency that owns a package, or `None` for the project's own packages.
 fn package_owner<'a>(pkg: &'a str, ws: &Workspace, from_src: bool) -> Option<&'a str> {
     if from_src {
@@ -1452,7 +1459,7 @@ impl Session<'_> {
 
     /// Ensure a `core/*` package is included in the active package set.
     pub fn require_core(&mut self, pkg: &str) {
-        if !ebe_sema::scope::is_core_package(pkg) || pkg == ebe_sema::scope::CORE || pkg == ebe_sema::scope::REFLECT {
+        if always_active_package(pkg) {
             return;
         }
         if self.st.all_core_required || self.st.required_core.contains(pkg) {
@@ -1489,10 +1496,7 @@ impl Session<'_> {
                 .keys()
                 .filter(|path| {
                     let pkg = package_of(path);
-                    !ebe_sema::scope::is_core_package(&pkg)
-                        || pkg == ebe_sema::scope::CORE
-                        || pkg == ebe_sema::scope::REFLECT
-                        || self.st.required_core.contains(&pkg)
+                    always_active_package(&pkg) || self.st.required_core.contains(&pkg)
                 })
                 .cloned()
                 .collect()
@@ -1897,12 +1901,7 @@ impl Session<'_> {
         } else {
             let mut any_tests = false;
             for pkg in &names {
-                let is_core = ebe_sema::scope::is_core_package(pkg);
-                if !is_core
-                    || pkg == ebe_sema::scope::CORE
-                    || pkg == ebe_sema::scope::REFLECT
-                    || self.st.required_core.contains(pkg)
-                {
+                if always_active_package(pkg) || self.st.required_core.contains(pkg) {
                     active_pkgs.insert(pkg.clone());
                     let (pkg_deps, has_tests) = load_pkg(self, pkg, &mut trees, &mut deps, &mut program_deps);
                     any_tests |= has_tests;

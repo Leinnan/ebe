@@ -273,12 +273,6 @@ impl<'cx> Unit<'cx, '_> {
         }
         let function = self.module.add_function(name, ty, None);
         sig.attributes(self.cx, self.c_target == CTarget::Wasm, |loc, attr| function.add_attribute(loc, attr));
-        // Windows commits stack pages one at a time behind a guard page; large frames must
-        // touch each page on the way down. Only definitions are affected.
-        if cfg!(windows) {
-            let probe = self.cx.create_string_attribute("probe-stack", "inline-asm");
-            function.add_attribute(inkwell::attributes::AttributeLoc::Function, probe);
-        }
         // a frame pointer and unwind tables in every function, so that a backtrace can walk
         // the stack, as through the code Cranelift makes
         if self.c_target != CTarget::Wasm {

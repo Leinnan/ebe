@@ -37,7 +37,11 @@ impl Project {
     fn write(&self, path: &str, text: &str) {
         let full = self.root.join(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(full, text).unwrap();
+        // Stage outside the project root and rename into place so a running `ebe watch`
+        // never observes a truncated file mid-write.
+        let staging = self.root.parent().unwrap().join(".write.tmp");
+        std::fs::write(&staging, text).unwrap();
+        std::fs::rename(&staging, &full).unwrap();
     }
 }
 

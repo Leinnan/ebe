@@ -623,3 +623,10 @@ fn nesting_below_the_limit_is_kept() {
         assert!(tall > n / 4);
     }
 }
+
+#[test]
+fn string_literals_normalize_crlf_line_endings_but_keep_escapes() {
+    assert_eq!(crate::unescape_string("\"one\r\ntwo\r\n\"").unwrap(), "one\ntwo\n");
+    assert_eq!(crate::unescape_string("\"one\\r\\ntwo\"").unwrap(), "one\r\ntwo");
+    assert_eq!(crate::unescape_c_string("\"a\r\nb\\r\\n\"").unwrap(), b"a\nb\r\n");
+}

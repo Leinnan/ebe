@@ -549,14 +549,14 @@ fn tests_with_a_context_report_without_stopping_and_clean_up() {
     // a golden file that is missing, then written, then out of date
     let golden = outcome("golden");
     assert_eq!(golden.status, Status::Failed);
-    assert_contains(&golden.output, "src/testdata/out.txt: ");
+    assert_contains(&golden.output.replace('\\', "/"), "src/testdata/out.txt: ");
     assert_contains(&golden.output, "run `ebe test --update` to write it");
     run(RunOptions { filters: vec!["golden".into()], update: true, ..RunOptions::default() });
     assert_eq!(std::fs::read_to_string(ws.path("src/testdata/out.txt")).unwrap(), "one\ntwo\n");
     assert_eq!(run(RunOptions { filters: vec!["golden".into()], ..RunOptions::default() })[0].status, Status::Passed);
     ws.write("src/testdata/out.txt", "one\nthree\n");
     let golden = &run(RunOptions { filters: vec!["golden".into()], ..RunOptions::default() })[0];
-    assert_contains(&golden.output, "src/testdata/out.txt differs from what the test made (- expected, + actual):\n  one\n- three\n+ two\n");
+    assert_contains(&golden.output.replace('\\', "/"), "src/testdata/out.txt differs from what the test made (- expected, + actual):\n  one\n- three\n+ two\n");
 
     // scratch directories are gone when the test is
     let scratch = outcome("leaves_no_scratch").output;

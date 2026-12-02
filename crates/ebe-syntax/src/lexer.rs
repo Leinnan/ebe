@@ -51,7 +51,12 @@ impl Lexer<'_> {
                 WHITESPACE
             }
             b'/' if self.peek(1) == b'/' => {
-                self.eat_while(|c| c != b'\n');
+                while self.pos < self.bytes.len()
+                    && self.peek(0) != b'\n'
+                    && !(self.peek(0) == b'\r' && self.peek(1) == b'\n')
+                {
+                    self.pos += 1;
+                }
                 COMMENT
             }
             b'/' if self.peek(1) == b'*' => {

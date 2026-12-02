@@ -294,6 +294,9 @@ fn old_builds_are_removed() {
     std::fs::create_dir_all(project.root.join(".ebe/core")).unwrap();
     std::fs::write(project.root.join(".ebe/cache.redb"), b"").unwrap();
     assert!(project.ebe(&["check"]).status.success());
+    // Stale builds are pruned in the background. Stopping waits for the daemon's tasks.
+    let stop = project.ebe(&["daemon", "stop"]);
+    assert!(stop.status.success(), "{}", text(&stop.stderr));
     assert!(!stale.exists());
     assert!(recent.exists());
     assert!(!project.root.join(".ebe/core").exists());
