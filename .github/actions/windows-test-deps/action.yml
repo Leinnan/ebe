@@ -1,5 +1,5 @@
 name: Windows test dependencies
-description: Install OpenSSL and pkgconf for the native TLS tests
+description: Install OpenSSL, pkgconf, and a Clang compatible with MSVC STL for Windows tests
 runs:
   using: composite
   steps:
@@ -13,3 +13,41 @@ runs:
         "PKG_CONFIG=$installed\tools\pkgconf\pkgconf.exe" >> $env:GITHUB_ENV
         "PKG_CONFIG_PATH=$installed\lib\pkgconfig" >> $env:GITHUB_ENV
         "$installed\bin" >> $env:GITHUB_PATH
+
+        # Visual Studio 18 (MSVC 14.52) STL headers reject Clang older than 22 (STL1000).
+        function Get-ClangMajor([string]$Exe) {
+          if (-not $Exe) { return 0 }
+          $ver = (& $Exe --version 2>$null | Select-Object -First 1)
+          if ($ver -match 'clang version (\d+)\.') { return [int]$Matches[1] }
+          return 0
+        }
+
+        $clangCmd = Get-Command clang -ErrorAction SilentlyContinue
+        $major = if ($clangCmd) { Get-ClangMajor $clangCmd.Source } else { 0 }
+        if ($major -lt 22) {
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -property installationPath
+            if ($vsPath) {
+              $vsLlvm = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin'
+              $vsClang = Join-Path $vsLlvm 'clang.exe'
+              if ((Test-Path $vsClang) -and ((Get-ClangMajor $vsClang) -ge 22)) {
+                $vsLlvm >> $env:GITHUB_PATH
+                $major = Get-ClangMajor $vsClang
+              }
+            }
+          }
+        }
+        if ($major -lt 22) {
+          choco upgrade llvm --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $llvmBin = "$env:ProgramFiles\LLVM\bin"
+          if (Test-Path (Join-Path $llvmBin 'clang.exe')) {
+            $llvmBin >> $env:GITHUB_PATH
+            $major = Get-ClangMajor (Join-Path $llvmBin 'clang.exe')
+          }
+        }
+        Write-Host "Using Clang major version: $major"
+        if ($major -lt 22) {
+          throw "Expected Clang 22 or newer for MSVC STL compatibility, found major version $major"
+        }
