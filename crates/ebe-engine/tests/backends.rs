@@ -208,7 +208,8 @@ fn optimized_integer_traps_survive_dead_code_elimination() {
             "fn main() {{ let zero = 0i32; let unused = {expression}; }}"
         ));
         let out = common::run_workspace(&ws);
-        assert_eq!(out.code, -1, "{expression}: {out:?}");
+        let abort_code = if cfg!(windows) { 3 } else { -1 };
+        assert_eq!(out.code, abort_code, "{expression}: {out:?}");
         assert!(out.stderr.contains("division by zero"), "{out:?}");
     }
 }

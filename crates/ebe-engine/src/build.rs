@@ -2413,9 +2413,10 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         let source = root.join("src/main.ebe");
         let manifest = root.join("ebe.toml");
-        let native_manifest = |value| format!(
-            "[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\ndefines = [\"VALUE={value}\"]\n"
-        );
+        let native_manifest = |value| {
+            // Change the length too so edits within one filesystem clock tick are visible.
+            format!("[package]\nname = \"app\"\n[native]\nsources = [\"value.c\"]\ndefines = [\"VALUE={value}\"]\n#{}\n", " ".repeat(value))
+        };
         let valid = "extern \"C\" { fn value() -> i32; }\nfn main() { println(\"{}\", unchecked { value() }); }";
         fs::write(&source, valid).unwrap();
         fs::write(&manifest, native_manifest(1)).unwrap();

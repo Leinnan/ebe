@@ -61,9 +61,9 @@ fn a_smaller_icon_is_given_as_it_is_and_changes_are_seen() {
     std::fs::write(ws.path("icon.png"), png(1024)).unwrap();
     let result = engine.build();
     assert_eq!(stdout(result.output.as_ref().unwrap()), "game game 0.0.0 256px\n");
-    // the sizes made of the icon are kept
+    // Both source icons need smaller sizes for Windows executable resources.
     let kept = std::fs::read_dir(ws.path(".ebe/build/app")).unwrap().count();
-    assert_eq!(kept, 1);
+    assert_eq!(kept, if cfg!(windows) { 2 } else { 1 });
 }
 
 #[test]

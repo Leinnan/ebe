@@ -392,7 +392,15 @@ pub fn link_with(
         }
     })?;
     if !out.status.success() {
-        return Err(format!("linking failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end()));
+        // MSVC's linker writes its diagnostics to stdout.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = [stdout.trim_end(), stderr.trim_end()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("linking failed:\n{message}"));
     }
     Ok(())
 }

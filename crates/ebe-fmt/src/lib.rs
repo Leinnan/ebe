@@ -69,7 +69,7 @@ fn is_item_end(tok: &Tok) -> bool {
             || (tok.parent == FIELD_LIST && tok.grandparent == STRUCT))
 }
 
-fn collect(root: &SyntaxNode) -> Vec<Tok> {
+fn collect(root: &SyntaxNode) -> (Vec<Tok>, bool) {
     let mut unit_starts: HashSet<u32> = HashSet::new();
     for node in root.descendants() {
         if matches!(
@@ -92,10 +92,12 @@ fn collect(root: &SyntaxNode) -> Vec<Tok> {
     }
     let mut out = Vec::new();
     let mut newlines = 0;
+    let mut crlf = false;
     for el in root.descendants_with_tokens() {
         let NodeOrToken::Token(tok) = el else { continue };
         if tok.kind() == WHITESPACE {
             newlines += tok.text().matches('\n').count();
+            crlf |= tok.text().contains("\r\n");
             continue;
         }
         let parent = tok.parent();
@@ -119,7 +121,7 @@ fn collect(root: &SyntaxNode) -> Vec<Tok> {
         });
         newlines = 0;
     }
-    out
+    (out, crlf)
 }
 
 fn needs_space(p: &Tok, t: &Tok) -> bool {
@@ -195,7 +197,8 @@ fn needs_space(p: &Tok, t: &Tok) -> bool {
 }
 
 pub fn format(root: &SyntaxNode) -> String {
-    let toks = collect(root);
+    let (toks, crlf) = collect(root);
+    let newline = if crlf { "\r\n" } else { "\n" };
     let n = toks.len();
 
     // Match brackets and decide which groups span several lines.
@@ -267,7 +270,7 @@ pub fn format(root: &SyntaxNode) -> String {
             }
             if nl > 0 {
                 for _ in 0..nl {
-                    out.push('\n');
+                    out.push_str(newline);
                 }
                 let continuation = !(matches!(
                     p.kind,
@@ -290,11 +293,7 @@ pub fn format(root: &SyntaxNode) -> String {
         }
     }
     if !out.is_empty() {
-        out.push('\n');
-    }
-    // a file written with CRLF, as Git checks files out on Windows, keeps its line endings
-    if root.text().contains_char('\r') {
-        out = out.replace('\n', "\r\n");
+        out.push_str(newline);
     }
     out
 }
@@ -311,6 +310,12 @@ mod tests {
         assert!(reparsed.errors.is_empty(), "formatting broke the syntax:\n{once}");
         assert_eq!(format(&reparsed.syntax()), once, "formatting must be idempotent");
         once
+    }
+
+    #[test]
+    fn crlf_is_kept_in_multiline_tokens_and_between_them() {
+        let src = "fn main() {\r\n    let text = \"one\r\ntwo\";\r\n}\r\n";
+        assert_eq!(fmt(src), src);
     }
 
     #[test]
