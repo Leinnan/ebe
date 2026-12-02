@@ -104,8 +104,13 @@ pub(crate) fn with_node_cache<R>(f: impl FnOnce(&mut rowan::NodeCache) -> R) -> 
 /// anywhere else the result has to stay valid UTF-8 and they are an error.
 pub fn unescape_bytes(inner: &str, raw_bytes: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(inner.len());
-    let mut chars = inner.chars();
+    let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            // Normalize CRLF line endings in multiline source literals to LF, so checking out a
+            // file with Windows line endings does not change the string's value.
+            continue;
+        }
         if c != '\\' {
             out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             continue;
