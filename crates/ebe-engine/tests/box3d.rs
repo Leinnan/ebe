@@ -166,7 +166,7 @@ fn layout_in_c(bindings: &c_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &c_bindings::Bindings) -> String {
-    let mut e = String::from("use core::alloc;\nuse box3d::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from("use core::{alloc, dealloc};\nuse box3d::sys;\n\nfn main() {\n    unchecked {\n");
     for s in &bindings.structs {
         e.push_str(&format!("        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n", s.name));
         if s.fields.is_empty() {
@@ -176,6 +176,7 @@ fn layout_in_ebe(bindings: &c_bindings::Bindings) -> String {
         for (field, ty, _) in &s.fields {
             e.push_str(&format!("        println(\"{0}.{field} {{}}\", (&(*p).{field}) as *{ty} as usize - p as usize);\n", s.name));
         }
+        e.push_str("        dealloc(p);\n");
     }
     e.push_str("    }\n}\n");
     e

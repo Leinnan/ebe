@@ -78,7 +78,7 @@ const STRUCTS: &[(&str, &[&str])] = &[
 #[ignore = "builds iroh with cargo"]
 fn the_structs_are_laid_out_as_in_c() {
     let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"irohnet.h\"\nint main(void) {\n");
-    let mut e = String::from("use core::alloc;\nuse iroh::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from("use core::{alloc, dealloc};\nuse iroh::sys;\n\nfn main() {\n    unchecked {\n");
     for (name, fields) in STRUCTS {
         c.push_str(&format!("    printf(\"{name} %zu %zu\\n\", sizeof({name}), _Alignof({name}));\n"));
         e.push_str(&format!("        println(\"{name} {{}} {{}}\", size_of::<sys::{name}>(), align_of::<sys::{name}>());\n"));
@@ -87,6 +87,7 @@ fn the_structs_are_laid_out_as_in_c() {
             c.push_str(&format!("    printf(\"{name}.{field} %zu\\n\", offsetof({name}, {field}));\n"));
             e.push_str(&format!("        println(\"{name}.{field} {{}}\", (&(*p).{field}) as *u8 as usize - p as usize);\n"));
         }
+        e.push_str("        dealloc(p);\n");
     }
     c.push_str("    return 0;\n}\n");
     e.push_str("    }\n}\n");

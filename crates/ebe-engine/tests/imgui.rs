@@ -150,7 +150,7 @@ fn layout_in_c(bindings: &imgui_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(bindings: &imgui_bindings::Bindings) -> String {
-    let mut e = String::from("use core::alloc;\nuse imgui::sys;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from("use core::{alloc, dealloc};\nuse imgui::sys;\n\nfn main() {\n    unchecked {\n");
     for s in &bindings.structs {
         e.push_str(&format!(
             "        println(\"{0} {{}} {{}}\", size_of::<sys::{0}>(), align_of::<sys::{0}>());\n",
@@ -175,6 +175,7 @@ fn layout_in_ebe(bindings: &imgui_bindings::Bindings) -> String {
                 s.name
             ));
         }
+        e.push_str("        dealloc(p);\n");
     }
     e.push_str("    }\n}\n");
     e

@@ -715,7 +715,7 @@ fn human_duration(ns: u64) -> String {
 /// stopped at its limit or did not finish, and which functions to leave out when a few make
 /// most of the calls.
 fn trace_summary(root: &Path, trace_file: &Path, options: &TraceOptions) -> String {
-    let shown = trace_file.strip_prefix(root).unwrap_or(trace_file).display();
+    let shown = trace_file.strip_prefix(root).unwrap_or(trace_file).display().to_string().replace('\\', "/");
     let Ok(rec) = ebe_engine::trace::format::scan(trace_file) else { return format!("wrote trace {shown}") };
     let kept: u64 = rec.ends.iter().map(|e| e.kept).sum();
     let mut line = format!("wrote trace {shown} ({}", human_bytes(rec.bytes));

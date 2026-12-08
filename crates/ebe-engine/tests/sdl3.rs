@@ -253,7 +253,7 @@ fn layout_in_c(includes: &[&str], bindings: &c_bindings::Bindings) -> String {
 
 /// The same, as Ebe sees the declarations in `sys/ffi.ebe`.
 fn layout_in_ebe(package: &str, bindings: &c_bindings::Bindings) -> String {
-    let mut e = format!("use core::alloc;\nuse {package}::sys;\n");
+    let mut e = format!("use core::{{alloc, dealloc}};\nuse {package}::sys;\n");
     if package != "sdl3" {
         // the satellites' structs have fields of SDL's types
         e.push_str("use sdl3;\n");
@@ -268,6 +268,7 @@ fn layout_in_ebe(package: &str, bindings: &c_bindings::Bindings) -> String {
         for (field, ty, _) in &s.fields {
             e.push_str(&format!("        println(\"{0}.{field} {{}}\", (&(*p).{field}) as *{ty} as usize - p as usize);\n", s.name));
         }
+        e.push_str("        dealloc(p);\n");
     }
     e.push_str("    }\n}\n");
     e

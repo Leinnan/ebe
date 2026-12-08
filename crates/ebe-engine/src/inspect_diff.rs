@@ -479,7 +479,9 @@ fn base_workspace(root: &Path, sha: &str) -> Result<PathBuf, String> {
             }
         };
         let result = (|| -> Result<(), String> {
-            let mut archive = Command::new("git").args(["archive", "--format=tar", sha])
+            // the files as committed: with `core.autocrlf` set, as Windows' Git sets it, the
+            // archive would have the line endings of a checkout on this machine instead
+            let mut archive = Command::new("git").args(["-c", "core.autocrlf=false", "archive", "--format=tar", sha])
                 .current_dir(repo).stdout(std::process::Stdio::piped()).spawn()
                 .map_err(|e| e.to_string())?;
             let extraction = Command::new("tar").args(["-xf", "-"]).current_dir(&stage)
