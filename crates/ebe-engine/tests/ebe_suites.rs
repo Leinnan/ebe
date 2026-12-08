@@ -97,7 +97,7 @@ fn a_project_leaves_the_tests_of_core_out() {
 
 /// The vendored packages whose tests run here, where they are (their dependencies are
 /// other vendored packages, by relative path).
-const VENDOR_SUITES: &[&str] = &["box3d_canvas", "canvas", "collide2d", "engine3d_sdl", "flecs", "gamekit_sdl", "gfx_core", "gltf", "i18n", "lua", "mcp", "meshopt", "nav", "netcode", "netcode_box3d", "netcode_world", "phosphor", "texenc", "ufbx", "world", "world_imgui", "yarn", "zstd"];
+const VENDOR_SUITES: &[&str] = &["box3d_canvas", "canvas", "collide2d", "engine3d_sdl", "flecs", "gamekit_sdl", "gfx_core", "gltf", "i18n", "lua", "mcp", "meshopt", "nav", "netcode", "netcode_box3d", "netcode_world", "phosphor", "sdl3", "texenc", "ufbx", "world", "world_imgui", "yarn", "zstd"];
 
 /// Vendored packages with tests that are left out: they build Rust with cargo, which takes
 /// minutes the first time. Run them with `vendor_suites_built_with_cargo`.

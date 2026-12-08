@@ -54,7 +54,7 @@ const WITH_CARGO: &[&str] =
 
 /// The vendored packages that build raylib, GLFW or libui, which need the system's windowing
 /// libraries: run them with `vendor_docs_with_windowing_libraries`.
-const WITH_WINDOWING: &[&str] = &["box3d_raylib", "engine3d", "gamekit", "imgui_glfw", "imgui_raylib", "libui", "raylib"];
+const WITH_WINDOWING: &[&str] = &["box3d_ragdoll", "box3d_raylib", "engine3d", "gamekit", "imgui_glfw", "imgui_raylib", "libui", "raylib"];
 
 #[test]
 fn the_examples_in_vendored_packages_docs_pass() {

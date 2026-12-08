@@ -280,6 +280,45 @@ unchecked fn trace_thread_name(name: *u8, room: usize) -> usize {
     0
 }
 
+#[cfg(linux_like, arch = "x86_64")]
+extern "C" {
+    #[link_name("gettid")]
+    fn trace_gettid_x86_64() -> i32;
+}
+
+#[cfg(linux_like, arch = "aarch64")]
+extern "C" {
+    #[link_name("gettid")]
+    fn trace_gettid_aarch64() -> i32;
+}
+
+/// Whether the calling thread is the one that runs `main`, where the system says so.
+/// Linux names that thread after the program, so it is never without a name there.
+#[cfg(linux_like, arch = "x86_64")]
+unchecked fn trace_is_main_thread() -> bool {
+    trace_gettid_x86_64() == trace_getpid()
+}
+
+#[cfg(linux_like, arch = "aarch64")]
+unchecked fn trace_is_main_thread() -> bool {
+    trace_gettid_aarch64() == trace_getpid()
+}
+
+#[cfg(apple)]
+unchecked fn trace_is_main_thread() -> bool {
+    false
+}
+
+#[cfg(linux_like, arch = "wasm32")]
+unchecked fn trace_is_main_thread() -> bool {
+    false
+}
+
+#[cfg(os = "windows")]
+unchecked fn trace_is_main_thread() -> bool {
+    false
+}
+
 /// Record entry into function `fn_id` for runtime call tracing.
 #[optimize(speed)]
 pub fn trace_enter(fn_id: u64) {
@@ -419,7 +458,7 @@ unchecked fn trace_thread_new() -> *TraceThread {
         (*me).next = before;
         if atomic_cas(threads, before, me as usize) == before {
             // the first thread to record is the one that runs `main`
-            if before == 0 && (*me).name_len == 0 {
+            if before == 0 && ((*me).name_len == 0 || trace_is_main_thread()) {
                 let main = "main".bytes();
                 for i in 0..main.len() {
                     (*me).name[i] = main[i];
@@ -858,7 +897,9 @@ impl TraceWriter {
         if owner.is_null() {
             if self.limit > 0 && self.written + self.len as u64 + used as u64 + TRACE_END_ROOM > self.limit {
                 self.capped = true;
-                unchecked { atomic_store(&TRACE_STATE as *usize, TRACE_OFF); }
+                unchecked {
+                    atomic_store(&TRACE_STATE as *usize, TRACE_OFF);
+                }
                 self.end();
                 return;
             }

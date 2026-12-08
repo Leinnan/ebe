@@ -751,7 +751,9 @@ mod tests {
 
     /// A project directory with a resource and a Java source, and its manifest.
     fn project(name: &str) -> (PathBuf, Manifest) {
-        let root = std::env::temp_dir().join(format!("ebe-project-{name}-{}", std::process::id()));
+        // a level below the temporary directory, which is `/tmp` itself on Linux: a project's
+        // paths are written relative only under a directory three levels deep
+        let root = std::env::temp_dir().join(format!("ebe-project-{}", std::process::id())).join(name);
         let _ = std::fs::remove_dir_all(&root);
         write(&root.join("data").join("level.txt"), b"one").unwrap();
         write(&root.join("java").join("org").join("rock").join("Main.java"), b"package org.rock;\npublic class Main {}\n").unwrap();
