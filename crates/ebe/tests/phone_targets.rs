@@ -31,6 +31,12 @@ fn problems(dir: &Path, args: &[&str]) -> Option<String> {
     Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
+/// Stops the daemons `ebe check` started in `dir`, one for each target: left running, the
+/// daemons of every package add up to more memory than a CI runner has.
+fn stop_daemons(dir: &Path) {
+    let _ = Command::new(EBE).args(["daemon", "stop", "--all"]).current_dir(dir).output();
+}
+
 fn vendored() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(repository().join("vendor"))
         .unwrap()
@@ -57,6 +63,7 @@ fn core_and_the_vendored_packages_check_for_phones() {
             Some(format!("core for {target}:\n{said}"))
         })
         .collect();
+    stop_daemons(&vendor.join("zstd"));
     // a package at a time for each thread, which keeps two checks out of one directory
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -79,6 +86,7 @@ fn core_and_the_vendored_packages_check_for_phones() {
                                 _ => {}
                             }
                         }
+                        stop_daemons(&vendor.join(package));
                     }
                     failures
                 })
