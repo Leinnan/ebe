@@ -142,6 +142,7 @@ export const PACKAGE_CATEGORIES: Record<string, ApiCategory> = {
   ebegine_world: 'Games',
   world: 'Games',
   world_imgui: 'Games',
+  flecs: 'Games',
   box3d: 'Games',
   'box3d/sys': 'Games',
   box3d_ragdoll: 'Games',
