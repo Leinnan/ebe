@@ -194,8 +194,10 @@ fn run_program(ws: &Workspace, engine: &Engine, options: BuildOptions, args: &[&
     }
 }
 
-/// How long a test program may run.
-const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a test program may run before it is taken to hang. The engine's examples draw
+/// dozens of frames on CI's software GPU, beside the other tests of their binary, and take
+/// minutes there.
+const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Diagnostics of a program that is expected not to build.
 pub fn errors(main: &str) -> String {
